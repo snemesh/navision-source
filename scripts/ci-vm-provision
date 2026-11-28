@@ -1,0 +1,145 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Inside the CI virtual machine (docs/CI-VM.md), as root: what a GitHub
+# runner machine has (docker, git, sudo without a password for the job,
+# vkms and udmabuf for the headless scenarios) and N runners of this repo
+# as systemd services. scripts/install-ci-vm pushes it into the machine and
+# runs it; again only to add runners or move them to a new version.
+#
+#   ci-vm-provision REPO N        the registration token comes on stdin
+#
+# Exit 10: done, but the machine must restart into the kernel it installed.
+#
+# The first runner also carries the label novaos-ci-headless: check-kms takes
+# the machine's one vkms card and check-hitch wants it unloaded, so they run
+# one at a time, on it alone. The others carry novaos-ci-parts: the rest of a
+# pull request's headless checks, which keep off the first one.
+set -eu
+
+REPO=${1:?REPO}
+N=${2:?N}
+USER_NAME=runner
+LABEL=novaos-ci
+
+read -r token
+[ -n "$token" ] || { echo "ci-vm-provision: no registration token on stdin" >&2; exit 1; }
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -q
+apt-get install -y -q --no-install-recommends \
+    docker.io git gh curl ca-certificates jq sudo tar gzip build-essential >/dev/null
+# vkms and udmabuf: the virtual kernel of the image has neither. The HWE one
+# has both, and a vkms whose writeback takes what check-kms commits (24.04's
+# own 6.8 refuses it with EINVAL; GitHub's machine runs a newer kernel). The
+# machine boots into it below.
+need_reboot=
+if ! dpkg -s linux-generic-hwe-24.04 >/dev/null 2>&1; then
+    apt-get install -y -q linux-generic-hwe-24.04 >/dev/null
+    need_reboot=1
+fi
+printf 'vkms\nudmabuf\n' >/etc/modules-load.d/nova-ci.conf
+# Loaded at boot, vkms takes its options from here, not from the job's
+# modprobe (a no-op once it is in): the planes check-kms needs.
+echo 'options vkms enable_cursor=1 enable_overlay=1 enable_writeback=1' >/etc/modprobe.d/nova-ci-vkms.conf
+# No GPU, as on GitHub's machine: incus gives the machine a virtio GPU for its
+# console, and with it a render node that Mesa and the compositor would take
+# instead of drawing for the vkms card. The console stays on the serial line.
+if [ ! -f /etc/modprobe.d/nova-ci-no-gpu.conf ]; then
+    echo 'blacklist virtio_gpu' >/etc/modprobe.d/nova-ci-no-gpu.conf
+    update-initramfs -u >/dev/null 2>&1 || true
+    [ ! -e /sys/module/virtio_gpu ] || need_reboot=1
+fi
+
+# Swap, as GitHub's machine has: the machine's memory is kept small for the
+# host's sake (install-ci-vm), and four builds at once can peak past it. A
+# job's peak goes to the disk, slow, rather than to the OOM killer.
+SWAP=/swapfile
+if [ ! -f "$SWAP" ]; then
+    fallocate -l 16G "$SWAP"
+    chmod 600 "$SWAP"
+    mkswap "$SWAP" >/dev/null
+fi
+swapon --show=NAME --noheadings | grep -qx "$SWAP" || swapon "$SWAP"
+grep -q "^$SWAP " /etc/fstab || echo "$SWAP none swap sw 0 0" >>/etc/fstab
+
+id -u "$USER_NAME" >/dev/null 2>&1 || useradd -m -s /bin/bash "$USER_NAME"
+usermod -aG docker,kvm "$USER_NAME" 2>/dev/null || usermod -aG docker "$USER_NAME"
+# As on GitHub's runner machines: a job installs packages and loads modules.
+# The machine itself is the wall (docs/CI-VM.md), not this user.
+echo "$USER_NAME ALL=(ALL) NOPASSWD:ALL" >/etc/sudoers.d/runner
+chmod 440 /etc/sudoers.d/runner
+
+# One compile cache for every runner and every container of theirs
+# (docs/CI-VM.md «Compile cache»): sccache, pinned and checked, and its folder
+# on the machine's own disk. scripts/ci-own-machine turns it on for each job.
+SCCACHE_VERSION=0.19.0
+SCCACHE_SHA256=aa73c7270c997894038c0d8f0d297865f57569e1687883322bc431713d4bb9dd
+SCCACHE_DIR=/var/cache/nova-sccache
+if [ "$(/usr/local/bin/sccache --version 2>/dev/null)" != "sccache $SCCACHE_VERSION" ]; then
+    name="sccache-v$SCCACHE_VERSION-x86_64-unknown-linux-musl"
+    tmp=$(mktemp -d)
+    curl -fsSL -o "$tmp/s.tar.gz" "https://github.com/mozilla/sccache/releases/download/v$SCCACHE_VERSION/$name.tar.gz"
+    echo "$SCCACHE_SHA256  $tmp/s.tar.gz" | sha256sum -c --quiet
+    tar -xzf "$tmp/s.tar.gz" -C "$tmp"
+    install -m755 "$tmp/$name/sccache" /usr/local/bin/sccache
+    rm -rf "$tmp"
+fi
+mkdir -p "$SCCACHE_DIR"
+chown "$USER_NAME:$USER_NAME" "$SCCACHE_DIR"
+chmod 700 "$SCCACHE_DIR"
+
+version=$(curl -fsSL https://api.github.com/repos/actions/runner/releases/latest | jq -r .tag_name)
+version=${version#v}
+tarball="actions-runner-linux-x64-$version.tar.gz"
+cache=/opt/actions-runner-$version.tar.gz
+[ -s "$cache" ] || curl -fsSL -o "$cache" "https://github.com/actions/runner/releases/download/v$version/$tarball"
+
+host=$(hostname)
+i=1
+while [ "$i" -le "$N" ]; do
+    dir=/opt/actions-runner-$i
+    labels=$LABEL
+    if [ "$i" -eq 1 ]; then labels="$LABEL,$LABEL-headless"; else labels="$LABEL,$LABEL-parts"; fi
+    if [ ! -f "$dir/.runner" ]; then
+        mkdir -p "$dir"
+        tar -xzf "$cache" -C "$dir"
+        # What the runner itself needs (ICU, Kerberos, OpenSSL).
+        "$dir/bin/installdependencies.sh" >/dev/null
+        chown -R "$USER_NAME:$USER_NAME" "$dir"
+        # The token through the environment, never a command line.
+        (cd "$dir" && ACTIONS_RUNNER_INPUT_TOKEN=$token \
+            sudo --preserve-env=ACTIONS_RUNNER_INPUT_TOKEN -u "$USER_NAME" ./config.sh \
+            --unattended --url "https://github.com/$REPO" --name "$host-$i" \
+            --labels "$labels" --work _work --replace)
+        (cd "$dir" && ./svc.sh install "$USER_NAME" >/dev/null)
+    fi
+    # The jobs find rustup where it is: without it in PATH, dtolnay/rust-toolchain
+    # installs rustup again on every job and the jobs beside it fail on
+    # "rustc: Text file busy" (scripts/ci-own-machine). Read when the runner starts.
+    path="/home/$USER_NAME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+    if [ "$(cat "$dir/.path" 2>/dev/null)" != "$path" ]; then
+        printf '%s\n' "$path" >"$dir/.path"
+        chown "$USER_NAME:$USER_NAME" "$dir/.path"
+        (cd "$dir" && ./svc.sh stop >/dev/null) || true
+    fi
+    # The first runner's lane times frames (check-hitch, check-kms): it gets the
+    # CPU first, the builds of the others take what is left. Beside four
+    # compiling runners (load 31-37 on 12 cores, 2026-11-11) the lane's counted
+    # numbers grew and the batch went red for no change of its own.
+    weight=50
+    [ "$i" = 1 ] && weight=1000
+    unit="actions.runner.${REPO//\//-}.$host-$i.service"
+    mkdir -p "/etc/systemd/system/$unit.d"
+    printf '[Service]\nCPUWeight=%s\nIOWeight=%s\n' "$weight" "$weight" >"/etc/systemd/system/$unit.d/weight.conf"
+    systemctl daemon-reload
+    systemctl set-property --runtime "$unit" "CPUWeight=$weight" "IOWeight=$weight" || true
+    (cd "$dir" && ./svc.sh start >/dev/null) || true
+    i=$((i + 1))
+done
+echo "ci-vm-provision: $N runners of $REPO ($LABEL)"
+if [ -n "$need_reboot" ]; then
+    # install-ci-vm restarts the machine into it and waits for it.
+    echo "ci-vm-provision: the new kernel or module settings need a restart"
+    exit 10
+fi

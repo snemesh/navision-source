@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that an MCP server's own question («Отправить в … от вашего имени?
+…», `tg` before it sends from the person's account) reaches the person from
+an agent on Codex in every mode, and is answered by them alone — by the
+click or by their spoken yes — and once (`crates/nova-agentd/src/hub/voiced.rs`,
+`docs/system-brain/voiced.md`).
+
+A nova-agentd of this checkout on a socket and state of its own (never the
+user's) runs chats on `scripts/fake-codex`, which keeps Codex 0.164's rules:
+under `approvalPolicy: "never"` it declines such a question itself, and a
+granular policy needs `experimentalApi`. Through the service's socket:
+
+- a chat on «Без вопросов» («never» before): the question becomes a card
+  (on 2026-11-14 the dispatcher's send ended «не подтверждено» in 33 ms with
+  no card: Codex had declined it);
+- words that are not a plain yes («Да, только добавь спасибо») allow
+  nothing, and the card still waits;
+- «Да, отправляй.» allows that card: the message goes, the journal keeps
+  the answer and the words;
+- the same yes again answers nothing; the next send asks anew, and a spoken
+  no refuses it;
+- a card that is not a server's question is not answered aloud;
+- the click works as it did.
+
+    cargo build -p nova-agentd
+    scripts/check-agentd-voiced [--bin DIR] [OUT_DIR]
+
+DIR: where the binaries are (the newer of target/debug and target/release).
+Needs python3 only: no GPU, no display, no subscription. Exit 0 passed, 1 failed.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_script(name):
+    """A script without the .py suffix as a module (its helpers, not its main)."""
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(SCRIPTS, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+acp = load_script("check-brain-acp")
+promises = load_script("check-agentd-promises")
+Fail, Link, Watch, kind = acp.Fail, acp.Link, acp.Watch, acp.kind
+
+
+def main():
+    args = sys.argv[1:]
+    failed = []
+
+    def check(name, ok, detail=""):
+        print(("ok    " if ok else "FAIL  ") + name + ("" if ok else ": " + str(detail)), flush=True)
+        if not ok:
+            failed.append(name)
+
+    try:
+        bin_dir = acp.bins(args)
+    except Fail as e:
+        print(e)
+        return 1
+    out = args[0] if args else tempfile.mkdtemp(prefix="check-agentd-voiced-")
+    os.makedirs(out, exist_ok=True)
+    # A short private folder: a socket path has 108 bytes at most.
+    run = tempfile.mkdtemp(prefix="nvcd-", dir="/tmp")
+    os.chmod(run, 0o700)
+    home = tempfile.mkdtemp(prefix="check-agentd-voiced-home-")
+    config, state, work, path = (os.path.join(home, d) for d in ("config", "state", "work", "bin"))
+    for d in (os.path.join(config, "nova"), state, work, path):
+        os.makedirs(d)
+    # The stand-in is the only `codex` the service finds.
+    shutil.copy(os.path.join(SCRIPTS, "fake-codex"), os.path.join(path, "codex"))
+    log = os.path.join(home, "fake-codex.log")
+    open(log, "w").close()
+    with open(os.path.join(config, "nova", "agents.json"), "w") as f:
+        json.dump({"github": "off", "agents": []}, f)
+    env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=config, XDG_STATE_HOME=state,
+               NOVA_AGENT_SOCKET=os.path.join(run, "agent.sock"), NOVA_AGENT_CAGE="0", FAKE_CODEX_LOG=log)
+    sock = env["NOVA_AGENT_SOCKET"]
+    service = None
+    try:
+        with open(os.path.join(out, "agentd.log"), "w") as service_log:
+            service = promises.start_service(bin_dir, sock, os.path.join(state, "agents"), env, service_log, out, fixtures=path)
+        link = Link(sock)
+        sid = link.ask({"op": "create", "provider": "codex", "cwd": work, "autonomy": "auto"})["id"]
+        watch = Watch(sock, sid)
+
+        def journal():
+            """The session's journal, read back whole."""
+            reader = Link(sock)
+            items, msg = [], reader.ask({"op": "attach", "id": sid, "after": 0})
+            while msg.get("kind") == "entry":
+                items.append(msg["entry"]["item"])
+                msg = reader.next()
+            return items
+
+        def asked(text):
+            watch.seen.clear()
+            link.ask({"op": "say", "id": sid, "text": text})
+            return watch.until("the server's card", lambda e: e["type"] in ("approval", "turn_finished"))
+
+        def said(approval, decision, heard):
+            return link.ask({"op": "answer_said", "id": sid, "approval": approval, "decision": decision, "heard": heard})
+
+        def ended():
+            watch.until("turn end", kind("turn_finished"))
+            return watch.text()
+
+        card = asked("проверка связи")
+        sent = [json.loads(l) for l in open(log)]
+        hello = next((m for m in sent if m.get("method") == "initialize"), {})
+        thread = next((m for m in sent if m.get("method") == "thread/start"), {})
+        check("codex: the client says experimentalApi", hello.get("params", {}).get("capabilities", {}).get("experimentalApi") is True, hello)
+        policy = thread.get("params", {}).get("approvalPolicy")
+        check("codex: «Без вопросов» still passes a server's question on", isinstance(policy, dict) and policy["granular"].get("mcp_elicitations") is True
+              and policy["granular"].get("sandbox_approval") is False and policy["granular"].get("rules") is False, policy)
+        is_card = card["type"] == "approval" and card["data"]["tool"].get("name") == "mcp_elicitation"
+        check("the question becomes a card, with the exact text", is_card and card["data"]["tool"]["input"].get("message", "").endswith("\n\nпроверка связи"), card)
+        if not is_card:
+            raise Fail("no card: %s; the agent said «%s»" % (card, watch.text()))
+        first = card["data"]["id"]
+
+        for heard in ("Да, только добавь спасибо.", "Что там по задачам?", ""):
+            reply = said(first, "allow", heard)
+            check("«%s» allows nothing" % heard, reply.get("kind") == "error", reply)
+        waiting = next(s for s in link.ask({"op": "list"})["sessions"] if s["id"] == sid)
+        check("the card still waits", waiting["state"] == "waiting", waiting["state"])
+
+        reply = said(first, "allow", "Да, отправляй.")
+        check("«Да, отправляй.» is taken", reply.get("kind") == "ok", reply)
+        check("the message went, as asked", ended() == "sent: проверка связи", watch.text())
+        tail = [i for i in journal() if i.get("type") in ("answered", "voiced")]
+        check("the journal keeps the answer and the words", tail == [
+            {"type": "answered", "approval": first, "decision": "allow"},
+            {"type": "voiced", "approval": first, "heard": "Да, отправляй."}], tail)
+        reply = said(first, "allow", "Да, отправляй.")
+        check("the same yes again answers nothing", reply.get("kind") == "error", reply)
+
+        card = asked("ещё одно")
+        check("the next send asks anew", card["type"] == "approval", card)
+        reply = said(card["data"]["id"], "deny", "Нет, не надо.")
+        check("a spoken no refuses it", reply.get("kind") == "ok" and ended() == "not confirmed", (reply, watch.text()))
+
+        card = asked("третье")
+        link.ask({"op": "answer", "id": sid, "approval": card["data"]["id"], "decision": "allow"})
+        check("the click works as before", ended() == "sent: третье", watch.text())
+        words = [i["heard"] for i in journal() if i.get("type") == "voiced"]
+        check("a click leaves no spoken words", words == ["Да, отправляй.", "Нет, не надо."], words)
+    except Fail as e:
+        check("the scenario ran", False, e)
+    finally:
+        if service is not None:
+            promises.stop_service(service)
+        shutil.copy(log, os.path.join(out, "fake-codex.log"))
+        shutil.rmtree(run, ignore_errors=True)
+        shutil.rmtree(home, ignore_errors=True)
+    print("%s — %s" % ("FAILED: " + ", ".join(failed) if failed else "passed", out))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

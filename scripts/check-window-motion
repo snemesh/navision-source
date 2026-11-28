@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check how windows come, go and take focus against a headless NovaOS (the
+UI kit's «Окна»), with the orange windows of
+`crates/nova-comp/examples/dialog_client.rs`:
+
+- a window grows in from 94 % as it fades in, and is all there once it rests;
+- focus lights the frame's accent outline as it dims the one before;
+- a window asked to close fades out where it was, though its app quits at once;
+- tiles that swap places glide across instead of jumping.
+
+Each transition is caught in a burst of frames; the ones caught midway are
+kept in OUT_DIR as `open-mid.png`, `focus-mid.png`, `close-mid.png` and
+`glide-mid.png`.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example dialog_client
+    scripts/check-window-motion [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL and DIALOG_CLIENT name them. Needs a GPU render node.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_png import Png  # noqa: E402
+from headless_desk import slow_env, slow_motion  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+CLIENT = os.environ.get("DIALOG_CLIENT") or os.path.join(TARGET, "release", "examples", "dialog_client")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-window-motion-")
+os.makedirs(OUT, exist_ok=True)
+SIZE = (1920, 1080)
+# Motion caught midway: slowed where frames are slow (headless_desk.SLOW).
+SLOW = slow_motion()
+# The client's orange; its blue is what tells it from the light wallpaper.
+ORANGE_BLUE = 32
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Desktop:
+    """A headless NovaOS of its own at scale 1, light, with motion."""
+
+    def __init__(self):
+        self.socket = "wayland-motioncheck-%d" % os.getpid()
+        conf = tempfile.mkdtemp(prefix="check-window-motion-conf-")
+        os.makedirs(os.path.join(conf, "config", "nova"))
+        os.makedirs(os.path.join(conf, "state"))
+        with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+            f.write('{"theme": "light"}')
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(name, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+        env.update(slow_env(SLOW))
+        self.log = open(os.path.join(OUT, "nova-comp.log"), "w")
+        args = [COMP, "--backend", "headless", "--size", "%dx%d" % SIZE, "--scale", "1"]
+        self.comp = subprocess.Popen(args, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RUNTIME, self.socket)
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        self.clients = []
+        self.shots = 0
+
+    def client(self, title, size):
+        out = open(os.path.join(OUT, title + ".out"), "w")
+        # No dialog of its own for as long as the check runs.
+        p = subprocess.Popen([CLIENT, "--title", title, "--size", size, "--after", "999"], env=self.env, stdout=out, stderr=subprocess.STDOUT)
+        self.clients.append(p)
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *args], env=self.env, capture_output=True, text=True)
+
+    def window(self, title):
+        try:
+            windows = json.loads(self.ctl("windows", "--json").stdout)
+        except json.JSONDecodeError:
+            return None
+        return next((w for w in windows if w["title"] == title), None)
+
+    def wait_window(self, title):
+        until = time.time() + 10
+        while time.time() < until:
+            w = self.window(title)
+            if w:
+                return w
+            time.sleep(0.02)
+        raise SystemExit("%s never showed a window" % title)
+
+    def shot(self, name):
+        path = os.path.join(OUT, name + ".png")
+        self.ctl("screenshot", path)
+        return path, Png(path)
+
+    def settle(self, what):
+        """Until the motion is over: nova-ctl settle answers once nothing on
+        screen changed for 400 ms (the wallpaper's drift and the pointer do
+        not count), up to its own 10 s; past that the check says so."""
+        out = self.ctl("settle").stdout.strip()
+        check(out.startswith("settled"), "%s: the screen settles (%s)" % (what, out or "no answer"))
+
+    def burst(self, name, count):
+        """`count` frames one after another, as fast as they come."""
+        return [self.shot("%s-%d" % (name, i)) for i in range(count)]
+
+    def close(self):
+        for p in self.clients:
+            p.terminate()
+        self.comp.terminate()
+        self.comp.wait()
+
+
+def opacity(png, bg, x, y):
+    """How much of the orange window is over the wallpaper at (x, y), 0 to 1."""
+    b, under = png.rgba(int(x), int(y))[2], bg.rgba(int(x), int(y))[2]
+    return max(0.0, min(1.0, (under - b) / max(1, under - ORANGE_BLUE)))
+
+
+def width(png, bg, frame):
+    """How wide the window is drawn across the middle of its place."""
+    y = int(frame["y"] + frame["h"] / 2)
+    xs = [x for x in range(int(frame["x"]) - 20, int(frame["x"] + frame["w"]) + 20, 2) if opacity(png, bg, x, y) > 0.5]
+    return (xs[-1] - xs[0] + 2) if xs else 0
+
+
+def accent(png, frame):
+    """How blue the outline is a pixel left of the frame's middle: the
+    accent's blue over its red, against a grey hairline."""
+    r, g, b, _ = png.rgba(int(frame["x"]) - 1, int(frame["y"] + frame["h"] / 2))
+    return b - r
+
+
+def keep(path, name):
+    shutil.copy(path, os.path.join(OUT, name + ".png"))
+
+
+def main():
+    d = Desktop()
+    try:
+        time.sleep(0.5 * SLOW)
+        _, bg = d.shot("empty")
+
+        print("a window grows in as it fades in")
+        d.client("one", "640x400")
+        d.wait_window("one")
+        frames = d.burst("open", 10)
+        time.sleep(1.0 * SLOW)
+        one = d.window("one")
+        f = one["frame"]
+        mx, my = f["x"] + f["w"] / 2, f["y"] + f["h"] / 2
+        seen = [(path, opacity(png, bg, mx, my), width(png, bg, f)) for path, png in frames]
+        print("        opacity, width: %s" % ", ".join("%.2f %d" % (a, w) for _, a, w in seen))
+        mid = [s for s in seen if 0.05 < s[1] < 0.97 or (s[1] > 0.5 and s[2] < f["w"] - 6)]
+        check(bool(mid), "caught on its way in: faded or smaller than its %d px" % f["w"])
+        if mid:
+            keep(mid[0][0], "open-mid")
+            smaller = [s for s in seen if s[1] > 0.5 and s[2] < f["w"] - 6]
+            check(bool(smaller), "drawn smaller than it is while it comes in")
+        _, rest = d.shot("open-rest")
+        check(opacity(rest, bg, mx, my) > 0.97 and abs(width(rest, bg, f) - f["w"]) <= 4, "all there at rest: %.2f, %d px" % (opacity(rest, bg, mx, my), width(rest, bg, f)))
+
+        print("focus lights the outline of the window it goes to")
+        d.client("two", "640x400")
+        d.wait_window("two")
+        time.sleep(1.0 * SLOW)
+        d.ctl("move", str(one["id"]), "160", "200", "640", "400")
+        d.ctl("move", str(d.window("two")["id"]), "1060", "300", "640", "400")
+        time.sleep(0.6 * SLOW)
+        one, two = d.window("one"), d.window("two")
+        _, before = d.shot("focus-before")
+        f = one["frame"]
+        d.ctl("pointer", str(int(f["x"] + f["w"] / 2)), str(int(f["y"] + f["h"] / 2)), "--click")
+        frames = d.burst("focus", 6)
+        time.sleep(0.5 * SLOW)
+        _, after = d.shot("focus-after")
+        # Each outline against itself: unfocused before, focused after, and the other way.
+        one_dim, one_lit = accent(before, one["frame"]), accent(after, one["frame"])
+        two_lit, two_dim = accent(before, two["frame"]), accent(after, two["frame"])
+        check(two["focused"] and d.window("one")["focused"], "the click moved focus")
+        check(one_lit > one_dim + 25 and two_lit > two_dim + 25, "the focused window's outline is the accent: %d / %d, %d / %d" % (one_lit, one_dim, two_lit, two_dim))
+        seen = [(path, accent(png, one["frame"]), accent(png, two["frame"])) for path, png in frames]
+        print("        outlines one, two: %s" % ", ".join("%d %d" % (a, b) for _, a, b in seen))
+        mid = [s for s in seen if one_dim + 4 < s[1] < one_lit - 4 or two_dim + 4 < s[2] < two_lit - 4]
+        check(bool(mid), "caught midway, an outline on its way")
+        if mid:
+            keep(mid[0][0], "focus-mid")
+
+        print("a window asked to close fades out where it was")
+        _, under = d.shot("close-under")
+        d.ctl("close", str(two["id"]))
+        frames = d.burst("close", 6)
+        time.sleep(0.5 * SLOW)
+        f = two["frame"]
+        mx, my = f["x"] + f["w"] / 2, f["y"] + f["h"] / 2
+        seen = [(path, opacity(png, bg, mx, my)) for path, png in frames]
+        print("        opacity: %s" % ", ".join("%.2f" % a for _, a in seen))
+        mid = [s for s in seen if 0.05 < s[1] < 0.95]
+        check(bool(mid), "caught fading out, though its app quit at once")
+        if mid:
+            keep(mid[0][0], "close-mid")
+        _, gone = d.shot("close-gone")
+        check(d.window("two") is None and opacity(gone, bg, mx, my) < 0.03, "and gone: %.2f" % opacity(gone, bg, mx, my))
+        check(opacity(under, bg, mx, my) > 0.97, "it was all there before")
+
+        print("tiles glide to their new places")
+        d.client("three", "640x400")
+        d.wait_window("three")
+        d.settle("three has come in")
+        r = d.ctl("layout", "columns")
+        check(r.returncode == 0, "the desktop tiles in columns: %s" % r.stderr.strip())
+        d.settle("the tiles are in columns")
+        one, three = d.window("one"), d.window("three")
+        check(one["frame"]["x"] < three["frame"]["x"], "side by side, the first on the left")
+        f = one["frame"]
+        left = (f["x"] + 30, f["y"] + f["h"] / 2)
+        _, before = d.shot("glide-before")
+        r = d.ctl("master", str(three["id"]))
+        check(r.returncode == 0, "the right one swaps into the master tile: %s" % r.stderr.strip())
+        frames = d.burst("glide", 8)
+        d.settle("the tiles have swapped")
+        _, after = d.shot("glide-after")
+        check(d.window("three")["frame"]["x"] < d.window("one")["frame"]["x"], "and they swapped places")
+        seen = [(path, opacity(png, bg, *left)) for path, png in frames]
+        print("        left edge covered: %s" % ", ".join("%.2f" % a for _, a in seen))
+        check(opacity(before, bg, *left) > 0.97 and opacity(after, bg, *left) > 0.97, "the left tile is covered before and after")
+        mid = [s for s in seen if s[1] < 0.5]
+        check(bool(mid), "caught gliding: the windows left the edge on their way across")
+        if mid:
+            keep(mid[0][0], "glide-mid")
+    finally:
+        d.close()
+    print("frames and logs in", OUT)
+    if failures:
+        print("%d check(s) failed" % len(failures))
+        sys.exit(1)
+    print("all good")
+
+
+if __name__ == "__main__":
+    main()

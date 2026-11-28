@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""«Мониторинг» on a desktop of its own (docs/MONITOR.md, «Как открыть»).
+
+On a headless NovaOS of its own (1920×1080, dark, the dock always there):
+- `nova-monitor` opens on a new desktop after the user's, shown, and the
+  top bar names it «Мониторинг» (a wider button than a number);
+- its window covers the whole screen without NovaOS's frame (its content
+  is all of it), the top bar over it;
+- the dock hides there as with «Автоскрытие» and comes out at the bottom
+  edge; on the user's desktops it is there again;
+- the Dock's «Мониторинг» goes back to it;
+- closed, the desktop goes: as many desktops as before, the one it came from shown.
+Snapshots go to OUT_DIR («overview», «processes»).
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-monitor-app
+    scripts/check-monitor-desk [OUT_DIR]
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1); never touches the
+desktop on the monitor.
+"""
+
+import json
+import os
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, UI_WAIT, Checks, Desk, need, wait_for  # noqa: E402
+
+APP = os.path.join(RELEASE, "nova-monitor")
+SIZE = (1920, 1080)
+SETTINGS = {"theme": "dark", "dust": False, "motion": False, "dock": "always"}
+# Hits list a rect's x, y, w, h and its action.
+# How long the hidden dock gets to slide away or out, s (motion is off: at once).
+SLIDE = 1.0
+
+
+def desks(d):
+    return d.ctl_json("workspaces") or []
+
+
+def shown(d):
+    return next((w["workspace"] for w in desks(d) if w["active"]), None)
+
+
+def hits(d, what):
+    try:
+        return json.loads(d.ctl("hits", "--json", what).stdout) or []
+    except json.JSONDecodeError:
+        return []
+
+
+def dock_shown(d):
+    """The dock's «Мониторинг» takes the pointer: it is on the screen."""
+    return any(h.get("y", 0) > SIZE[1] / 2 for h in hits(d, "OpenMonitor"))
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="monitor-desk-")
+    need(APP, "nova-monitor")
+    checks = Checks()
+    with Desk("mdk", out, size=SIZE, settings=dict(SETTINGS)) as d:
+        d.settle()
+        before = len(desks(d))
+        checks.check(before > 0 and dock_shown(d), "%d desktops, the dock there" % before)
+        d.spawn([APP], log="monitor.log")
+        win = d.wait_window(lambda w: w.get("app_id") == "nova-monitor")
+        checks.check(win is not None, "«Мониторинг» opens")
+        if win is None:
+            checks.finish(out)
+        own = before + 1
+        checks.check(wait_for(lambda: len(desks(d)) == own and shown(d) == own or None) is not None, "on a desktop of its own after the others, shown (%s)" % desks(d))
+        win = d.window(lambda w: w.get("app_id") == "nova-monitor")
+        checks.check(win["workspace"] == own, "its window is there (desktop %d)" % win["workspace"])
+        frame = win["frame"]
+        screen = {"x": 0, "y": 0, "w": SIZE[0], "h": SIZE[1]}
+        checks.check(all(abs(frame[k] - screen[k]) < 1 for k in screen), "it covers the screen: %s" % frame)
+        checks.check(win.get("content") == frame, "without NovaOS's frame: its content is all of it (%s)" % win.get("content"))
+        named = [h for h in hits(d, "SwitchWorkspace(%d)" % (own - 1)) if h["y"] < 60]
+        numbered = [h for h in hits(d, "SwitchWorkspace(0)") if h["y"] < 60]
+        wide = named and numbered and named[0]["w"] > 2 * numbered[0]["w"]
+        checks.check(bool(wide), "the top bar names it, a wider button than a number (%s)" % named)
+        d.ctl("pointer", SIZE[0] // 2, 500)
+        time.sleep(SLIDE)
+        d.settle()
+        d.shot("overview")
+        checks.check(not dock_shown(d), "the dock hides there")
+        d.ctl("pointer", SIZE[0] // 2, SIZE[1] - 3)
+        checks.check(wait_for(lambda: dock_shown(d) or None, limit=UI_WAIT) is not None, "and comes out at the bottom edge")
+        d.ctl("pointer", SIZE[0] // 2, 500)
+        checks.check(wait_for(lambda: not dock_shown(d) or None, limit=UI_WAIT) is not None, "and goes again")
+        d.keys("ctrl+2")
+        time.sleep(SLIDE)
+        d.settle()
+        d.shot("processes")
+
+        d.ctl("workspace", 1)
+        checks.check(wait_for(lambda: shown(d) == 1 and dock_shown(d) or None) is not None, "on the user's desktop the dock is there again")
+        icon = next((h for h in hits(d, "OpenMonitor") if h["y"] > SIZE[1] / 2), None)
+        if icon:
+            d.click(icon["x"] + icon["w"] / 2, icon["y"] + icon["h"] / 2)
+        checks.check(wait_for(lambda: shown(d) == own or None) is not None, "the Dock's «Мониторинг» goes back to it")
+        checks.check(len(desks(d)) == own, "and adds none")
+
+        d.ctl("close", win["id"])
+        checks.check(wait_for(lambda: len(desks(d)) == before or None, limit=UI_WAIT) is not None, "closed, its desktop goes (%d)" % len(desks(d)))
+        # #692: the desktop it was switched to from (the Dock's, desktop 1),
+        # not the one before it.
+        checks.check(shown(d) == 1, "and the desktop it came from shows (%s)" % shown(d))
+        checks.check(wait_for(lambda: dock_shown(d) or None) is not None, "with the dock")
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the terminal keeper (crates/nova-keeper) against a headless NovaOS.
+
+1. Throughput: the same file is printed by `cat` in foot directly, in foot
+   over a nova-keeper session and (for reference) in foot over tmux. The
+   keeper passes the bytes to foot unchanged, so it must come close to foot
+   directly; tmux re-renders everything and is far behind. On the software
+   renderer (CI) how close, and whether it beats tmux, is printed, not
+   judged (`headless_desk.judges_time`). A cat that does not end within
+   HUNG times foot's own is hung: foot is killed and what each process
+   waits on is printed (foot's own words in OUT/foot-*.log).
+2. Restart survival: a terminal opened by `scripts/nova-term` keeps its
+   program when NovaOS dies (SIGKILL, as a crash), `nova-term --restore`
+   opens it again in the next NovaOS, keys typed there reach the same
+   program, and closing the window ends the session.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-keeper
+    scripts/check-keeper [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL and NOVA_KEEPER name them. CHECK_KEEPER_MB sets the size of the
+file (210 MB). Sessions live in a folder of their own (NOVA_KEEP_DIR): the
+user's terminals are never touched. Needs foot and a GPU render node.
+"""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import judges_time  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+KEEPER = os.environ.get("NOVA_KEEPER") or os.path.join(TARGET, "release", "nova-keeper")
+FOOT_INI = os.path.join(ROOT, "session", "foot.ini")
+NOVA_TERM = os.path.join(ROOT, "scripts", "nova-term")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-keeper-")
+os.makedirs(OUT, exist_ok=True)
+MB = int(os.environ.get("CHECK_KEEPER_MB", "210"))
+# Close to foot: at most this much slower, plus a little for the extra start.
+SLOWER = 1.15
+RUNS = 3
+# How long one cat in foot may take before it is taken for hung: this many
+# times foot's own best (the warm-up's until there is one), and never less
+# than FLOOR. A loaded runner makes every run slower alike, so a hang is a
+# run far behind its neighbours, not one past a fixed number: on CI's
+# software renderer with load 48 foot took 15-19 s and the keeper 28-36 s,
+# then one keeper run passed 120 s (nightly 2026-11-11, #1079).
+HUNG = 10
+FLOOR = 120
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def wait_for(what, timeout=10, step=0.1):
+    until = time.time() + timeout
+    while time.time() < until:
+        got = what()
+        if got:
+            return got
+        time.sleep(step)
+    return None
+
+
+class Desktop:
+    """A headless NovaOS of its own (the desktop on the monitor is never touched)."""
+
+    def __init__(self, socket, env, name):
+        env = dict(env)
+        for var in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(var, None)
+        env["NOVA_WAYLAND_SOCKET"] = socket
+        self.log = open(os.path.join(OUT, name + ".log"), "w")
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "1920x1080", "--scale", "1"], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=socket)
+        wait_for(lambda: os.path.exists(os.path.join(RUNTIME, socket)) or self.comp.poll() is not None)
+        if self.comp.poll() is not None or not os.path.exists(os.path.join(RUNTIME, socket)):
+            raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+        # The Wayland socket is there before the control socket answers.
+        wait_for(lambda: self.windows() is not None)
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *map(str, args)], env=self.env, capture_output=True, text=True)
+
+    def windows(self):
+        try:
+            return json.loads(self.ctl("windows", "--json").stdout)
+        except json.JSONDecodeError:
+            return None
+
+    def window(self, app_id):
+        return next((w for w in self.windows() or [] if w["app_id"] == app_id), None)
+
+    def crash(self):
+        self.comp.send_signal(signal.SIGKILL)
+        self.comp.wait()
+
+    def stop(self):
+        if self.comp.poll() is None:
+            self.comp.terminate()
+            try:
+                self.comp.wait(5)
+            except subprocess.TimeoutExpired:
+                self.comp.kill()
+
+
+def keeper(env, *args):
+    return subprocess.run([KEEPER, *map(str, args)], env=env, capture_output=True, text=True)
+
+
+def sessions(env):
+    """id → whether a terminal shows it, for the living sessions."""
+    out = {}
+    for line in keeper(env, "list").stdout.splitlines():
+        parts = line.split("\t")
+        out[parts[0]] = parts[1] == "shown"
+    return out
+
+
+def make_file(path):
+    """Log-like lines with some colour, as builds print them."""
+    lines = b"".join(b"%8d \x1b[32mlorem ipsum dolor sit amet\x1b[0m consectetur adipiscing elit, sed do eiusmod tempor\n" % i for i in range(20000))
+    with open(path, "wb") as f:
+        n = 0
+        while n < MB << 20:
+            f.write(lines)
+            n += len(lines)
+
+
+def timed(argv, env, limit, name, session=None):
+    """How long foot running `argv` took and its status; None for the
+    status when it ran past `limit`: then foot is killed, the session (if
+    any) with it, and what the keeper said of it and what each process was
+    doing are in the check's output. foot's own words go to OUT/foot-NAME.log."""
+    t = time.monotonic()
+    with open(os.path.join(OUT, "foot-%s.log" % name), "a") as log:
+        p = subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=log, start_new_session=True)
+        try:
+            code = p.wait(timeout=limit)
+            return time.monotonic() - t, code
+        except subprocess.TimeoutExpired:
+            took = time.monotonic() - t
+            print("        (%s: no end after %.0f s; the keeper's sessions: %r)" % (name, took, keeper(env, "list").stdout.strip()))
+            print("        " + "\n        ".join(processes(p.pid)))
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            if session is not None:
+                keeper(env, "kill", session)
+            return took, None
+
+
+def processes(pid):
+    """What foot and everything under it are doing: pid, state, where it
+    waits and its command line."""
+    out = subprocess.run(["ps", "-o", "pid,stat,wchan:24,etime,args", "--forest", "--sid", str(pid)], capture_output=True, text=True)
+    return out.stdout.splitlines() or ["(ps: %s)" % out.stderr.strip()]
+
+
+def throughput(d, data):
+    print("Throughput: cat of %d MB in foot (best of %d)" % (MB, RUNS))
+    foot = ["foot", "-c", FOOT_INI, "--app-id"]
+    results = {}
+
+    def best(name, run):
+        times = []
+        for _ in range(RUNS * 2):
+            t, code = run()
+            if code is None:
+                # Hung, not slow: the next run would only wait as long again.
+                check(False, "%s: a cat in foot ends within %.0f s (%d times foot's own)" % (name, limit(), HUNG))
+                break
+            if code < 0:
+                # foot itself crashes now and then on a busy machine,
+                # directly as well: noted, and that run is done again.
+                print("        (%s: foot died of signal %d, run again)" % (name, -code))
+            else:
+                if code:
+                    check(False, "%s: foot ended with status %d" % (name, code))
+                times.append(t)
+            if len(times) == RUNS:
+                break
+        if not times:
+            if not any("%s: a cat in foot ends" % name in f for f in failures):
+                check(False, "%s: foot crashed on every run" % name)
+            times = [float("inf")]
+        results[name] = min(times)
+        print("        %-7s %.2f s  %4.0f MB/s  (runs: %s)" % (name, results[name], MB / results[name], " ".join("%.2f" % t for t in times)))
+
+    # The first windows of a fresh NovaOS are slow to come (shaders, caches):
+    # with nothing to compare it with yet, it gets the most room.
+    warmup, _ = timed(foot + ["check-warmup", "cat", data], d.env, HUNG * FLOOR, "warmup")
+
+    def limit():
+        return max(FLOOR, HUNG * results.get("foot", warmup))
+
+    best("foot", lambda: timed(foot + ["check-direct", "cat", data], d.env, limit(), "foot"))
+
+    def via_keeper():
+        session = keeper(d.env, "new", "--", "cat", data).stdout.strip()
+        return timed(foot + ["check-keeper", KEEPER, "attach", session], d.env, limit(), "keeper", session)
+
+    best("keeper", via_keeper)
+    if shutil.which("tmux"):
+        server = "check-keeper-%d" % os.getpid()
+
+        def via_tmux():
+            try:
+                return timed(foot + ["check-tmux", "tmux", "-L", server, "-f", "/dev/null", "new-session", "cat", data], d.env, limit(), "tmux")
+            finally:
+                subprocess.run(["tmux", "-L", server, "kill-server"], stderr=subprocess.DEVNULL)
+
+        best("tmux", via_tmux)
+    limit = results["foot"] * SLOWER + 0.1
+    close = "the keeper is close to foot directly: %.2f s, at most %.2f s" % (results["keeper"], limit)
+    if judges_time():
+        check(results["keeper"] <= limit, close)
+    else:
+        # llvmpipe draws foot's frames on the same four cores as foot, the
+        # keeper and cat: one more process in the pipe costs what the CPU
+        # has left, not what the keeper does (CI judges no times there).
+        print("  info  %s — software render, not judged" % close)
+    if "tmux" in results:
+        # tmux sends foot only the screens it draws, the keeper every byte:
+        # on llvmpipe foot's parsing and drawing share the runner's CPU with
+        # everything else, and which is faster is that CPU's (#1079).
+        faster = "the keeper is faster than tmux (%.2f s)" % results["tmux"]
+        if judges_time():
+            check(results["keeper"] < results["tmux"], faster)
+        else:
+            print("  info  %s: %s — software render, not judged" % (faster, results["keeper"] < results["tmux"]))
+    check(not sessions(d.env), "every session ended with its program")
+
+
+def restart(env):
+    print("Restart survival")
+    socket = "wayland-keepercheck-%d" % os.getpid()
+    d = Desktop(socket, env, "nova-comp-1")
+    program = "echo kept-$$; while read line; do echo \"got:$line\"; done"
+    subprocess.Popen([NOVA_TERM, "sh", "-c", program], env=dict(d.env, NOVA_KEEPER=KEEPER), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    window = wait_for(lambda: next((w for w in d.windows() or [] if w["app_id"].startswith("nova-term-")), None))
+    check(window is not None, "nova-term opens a window named after its session")
+    if not window:
+        return d.stop()
+    session = window["app_id"][len("nova-term-"):]
+    screen = wait_for(lambda: keeper(env, "dump", session).stdout.strip()) or ""
+    check(screen.startswith("kept-"), "the program runs in session %s: %r" % (session, screen))
+    d.crash()
+    check(wait_for(lambda: sessions(env).get(session) is False), "NovaOS died, the session is kept: %s" % sessions(env))
+    check(keeper(env, "dump", session).stdout.strip() == screen, "with the same program and screen")
+    d = Desktop(socket, env, "nova-comp-2")
+    subprocess.Popen([NOVA_TERM, "--restore"], env=dict(d.env, NOVA_KEEPER=KEEPER), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    window = wait_for(lambda: d.window("nova-term-" + session))
+    check(window is not None, "nova-term --restore opens it in the next NovaOS")
+    if not window:
+        return d.stop()
+    check(wait_for(lambda: sessions(env).get(session)), "the window shows the session")
+    d.ctl("focus", window["id"])
+    time.sleep(0.5)
+    d.ctl("screenshot", os.path.join(OUT, "restored.png"))
+    d.ctl("gesture", json.dumps({"kind": "type", "text": "hello\n"}), "--pace", "instant")
+    dump = wait_for(lambda: (lambda t: t if "got:hello" in t else None)(keeper(env, "dump", session).stdout), timeout=5) or ""
+    check("got:hello" in dump, "keys typed in the new window reach the same program")
+    check(dump.startswith(screen), "its earlier output is still there: %r" % dump)
+    d.ctl("close", window["id"])
+    check(wait_for(lambda: session not in sessions(env) and d.window("nova-term-" + session) is None), "closing the window ends the session and its program")
+    d.stop()
+
+
+def main():
+    for path in (COMP, CTL, KEEPER):
+        if not os.path.exists(path):
+            raise SystemExit("%s is not built: cargo build --release -p nova-comp -p nova-ctl -p nova-keeper" % path)
+    if not shutil.which("foot"):
+        raise SystemExit("foot is not installed")
+    keep_dir = tempfile.mkdtemp(prefix="keep-", dir=RUNTIME)
+    conf = tempfile.mkdtemp(prefix="check-keeper-conf-")
+    os.makedirs(os.path.join(conf, "config", "nova"))
+    os.makedirs(os.path.join(conf, "state"))
+    env = dict(os.environ, NOVA_KEEP_DIR=keep_dir, XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+    env.pop("NOVA_TERM_SESSION", None)
+    data = os.path.join(conf, "flood.txt")
+    make_file(data)
+    try:
+        d = Desktop("wayland-keeperspeed-%d" % os.getpid(), env, "nova-comp-speed")
+        try:
+            throughput(d, data)
+        finally:
+            d.stop()
+        restart(env)
+    finally:
+        for session in sessions(env):
+            keeper(env, "kill", session)
+        shutil.rmtree(conf, ignore_errors=True)
+        shutil.rmtree(keep_dir, ignore_errors=True)
+    print("\n%s (logs and frames in %s)" % ("FAILED: %d" % len(failures) if failures else "all ok", OUT))
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Project settings over a real isolated agentd socket; no model, desktop or user files.
+
+  cargo build -p nova-agentd
+  scripts/check-dispatcher-project-settings --bin target/debug [OUT_DIR]
+
+Uses check-agentd-promises/check-brain-acp for service lifetime and bounded test
+ack waits. The production settings operations have no timeout here or in hub.
+"""
+import concurrent.futures
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pathlib
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+loader = importlib.machinery.SourceFileLoader("settings_promises", str(ROOT / "scripts/check-agentd-promises"))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+h = importlib.util.module_from_spec(spec)
+loader.exec_module(h)
+
+
+def close(link):
+    link.f.close()
+    link.s.close()
+
+
+def main():
+    args = sys.argv[1:]
+    binary = os.path.abspath(h.acp.bins(args))
+    out = pathlib.Path(args[0] if args else tempfile.mkdtemp(prefix="check-project-settings-")).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    run = pathlib.Path(tempfile.mkdtemp(prefix="nset-", dir="/tmp"))
+    home = out / "home"
+    config, state, data, work = (home / name for name in ("config", "state", "data", "work"))
+    for path in (config / "nova", state, data, work):
+        path.mkdir(parents=True, exist_ok=True)
+    (config / "nova/agents.json").write_text(json.dumps({"github": "off", "agents": []}))
+    sock = str(run / "agent.sock")
+    env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(config), XDG_STATE_HOME=str(state),
+               XDG_DATA_HOME=str(data), XDG_RUNTIME_DIR=str(run), NOVA_AGENT_SOCKET=sock, PATH="/usr/bin:/bin")
+    checks = []
+
+    def check(name, ok):
+        checks.append({"name": name, "passed": bool(ok)})
+        print(("ok    " if ok else "FAIL  ") + name, flush=True)
+        if not ok:
+            raise AssertionError(name)
+
+    def settings(link, action, scope, **values):
+        return link.ask({"op": "dispatcher_settings", "command": dict(action=action, scope=scope, **values)})
+
+    def successful(reply):
+        check("settings response", reply.get("kind") == "dispatcher_settings")
+        return reply["snapshot"]
+
+    def pages(link, action, scope, project=False):
+        cursor, revisions, count = 0, [], 0
+        while True:
+            snapshot = successful(settings(link, action, scope, after_revision=cursor, max_bytes=512))
+            page = snapshot["project"]["history"] if project else snapshot["history"]
+            check("encoded page budget", len(json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode()) <= 512)
+            revisions.extend(item["revision"] for item in page["items"])
+            count += 1
+            if page["next_revision"] is None:
+                return revisions, count
+            check("history cursor advances", page["next_revision"] > cursor)
+            cursor = page["next_revision"]
+
+    service, link = None, None
+    with (out / "agentd.log").open("w") as log:
+        try:
+            service = h.start_service(binary, sock, str(state / "agents"), env, log, str(out))
+            link = h.Link(sock)
+            made = link.ask({"op": "save_project", "project": {"name": "Settings", "folders": [str(work)], "roles": {}}})
+            check("project created", made.get("kind") == "project")
+            original = made["project"]
+            scope = {"kind": "project", "id": original["id"]}
+            base = successful(settings(link, "project_get", scope))["project"]["project"]
+            manual = successful(settings(link, "project_save", scope, expected_revision=base.get("revision", 0),
+                                        edit={"field": "knowledge", "auto": False, "paths": []}, reason="manual only"))["project"]["project"]
+            check("manual empty persists", manual["knowledge_auto"] is False and not manual.get("knowledge"))
+            check("stale full form refused", link.ask({"op": "save_project", "project": original}).get("kind") == "error")
+            check("blank reason refused", settings(link, "project_save", scope, expected_revision=manual["revision"],
+                  edit={"field": "instructions", "text": "x"}, reason=" ").get("kind") == "error")
+
+            def competing_writer(index):
+                other = h.Link(sock)
+                try:
+                    return settings(other, "project_save", scope, expected_revision=manual["revision"],
+                                    edit={"field": "instructions", "text": "policy " + str(index)}, reason="editor " + str(index))
+                finally:
+                    close(other)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as workers:
+                results = list(workers.map(competing_writer, (1, 2)))
+            check("two same-revision editors have exactly one winner",
+                  sorted(reply.get("kind") for reply in results) == ["dispatcher_settings", "error"])
+            current = successful(settings(link, "project_get", scope))["project"]["project"]
+            for index in range(4):
+                current = successful(settings(link, "project_save", scope, expected_revision=current["revision"],
+                    edit={"field": "instructions", "text": "Policy %d: %s" % (index, "Ж" * 25)},
+                    reason="review %d" % index))["project"]["project"]
+            check("narrow edits preserve model choices", current["roles"] == original["roles"])
+            revisions, count = pages(link, "project_history", scope, project=True)
+            check("all instruction audit read through multiple pages", revisions == list(range(2, 7)) and count > 1)
+            check("project Get excludes audit", not successful(settings(link, "project_get", scope))["project"].get("history"))
+
+            for revision in range(4):
+                successful(settings(link, "save", {"kind": "system"}, expected_revision=revision,
+                                    settings={"instructions": "System policy %d" % revision}, reason="review"))
+            role = successful(settings(link, "get", {"kind": "system"}))
+            check("role Get excludes full audit", not role["record"].get("history"))
+            revisions, count = pages(link, "history", {"kind": "system"})
+            check("all role audit read through multiple pages", revisions == [1, 2, 3, 4] and count > 1)
+            catalog_path = config / "nova/projects.json"
+            catalog = json.loads(catalog_path.read_text())
+            check("audit is durable with project", len(catalog["instruction_history"][original["id"]]) == 5)
+            close(link)
+            link = None
+            h.stop_service(service)
+            service = None
+            service = h.start_service(binary, sock, str(state / "agents"), env, log, str(out))
+            link = h.Link(sock)
+            check("same snapshot after restart", successful(settings(link, "project_get", scope))["project"]["project"] == current)
+            check("same role rules after restart", successful(settings(link, "get", {"kind": "system"}))["effective"] == role["effective"])
+            before = catalog_path.read_bytes()
+            catalog_path.write_bytes(b"{broken")
+            rejected = settings(link, "project_save", scope, expected_revision=current["revision"],
+                                edit={"field": "knowledge", "auto": True, "paths": []}, reason="auto")
+            check("broken catalog refused without overwrite", rejected.get("kind") == "error" and catalog_path.read_bytes() == b"{broken")
+            cached = link.ask({"op": "projects"})["projects"]
+            check("failed candidate not published", next(p for p in cached if p["id"] == original["id"]) == current)
+            catalog_path.write_bytes(before)
+            check("reads recover after catalog repair", successful(settings(link, "project_get", scope))["project"]["project"] == current)
+        finally:
+            if link is not None:
+                close(link)
+            if service is not None and service.poll() is None:
+                h.stop_service(service)
+            (out / "checks.json").write_text(json.dumps(checks, ensure_ascii=False, indent=2) + "\n")
+    print("passed %d checks: %s" % (len(checks), out), flush=True)
+
+
+if __name__ == "__main__":
+    main()

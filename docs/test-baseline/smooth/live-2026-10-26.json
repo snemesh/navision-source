@@ -1,0 +1,214 @@
+{
+ "all": {
+  "frames": 14399,
+  "secs": 119.992,
+  "fps": 120.0,
+  "refresh_ms": 8.333,
+  "vsync": true,
+  "missed_vblanks": 1,
+  "missed_percent": 0.01,
+  "worst_gap_vblanks": 2,
+  "worst_gap_ms": 16.67,
+  "hitch_ms_per_s": 0.07,
+  "latency_p50_ms": 16.36,
+  "latency_p95_ms": 16.68,
+  "latency_max_ms": 24.96,
+  "latency_p50_periods": 1.96,
+  "latency_p95_periods": 2.0,
+  "discarded": 0,
+  "flags": [
+   7
+  ]
+ },
+ "steps": {
+  "idle": {
+   "frames": 1388,
+   "secs": 11.558,
+   "fps": 120.0,
+   "refresh_ms": 8.333,
+   "vsync": true,
+   "missed_vblanks": 0,
+   "missed_percent": 0.0,
+   "worst_gap_vblanks": 1,
+   "worst_gap_ms": 8.33,
+   "hitch_ms_per_s": 0.0,
+   "latency_p50_ms": 16.61,
+   "latency_p95_ms": 16.69,
+   "latency_max_ms": 16.74,
+   "latency_p50_periods": 1.99,
+   "latency_p95_periods": 2.0,
+   "discarded": 0,
+   "flags": [
+    7
+   ]
+  },
+  "open-files": {
+   "frames": 1208,
+   "secs": 10.058,
+   "fps": 120.0,
+   "refresh_ms": 8.333,
+   "vsync": true,
+   "missed_vblanks": 0,
+   "missed_percent": 0.0,
+   "worst_gap_vblanks": 1,
+   "worst_gap_ms": 8.33,
+   "hitch_ms_per_s": 0.0,
+   "latency_p50_ms": 16.02,
+   "latency_p95_ms": 16.1,
+   "latency_max_ms": 16.58,
+   "latency_p50_periods": 1.92,
+   "latency_p95_periods": 1.93,
+   "discarded": 0,
+   "flags": [
+    7
+   ]
+  },
+  "scroll-wheel": {
+   "frames": 934,
+   "secs": 7.775,
+   "fps": 120.0,
+   "refresh_ms": 8.333,
+   "vsync": true,
+   "missed_vblanks": 0,
+   "missed_percent": 0.0,
+   "worst_gap_vblanks": 1,
+   "worst_gap_ms": 8.33,
+   "hitch_ms_per_s": 0.0,
+   "latency_p50_ms": 15.99,
+   "latency_p95_ms": 16.07,
+   "latency_max_ms": 16.22,
+   "latency_p50_periods": 1.92,
+   "latency_p95_periods": 1.93,
+   "discarded": 0,
+   "flags": [
+    7
+   ]
+  },
+  "scroll-smooth": {
+   "frames": 344,
+   "secs": 2.858,
+   "fps": 120.0,
+   "refresh_ms": 8.333,
+   "vsync": true,
+   "missed_vblanks": 0,
+   "missed_percent": 0.0,
+   "worst_gap_vblanks": 1,
+   "worst_gap_ms": 8.33,
+   "hitch_ms_per_s": 0.0,
+   "latency_p50_ms": 15.98,
+   "latency_p95_ms": 16.06,
+   "latency_max_ms": 16.1,
+   "latency_p50_periods": 1.92,
+   "latency_p95_periods": 1.93,
+   "discarded": 0,
+   "flags": [
+    7
+   ]
+  },
+  "drag-window": {
+   "frames": 344,
+   "secs": 2.858,
+   "fps": 120.0,
+   "refresh_ms": 8.333,
+   "vsync": true,
+   "missed_vblanks": 0,
+   "missed_percent": 0.0,
+   "worst_gap_vblanks": 1,
+   "worst_gap_ms": 8.33,
+   "hitch_ms_per_s": 0.0,
+   "latency_p50_ms": 15.94,
+   "latency_p95_ms": 16.09,
+   "latency_max_ms": 16.2,
+   "latency_p50_periods": 1.91,
+   "latency_p95_periods": 1.93,
+   "discarded": 0,
+   "flags": [
+    7
+   ]
+  },
+  "close-files": {
+   "frames": 638,
+   "secs": 5.308,
+   "fps": 120.0,
+   "refresh_ms": 8.333,
+   "vsync": true,
+   "missed_vblanks": 0,
+   "missed_percent": 0.0,
+   "worst_gap_vblanks": 1,
+   "worst_gap_ms": 8.33,
+   "hitch_ms_per_s": 0.0,
+   "latency_p50_ms": 16.43,
+   "latency_p95_ms": 16.7,
+   "latency_max_ms": 16.74,
+   "latency_p50_periods": 1.97,
+   "latency_p95_periods": 2.0,
+   "discarded": 0,
+   "flags": [
+    7
+   ]
+  },
+  "switch-desktop": {
+   "frames": 760,
+   "secs": 6.325,
+   "fps": 120.0,
+   "refresh_ms": 8.333,
+   "vsync": true,
+   "missed_vblanks": 0,
+   "missed_percent": 0.0,
+   "worst_gap_vblanks": 1,
+   "worst_gap_ms": 8.33,
+   "hitch_ms_per_s": 0.0,
+   "latency_p50_ms": 16.54,
+   "latency_p95_ms": 16.7,
+   "latency_max_ms": 24.96,
+   "latency_p50_periods": 1.98,
+   "latency_p95_periods": 2.0,
+   "discarded": 0,
+   "flags": [
+    7
+   ]
+  },
+  "pointer-move": {
+   "frames": 1047,
+   "secs": 8.717,
+   "fps": 120.0,
+   "refresh_ms": 8.333,
+   "vsync": true,
+   "missed_vblanks": 0,
+   "missed_percent": 0.0,
+   "worst_gap_vblanks": 1,
+   "worst_gap_ms": 8.34,
+   "hitch_ms_per_s": 0.0,
+   "latency_p50_ms": 16.44,
+   "latency_p95_ms": 16.68,
+   "latency_max_ms": 16.77,
+   "latency_p50_periods": 1.97,
+   "latency_p95_periods": 2.0,
+   "discarded": 0,
+   "flags": [
+    7
+   ]
+  },
+  "idle-after": {
+   "frames": 7554,
+   "secs": 62.942,
+   "fps": 120.0,
+   "refresh_ms": 8.333,
+   "vsync": true,
+   "missed_vblanks": 0,
+   "missed_percent": 0.0,
+   "worst_gap_vblanks": 1,
+   "worst_gap_ms": 8.33,
+   "hitch_ms_per_s": 0.0,
+   "latency_p50_ms": 16.51,
+   "latency_p95_ms": 16.69,
+   "latency_max_ms": 16.77,
+   "latency_p50_periods": 1.98,
+   "latency_p95_periods": 2.0,
+   "discarded": 0,
+   "flags": [
+    7
+   ]
+  }
+ }
+}

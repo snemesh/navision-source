@@ -1,0 +1,73 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Give NovaOS's tools to the user's own AI agents: register scripts/nova-mcp as
+# the MCP server "nova" with Claude Code and Codex (user scope: every project).
+# System Brain's agents already get it from nova-agentd under the same name.
+#
+#   install-mcp            register (again) with every CLI that is installed
+#   install-mcp --remove   unregister
+#
+# The agents then see the screen or a part of it, ask the user to point at
+# something (pick_screenshot), mark screenshots up, open them in Разметка and
+# copy them — and manage windows and desktops.
+set -u
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+SERVER="$ROOT/scripts/nova-mcp"
+NAME=nova
+case "${1:-}" in
+    '') remove= ;;
+    --remove) remove=1 ;;
+    *) sed -n '7,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+# scripts/nova-mcp runs the installed release's nova-mcp, else this checkout's.
+[ -x /usr/lib/novaos/current/target/release/nova-mcp ] || [ -x "$ROOT/target/release/nova-mcp" ] \
+    || echo "Install NovaOS (scripts/promote) or build it here: cd $ROOT && cargo build --release --workspace --bins" >&2
+
+done_any=
+if command -v claude >/dev/null 2>&1; then
+    claude mcp remove --scope user "$NAME" >/dev/null 2>&1 || true
+    if [ -z "$remove" ]; then
+        if claude mcp add --scope user "$NAME" -- "$SERVER" >/dev/null; then
+            echo "Claude Code: MCP server «$NAME» → $SERVER"
+        else
+            echo "Claude Code: could not add the server (claude mcp add)" >&2
+        fi
+    else
+        echo "Claude Code: MCP server «$NAME» removed"
+    fi
+    done_any=1
+fi
+if command -v codex >/dev/null 2>&1; then
+    codex mcp remove "$NAME" >/dev/null 2>&1 || true
+    if [ -z "$remove" ]; then
+        if codex mcp add "$NAME" -- "$SERVER" >/dev/null; then
+            # pick_screenshot waits for the user: more than Codex's minute.
+            config="${CODEX_HOME:-$HOME/.codex}/config.toml"
+            if [ -f "$config" ] && command -v python3 >/dev/null 2>&1; then
+                python3 -I - "$config" "$NAME" <<'PY'
+import re, sys
+path, name = sys.argv[1], sys.argv[2]
+text = open(path).read()
+head = "[mcp_servers.%s]" % name
+start = text.find(head)
+if start >= 0:
+    end = text.find("\n[", start + len(head))
+    end = len(text) if end < 0 else end
+    section = text[start:end]
+    if "tool_timeout_sec" not in section:
+        section = section.rstrip("\n") + "\ntool_timeout_sec = 900\n"
+        text = text[:start] + section + text[end:]
+        open(path, "w").write(text)
+PY
+            fi
+            echo "Codex: MCP server «$NAME» → $SERVER"
+        else
+            echo "Codex: could not add the server (codex mcp add)" >&2
+        fi
+    else
+        echo "Codex: MCP server «$NAME» removed"
+    fi
+    done_any=1
+fi
+[ -n "$done_any" ] || echo "Neither claude nor codex is installed" >&2

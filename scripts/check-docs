@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# The doc comments' links lead somewhere: `cargo doc` of the packages named
+# (`-p a -p b`, as scripts/ci-affected prints them, or `--workspace`) with
+# rustdoc's warnings as errors — a link to an item renamed or gone, a name
+# that is both a function and a module, an unclosed tag.
+#
+#     scripts/check-docs --workspace
+#     scripts/check-docs -p nova-comp -p nova-files
+#
+# Private items are documented too (the docs are the code base's own), so a
+# public comment may link to a private item: that lint is off. Remote
+# Navision (`nova-remote*`) is not checked here: its comments are its own
+# line's to mend.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# Packages whose binary has the name of another package's library
+# (`nova-brain-app`'s bin `nova-brain` and the lib `nova_brain`): in one
+# `cargo doc` both write `target/doc/nova_brain` at once, and rustdoc fails
+# now and then with «No such file or directory». They go in a run of their
+# own, after the rest. Found from the manifests, not listed by hand: every
+# new `nova-<имя>-app` beside a `nova-<имя>` model is one (#1752).
+mapfile -t apart < <(cargo metadata --no-deps --format-version 1 --locked | python3 -c '
+import json, sys
+pkgs = json.load(sys.stdin)["packages"]
+norm = lambda n: n.replace("-", "_")
+libs = {norm(t["name"]): p["name"] for p in pkgs for t in p["targets"] if "lib" in t["kind"]}
+print("\n".join(sorted({p["name"] for p in pkgs for t in p["targets"]
+    if "bin" in t["kind"] and libs.get(norm(t["name"]), p["name"]) != p["name"]})))
+')
+later=()
+
+args=()
+prev=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --workspace)
+            args+=(--workspace)
+            for dir in crates/nova-remote*/; do
+                args+=(--exclude "$(basename "$dir")")
+            done
+            for pkg in "${apart[@]}"; do
+                args+=(--exclude "$pkg")
+                later+=(-p "$pkg")
+            done
+            ;;
+        -p | --package)
+            case "$2" in
+                nova-remote*) ;;
+                *)
+                    if [[ " ${apart[*]} " == *" $2 "* ]]; then
+                        later+=(-p "$2")
+                    else
+                        args+=(-p "$2")
+                    fi
+                    ;;
+            esac
+            shift
+            ;;
+        -*) args+=("$1") ;;
+        *)
+            # A word after a cargo flag is that flag's value (`--jobs 4`). A
+            # word on its own is no package scope: taken for one, it left
+            # «nothing to check», and the run passed having checked nothing
+            # (check-ci's OUT_DIR in the night's set, #2626).
+            if [[ "$prev" != -* ]]; then
+                echo "check-docs: «$1» is neither --workspace, -p PACKAGE nor a cargo flag" >&2
+                exit 2
+            fi
+            args+=("$1")
+            ;;
+    esac
+    prev=$1
+    shift
+done
+# Only flags left (`--locked`): no package of the first run.
+first=0
+for a in "${args[@]}"; do
+    case "$a" in -p | --workspace) first=1 ;; esac
+done
+if [ $first -eq 0 ] && [ ${#later[@]} -eq 0 ]; then
+    echo "check-docs: nothing to check"
+    exit 0
+fi
+flags=()
+for a in "${args[@]}"; do
+    case "$a" in -*) [ "$a" = -p ] || [ "$a" = --workspace ] || [ "$a" = --exclude ] || flags+=("$a") ;; esac
+done
+export RUSTDOCFLAGS="-D warnings -A rustdoc::private_intra_doc_links"
+if [ $first -eq 1 ]; then
+    cargo doc --no-deps --document-private-items "${args[@]}"
+fi
+if [ ${#later[@]} -gt 0 ]; then
+    cargo doc --no-deps --document-private-items "${later[@]}" "${flags[@]}"
+fi

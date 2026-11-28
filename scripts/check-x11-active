@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check what NovaOS tells X11 apps is the active window
+(`_NET_ACTIVE_WINDOW`), against a headless NovaOS: `x11-probe --focus-menu 1`
+opens its window, then a menu (override-redirect popup) and gives the menu
+the X input focus, as Wine does with a tray menu.
+
+Smithay's XWM wrote the root there on every X focus change, even inside one
+app (`vendor/smithay/NOVAOS-PATCH.md`). Wine takes the root for the desktop
+and makes it its foreground window: Battle.net's tray menu closed ~4 ms
+after it opened (2026-10-31). The active window must be the focused X11
+window, and stay it while the app moves the focus to its own menu.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins
+    cargo build --release -p nova-comp --example x11-probe
+    scripts/check-x11-active [OUT_DIR]
+
+Skips without Xwayland or the probe. Needs a GPU render node (or
+NOVA_SOFTWARE_RENDER=1).
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, ROOT, TARGET, Checks, Desk, skip, wait_for  # noqa: E402
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(TARGET, "check-x11-active")
+PROBE = os.path.join(RELEASE, "examples", "x11-probe")
+# A start under load; the probe's menu comes a second after its window.
+WAIT = 15
+# How long the active window is watched after the menu took the focus: the
+# root came within milliseconds before the fix.
+SETTLE = 1.0
+
+
+def said(path):
+    return [l.strip() for l in open(path, errors="replace")] if os.path.exists(path) else []
+
+
+def turned_away(d, display):
+    """An X client with `display` but not its cookie (an agent of a sandbox
+    copy, whose cage hides this session's runtime folder: #753) cannot connect."""
+    env = dict(d.env, DISPLAY=display)
+    env.pop("XAUTHORITY", None)
+    p = subprocess.Popen([PROBE, "--title", "Stranger Probe"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        out, _ = p.communicate(timeout=WAIT)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, _ = p.communicate()
+    print("  without the cookie: " + (out.strip().splitlines() or ["(nothing)"])[-1])
+    return p.returncode != 0 and "x11-probe: connected" not in out
+
+
+def main():
+    if not os.path.exists(PROBE):
+        skip("x11-probe is not built")
+    if shutil.which("Xwayland") is None:
+        skip("Xwayland is not installed")
+    os.makedirs(OUT, exist_ok=True)
+    checks = Checks()
+    log = os.path.join(OUT, "x11-probe.log")
+    with Desk("xa%d" % os.getpid(), OUT) as d:
+        # NovaOS's own X display, as it gives it to the apps it starts.
+        shown = wait_for(lambda: re.search(r'X11 apps can connect.*display="?(:\d+)', re.sub(r"\x1b\[[0-9;]*m", "", open(d.log_path, errors="replace").read())), WAIT, d.alive)
+        if not shown:
+            skip("NovaOS gave no X display")
+        d.spawn([PROBE, "--focus-menu", "1", "--title", "Active Probe"], env=d.x11_env(shown.group(1)), log="x11-probe.log")
+        checks.check(d.wait_window(lambda w: w.get("title") == "Active Probe") is not None, "its window comes")
+        checks.check(turned_away(d, shown.group(1)), "a program without the display's cookie is turned away")
+        checks.check(wait_for(lambda: "x11-probe: active window ours" in said(log), WAIT, d.alive) is not None,
+                     "its focused window is the active one")
+        focused = wait_for(lambda: "x11-probe: gave its menu the input focus" in said(log), WAIT, d.alive)
+        checks.check(focused is not None, "its menu takes the input focus")
+        time.sleep(SETTLE)
+        lines = said(log)
+        after = lines[lines.index("x11-probe: gave its menu the input focus") + 1:] if focused else []
+        changed = [l for l in after if l.startswith("x11-probe: active window")]
+        print("  after the menu: " + ("; ".join(changed) if changed else "the active window stayed"))
+        told = [l for l in lines if l.startswith("x11-probe: active window")]
+        checks.check(focused is not None and not changed and told[-1:] == ["x11-probe: active window ours"],
+                     "the active window stays its own while its menu has the focus")
+    checks.finish(OUT)
+
+
+if __name__ == "__main__":
+    os.chdir(ROOT)
+    main()

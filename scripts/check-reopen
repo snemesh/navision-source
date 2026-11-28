@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that programs which cannot reconnect come back after a restart of
+NovaOS (crates/nova-comp/src/session/reopen/, docs/adr/0004-foreign-windows-survive-restart.md).
+
+A headless NovaOS runs under nova-hold, as a session does, on a home of its
+own. A GTK 3 app, installed by a .desktop file of that home, is started as
+the command bar starts it (`nova-ctl launch`) and Chrome as the dock's
+browser (its .desktop app), on a profile of its own with a page open; both
+windows are moved. After `nova-ctl restart now`:
+
+- the GTK app is a new process, its window on its desktop at its place;
+- Chrome has its window back with the page (`--restore-last-session`) at its
+  place (xx-session-management), and no second window;
+- a program whose window is its child's and which lives on for a while
+  after its window is gone is awaited and started again once it ends;
+- a program that reconnects by itself (here «Диски», on nova-app, started
+  from a .desktop file as any app) keeps its process, and no copy starts;
+- a GTK app the check started itself, not NovaOS, does not come back.
+
+Then the session ends and a new one starts on the same home: nothing is
+started again (a new login is not a restart).
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-hold -p nova-disks-app
+    scripts/check-reopen [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL, NOVA_HOLD and NOVA_DISKS name them. Needs a GPU render node, Google Chrome and
+GTK 3's Python bindings. Never touches the desktop on the monitor or the
+user's D-Bus.
+"""
+
+import json
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import has_gpu  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+HOLD = os.environ.get("NOVA_HOLD") or os.path.join(TARGET, "release", "nova-hold")
+DISKS = os.environ.get("NOVA_DISKS") or os.path.join(TARGET, "release", "nova-disks")
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-reopen-")
+os.makedirs(OUT, exist_ok=True)
+CHROME = shutil.which("google-chrome-stable") or shutil.which("google-chrome")
+# Longer than the layout snapshot takes to settle (its SETTLE, 1 s).
+SETTLE = 2.5
+# A window shows in about a second on a quiet machine, Chrome's first one in
+# several under load; a wait ends as soon as it is there.
+WINDOW_WAIT = 60
+# How long the slow probe's starter lives on after its window: the new
+# NovaOS is up well before, so it must await the old process's end.
+LINGER = 4
+
+failures = []
+
+GTK_PROBE = """
+import sys, gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib
+GLib.set_prgname(sys.argv[1])
+w = Gtk.Window(title=sys.argv[1])
+w.set_default_size(420, 260)
+w.connect("destroy", Gtk.main_quit)
+w.show_all()
+Gtk.main()
+"""
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def skip(why):
+    print("skip: " + why)
+    sys.exit(77)
+
+
+def until(fn, secs):
+    end = time.time() + secs
+    while time.time() < end:
+        v = fn()
+        if v:
+            return v
+        time.sleep(0.2)  # between polls; `secs` is the real limit
+    return None
+
+
+class Session:
+    """NovaOS under nova-hold on `home`, until `end`."""
+
+    def __init__(self, home, n):
+        self.n = n
+        self.runtime = tempfile.mkdtemp(prefix="ro-", dir="/tmp")
+        self.socket = "wayland-reopen"
+        env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "NOVA_COMP_SOCKET", "DISPLAY", "NOVA_HOLD_PID", "NOVA_WAYLAND_FD")}
+        env.update(XDG_RUNTIME_DIR=self.runtime, NOVA_WAYLAND_SOCKET=self.socket, HOME=os.environ["HOME"],
+                   XDG_CONFIG_HOME=os.path.join(home, "config"), XDG_STATE_HOME=os.path.join(home, "state"),
+                   XDG_DATA_HOME=os.path.join(home, "data"), NOVA_ACCESS="0", NOVA_DISKS_FAKE="instant")
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket, NOVA_COMP_SOCKET=os.path.join(self.runtime, "nova", "comp-%s.sock" % self.socket))
+        browser = " ".join(shlex.quote(a) for a in [CHROME, "--ozone-platform=wayland", "--user-data-dir=" + os.path.join(home, "chrome"),
+                                                     "--no-first-run", "--no-default-browser-check", "--password-store=basic",
+                                                     "--enable-features=WaylandSessionManagement"])
+        log = os.path.join(OUT, "nova-comp-%d.log" % n)
+        with open(os.path.join(OUT, "nova-hold-%d.log" % n), "w") as out:
+            self.hold = subprocess.Popen([HOLD, log, "75", COMP, "--backend", "headless", "--size", "1600x1000", "--scale", "1",
+                                          "--layout-snapshot", "--restart-exit", "75", "--browser", browser],
+                                         env=env, stdout=out, stderr=subprocess.STDOUT)
+        self.answers()
+
+    def answers(self):
+        if not until(lambda: self.ctl("windows", "--json").returncode == 0, 30):
+            raise SystemExit("NovaOS did not start, see %s" % OUT)
+
+    def ctl(self, *args):
+        try:
+            # nova-ctl answers at once or not at all (NovaOS going away
+            # mid-call): 10 s cuts such a call, and until() sees no answer.
+            return subprocess.run([CTL, *map(str, args)], env=self.env, capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(args, 1, "", "timeout")
+
+    def windows(self):
+        try:
+            return json.loads(self.ctl("windows", "--json").stdout)
+        except json.JSONDecodeError:
+            return []
+
+    def window(self, pred):
+        return next((w for w in self.windows() if pred(w)), None)
+
+    def comp_pid(self):
+        path = "/proc/%d/task/%d/children" % (self.hold.pid, self.hold.pid)
+        try:
+            with open(path) as f:
+                kids = f.read().split()
+        except OSError:
+            return None
+        return int(kids[0]) if kids else None
+
+    def end(self):
+        """The session ends: the compositor is stopped on purpose, and the
+        holder with it."""
+        pid = self.comp_pid()
+        if pid:
+            os.kill(pid, signal.SIGTERM)
+        try:
+            # A stopped headless NovaOS ends in well under a second; 20 s is a
+            # loaded machine, then the holder is killed for good.
+            self.hold.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self.hold.kill()
+            self.hold.wait()
+        shutil.rmtree(self.runtime, ignore_errors=True)
+
+
+def gtk(w):
+    return w.get("app_id") == "reopen-gtk"
+
+
+def slow(w):
+    return w.get("app_id") == "reopen-slow"
+
+
+def disks(w):
+    return w.get("app_id") == "nova-disks"
+
+
+def outsider(w):
+    return w.get("app_id") == "reopen-outsider"
+
+
+def chrome(w):
+    return "chrome" in (w.get("app_id") or "").lower()
+
+
+def at(w, ws, x):
+    return bool(w) and w.get("workspace") == ws and round(w.get("frame", {}).get("x", -1)) == x
+
+
+def main():
+    for b in (COMP, CTL, HOLD, DISKS):
+        if not os.access(b, os.X_OK):
+            raise SystemExit("missing %s: cargo build --release -p nova-comp -p nova-ctl -p nova-hold -p nova-disks-app" % b)
+    if not has_gpu():
+        skip("no GPU render node")
+    if not CHROME:
+        skip("no Google Chrome")
+    if subprocess.run(["python3", "-c", "import gi; gi.require_version('Gtk', '3.0')"], capture_output=True).returncode != 0:
+        skip("no GTK 3 Python bindings")
+    home = tempfile.mkdtemp(prefix="check-reopen-home-")
+    os.makedirs(os.path.join(home, "config", "nova"))
+    with open(os.path.join(home, "config", "nova", "settings.json"), "w") as f:
+        json.dump({"motion": False}, f)
+    probe = os.path.join(home, "gtk_probe.py")
+    with open(probe, "w") as f:
+        f.write(GTK_PROBE)
+    apps = os.path.join(home, "data", "applications")
+    os.makedirs(apps)
+    with open(os.path.join(apps, "reopen-gtk.desktop"), "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=Проба GTK\nExec=python3 %s reopen-gtk\nStartupWMClass=reopen-gtk\n" % probe)
+    with open(os.path.join(apps, "reopen-disks.desktop"), "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=Проба Диски\nExec=%s\n" % DISKS)
+    # Its window is a child's; the program NovaOS started outlives it by LINGER s.
+    with open(os.path.join(apps, "reopen-slow.desktop"), "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=Проба с хвостом\nExec=sh -c \"python3 %s reopen-slow; sleep %d\"\n" % (probe, LINGER))
+    page = os.path.join(home, "page.html")
+    with open(page, "w") as f:
+        f.write("<title>pageA</title>A")
+    s = Session(home, 1)
+    try:
+        print("before the restart:")
+        check(s.ctl("launch", "Проба GTK").returncode == 0, "NovaOS starts the GTK app")
+        g = until(lambda: s.window(gtk), WINDOW_WAIT)
+        check(g is not None, "its window shows")
+        check(s.ctl("launch", "Google Chrome").returncode == 0, "NovaOS starts the browser")
+        c = until(lambda: s.window(chrome), WINDOW_WAIT)
+        check(c is not None, "Chrome's window shows")
+        if g is None or c is None:
+            return
+        # A page in that window: the running Chrome takes it as a new tab.
+        subprocess.run([CHROME, "--user-data-dir=" + os.path.join(home, "chrome"), "file://" + page], env=s.env, capture_output=True, timeout=60)
+        check(until(lambda: "pageA" in ((s.window(chrome) or {}).get("title") or ""), 30) is not None, "Chrome shows the page")
+        check(s.ctl("launch", "Проба с хвостом").returncode == 0, "NovaOS starts the program with a tail")
+        check(until(lambda: s.window(slow), WINDOW_WAIT) is not None, "its child's window shows")
+        check(s.ctl("launch", "Проба Диски").returncode == 0, "NovaOS starts «Диски» as an installed app")
+        check(until(lambda: s.window(disks), WINDOW_WAIT) is not None, "its window shows")
+        others = subprocess.Popen(["python3", probe, "reopen-outsider"], env=s.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        check(until(lambda: s.window(outsider), WINDOW_WAIT) is not None, "an app NovaOS did not start shows too")
+        s.ctl("move", g["id"], "--workspace", "2")
+        s.ctl("move", g["id"], 300, 200)
+        s.ctl("move", c["id"], "--workspace", "3")
+        s.ctl("move", c["id"], 200, 150)
+        time.sleep(SETTLE)
+        gpid = s.window(gtk)["pid"]
+        spid = s.window(slow)["pid"]
+        dpid = s.window(disks)["pid"]
+
+        print("after `nova-ctl restart now`:")
+        old = s.comp_pid()
+        s.ctl("restart", "now")
+        check(until(lambda: s.comp_pid() not in (None, old), 30) is not None, "nova-hold starts NovaOS again")
+        s.answers()
+        g2 = until(lambda: s.window(gtk), WINDOW_WAIT)
+        check(g2 is not None and g2.get("pid") != gpid, "the GTK app is started again, a new process: %s" % g2)
+        check(until(lambda: at(s.window(gtk), 2, 300), 10) is not None, "its window is on desktop 2 at x 300: %s" % s.window(gtk))
+        c2 = until(lambda: s.window(chrome), WINDOW_WAIT)
+        check(c2 is not None, "Chrome is back")
+        check(until(lambda: "pageA" in ((s.window(chrome) or {}).get("title") or ""), 30) is not None, "with its page: %s" % s.window(chrome))
+        check(until(lambda: at(s.window(chrome), 3, 200), 10) is not None, "on desktop 3 at x 200: %s" % s.window(chrome))
+        d2 = until(lambda: s.window(disks), WINDOW_WAIT)
+        check(d2 is not None and d2.get("pid") == dpid, "«Диски» came back by itself, the same process: %s" % d2)
+        restarted = time.time()
+        s2 = until(lambda: s.window(slow), WINDOW_WAIT + LINGER)
+        check(s2 is not None and s2.get("pid") != spid, "the program with a tail is started again: %s" % s2)
+        check(time.time() - restarted >= LINGER - 1.5 or s2 is None, "only once its old process ended (%.1f s, it lingered %d s)" % (time.time() - restarted, LINGER))
+        time.sleep(SETTLE)
+        check(len([w for w in s.windows() if disks(w)]) == 1, "and no copy of it is started")
+        check(len([w for w in s.windows() if chrome(w)]) == 1, "one Chrome window, no empty one besides")
+        check(s.window(outsider) is None and others.poll() is not None, "the app NovaOS did not start is not started again")
+        snapshot = os.path.join(home, "state", "nova", "layout.json")
+        kept = json.load(open(snapshot)).get("apps", []) if os.path.exists(snapshot) else []
+        names = sorted(["Браузер", "Проба Диски", "Проба GTK", "Проба с хвостом"])
+        check(sorted(a["name"] for a in kept) == names, "the snapshot keeps every program NovaOS started: %s" % [a.get("name") for a in kept])
+    finally:
+        s.end()
+
+    print("a new session on the same home:")
+    s = Session(home, 2)
+    try:
+        time.sleep(SETTLE * 2)
+        check(not s.windows(), "nothing is started again: %s" % s.windows())
+    finally:
+        s.end()
+        shutil.rmtree(home, ignore_errors=True)
+    if failures:
+        print("\n%d check(s) failed; logs in %s" % (len(failures), OUT))
+        sys.exit(1)
+    print("\nall checks passed; logs in %s" % OUT)
+
+
+if __name__ == "__main__":
+    main()

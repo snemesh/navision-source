@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Keeps copies from coming back (CLAUDE.md, rules 1 and 3; ARCHITECTURE.md,
+«Общие помощники»). Fails, naming file and line, when:
+
+  1. an #[allow(...)] or #[expect(...)] gives no reason on its own line
+     (a `// why` comment or `reason = "..."`);
+  2. code spells out again what a shared helper does (RULES below: the
+     pattern, where it may live, what to use instead) — among them motion
+     timed off the wall clock instead of nova_anim::clock, which a test
+     slows (NOVA_SLOW_MOTION);
+  3. a block of code appears in two crates and is not in the list of
+     known copies (scripts/hygiene-clones): a clone detector over
+     normalised lines, tests left out;
+  4. a file has more than MAX_CODE_LINES lines of code (CLAUDE.md, rule 1):
+     lines before the #[cfg(test)] module written in it that are not blank
+     or comments;
+  5. a file has more lines of code longer than MAX_LINE characters than
+     scripts/hygiene-long-lines lets it: NovaOS has no rustfmt (it would
+     rewrite every file), so the long lines it has stay counted and new
+     ones are wrapped by hand;
+  6. where Remote Navision's client draws the shell itself (CLIENT_MOTION
+     below) it makes motion of its own — a spring, a fade, a curve, an
+     animated value or a duration — instead of taking the shell's own
+     (Role::, nova-shell-live), so it would move other than the server;
+  7. the compositor knows Remote Navision outside backend/remote/ in more
+     places than scripts/hygiene-remote-aware lets a file (REMOTE below):
+     the remote backend is an adapter, and what the rest of nova-comp
+     asks of it goes through its port, so that list only shrinks;
+  8. where the compositor moves what the client moves too (SERVER_MOTION
+     below: the modules of motions the registry gives the client,
+     backend/remote/registry.rs, `Shared`) it makes motion of its own
+     instead of taking it from the shared crates (nova-anim,
+     nova-shell-live, nova-shell-ui), so the client, which moves it with
+     those, would move it otherwise;
+  9. a rule of scripts/hygiene.d/ fails: a module there either counts
+     what it looks for per file (`count`), and the counts may only go
+     down from the list it keeps (`scripts/hygiene-<NAME>`, a ratchet like
+     rules 5 and 7), or checks something whole (`check`). A new rule is a
+     new module there, not a branch here (README in that folder).
+
+  scripts/check-hygiene            check the workspace
+  scripts/check-hygiene --clones   print every copy found, known or not
+  scripts/check-hygiene --update   rewrite scripts/hygiene-clones,
+                                   scripts/hygiene-long-lines and
+                                   scripts/hygiene-remote-aware and the
+                                   lists of scripts/hygiene.d/ from what is found now
+
+Reads files only; takes a couple of seconds.
+"""
+
+import collections
+import hashlib
+import importlib.util
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+PLUGINS = os.path.join(ROOT, "scripts", "hygiene.d")
+# The rules' shared walkers (_files.py) import as a module of that folder.
+sys.path.insert(0, PLUGINS)
+import _files  # noqa: E402
+KNOWN = os.path.join(ROOT, "scripts", "hygiene-clones")
+# Lines in a window of the clone detector: shorter runs are idiom, not copies.
+WINDOW = 10
+
+# (what, pattern, files where it belongs, what to use instead)
+RULES = [
+    ("склонение после числа", r"%\s*100\b", ["crates/nova-words/"], "nova_words::plural / count"),
+    ("обёртка обрезки текста", r"\bfn\s+ellipsize\s*\(", ["crates/nova-paint/src/text.rs", "crates/nova-raster/src/text/", "crates/nova-render/src/text/"], "Measure::ellipsize"),
+    ("id тени вручную", r"-sh\{|rsplit_once\(\"-sh\"\)", ["crates/nova-paint/src/prim.rs"], "Prim::shadow_id / shadow_group"),
+    ("единицы размера вручную", r"\"(КБ|МБ|ГБ|ТБ)\"", ["crates/nova-words/", "crates/nova-disks/src/resize.rs"], "nova_words::size"),
+    ("процентное кодирование вручную", r"%\{b:02X\}|\(b'%',", ["crates/nova-paths/src/uri.rs"], "nova_paths::uri"),
+    ("папки XDG вручную", r"var(_os)?\(\"XDG_(CONFIG|DATA|STATE|CACHE)_HOME\"\)|var(_os)?\(\"XDG_DATA_DIRS\"\)", ["crates/nova-paths/src/xdg.rs", "crates/nova-agentd/"], "nova_paths::xdg"),
+    ("user-dirs.dirs вручную", r"\"user-dirs\.dirs\"", ["crates/nova-paths/src/xdg.rs"], "nova_paths::xdg::user_dirs"),
+    ("потомок, привязанный к родителю, вручную", r"PR_SET_PDEATHSIG", ["crates/nova-child/src/lib.rs"], "nova_child::bind_to_parent"),
+    ("время анимации вручную", r"(duration_since\([^)]*\)|elapsed\(\))\.as_secs_f32\(\)", ["crates/nova-anim/"], "nova_anim::clock::between / since / span"),
+    ("клиент службы вручную", r"^(pub )?const READ_BUDGET\b|PROTOCOL\s*=>\s*running\.greeted", ["crates/nova-child/"], "nova_child::Link"),
+]
+# Where the client moves what it draws itself, it takes the shell's own
+# motion (Role::, nova-shell-live) and makes none: (what, pattern, where
+# it applies, where not, what to use instead). Tests and the sound's
+# clock (audio/) are not motion.
+CLIENT_MOTION = (
+    "своё движение в клиенте",
+    r"\bSpring::new\b|\bFade\s*\{|\bCubicBezier\s*\{|\bAnimated::new\(|\bDuration::from_millis\(|\bSpring\s*\{|\bRole\s*\{",
+    ["crates/nova-remote-client/src/local/", "crates/nova-remote-client/src/apps/", "crates/nova-remote-app/src/"],
+    ["/audio/"],
+    "Role:: и числа nova-shell-live",
+)
+# Where the compositor moves what the registry leaves to the client
+# (`OnClient::Shared`): the numbers of that motion come from the shared
+# crates, which the client steps too; a number here would move only the
+# server. Literal durations only: a time passed in is no number of motion.
+# (what, pattern, where it applies, where not, what to use instead)
+SERVER_MOTION = (
+    "своё движение компоновщика в движении клиента",
+    r"\bSpring::new\b|\bFade\s*\{|\bCubicBezier\s*\{|\bAnimated::new\(|\bDuration::from_millis\(\s*\d|\bSpring\s*\{|\bRole\s*\{",
+    ["crates/nova-comp/src/chrome/", "crates/nova-comp/src/windows/", "crates/nova-comp/src/lock/", "crates/nova-comp/src/agent/service/",
+     "crates/nova-comp/src/agent/hands/halo.rs", "crates/nova-comp/src/dictation/orb.rs", "crates/nova-comp/src/screen/shot/"],
+    # The system's typing is sound, not motion.
+    ["chrome/typing_out.rs"],
+    "Role:: и числа nova-anim, nova-shell-live, nova-shell-ui",
+)
+# A line a rule passes over, with the reason after the mark: animation
+# time from the wall clock where the time is not motion (an audio level's
+# decay, a recording's length).
+EXEMPT = {"время анимации вручную": "// wall time", SERVER_MOTION[0]: "// not motion"}
+# CLAUDE.md, rule 1: a file longer than this is divided, not added to.
+MAX_CODE_LINES = 600
+# A line of code longer than this does not fit a review's side-by-side diff.
+MAX_LINE = 160
+LONG = os.path.join(ROOT, "scripts", "hygiene-long-lines")
+# Remote Navision named in the compositor's code: its backend, its
+# protocol's types, whether the client draws a part itself.
+REMOTE = re.compile(r"backend::remote|nova_remote_protocol|\bremote_draws\b|\bclient_draws\b|\bremote::")
+REMOTE_HOME = "crates/nova-comp/src/backend/remote/"
+REMOTE_AWARE = os.path.join(ROOT, "scripts", "hygiene-remote-aware")
+# Places a rule does not look at: tests set the variables they read, and
+# examples are not shipped.
+SKIP_DIRS = ("/tests/", "/examples/", "/target/")
+
+
+def rust_files():
+    for base, dirs, files in os.walk(os.path.join(ROOT, "crates")):
+        dirs[:] = [d for d in dirs if d != "target"]
+        for name in files:
+            if name.endswith(".rs"):
+                path = os.path.join(base, name)
+                yield os.path.relpath(path, ROOT)
+
+
+def code_lines(path):
+    """(number, line) of `path` before the #[cfg(test)] module written in
+    it, without the other #[cfg(test)] items on the way (hygiene.d/_files.py)."""
+    with open(os.path.join(ROOT, path), encoding="utf-8", errors="replace") as f:
+        return _files.code_lines([line.rstrip("\n") for line in f])
+
+
+def sizes(paths):
+    bad = []
+    for path in paths:
+        n = sum(1 for _, line in code_lines(path) if line.strip() and not line.strip().startswith("//"))
+        if n > MAX_CODE_LINES:
+            bad.append(f"{path}: {n} строк кода без тестов, больше {MAX_CODE_LINES} — поделить на модули (CLAUDE.md, правило 1)")
+    return bad
+
+
+ALLOW = re.compile(r"#!?\[(allow|expect)\(")
+# `reason = "…"` among the attribute's own arguments, with words in it.
+ALLOW_REASON = re.compile(r'\breason\s*=\s*"\s*[^"\s]')
+STRING = re.compile(r'"(?:\\.|[^"\\])*"')
+
+
+def unquoted(line):
+    """`line` with its string literals blanked, every other letter in its place."""
+    return STRING.sub(lambda s: "_" * len(s.group()), line)
+
+
+def allow_has_reason(line):
+    """Whether the #[allow(...)] of `line` says why on that line: `reason =
+    "…"` in the attribute, or a `// why` comment after it. A `//` inside a
+    string of the line (an address) and a name with «reason» in it are no
+    reason."""
+    m = ALLOW.search(unquoted(line))
+    rest = line[m.end():]
+    end = unquoted(rest).find("]")
+    attr, after = (rest, "") if end < 0 else (rest[:end], rest[end + 1:])
+    return bool(ALLOW_REASON.search(attr) or re.search(r"//+!?\s*\S", unquoted(after)))
+
+
+def allows(paths):
+    bad = []
+    for path in paths:
+        with open(os.path.join(ROOT, path), encoding="utf-8", errors="replace") as f:
+            for number, line in enumerate(f, 1):
+                # An attribute written in a string (a test's sample source) is none.
+                if ALLOW.search(unquoted(line)) and not allow_has_reason(line):
+                    bad.append(f"{path}:{number}: #[allow] без причины в той же строке: {line.strip()}")
+    return bad
+
+
+def rules(paths):
+    bad = []
+    compiled = [(what, re.compile(p), homes, instead) for what, p, homes, instead in RULES]
+    motion, motion_pattern, scope, outside, motion_instead = CLIENT_MOTION
+    motion_pattern = re.compile(motion_pattern)
+    server, server_pattern, server_scope, server_outside, server_instead = SERVER_MOTION
+    server_pattern = re.compile(server_pattern)
+    for path in paths:
+        if any(s in "/" + path for s in SKIP_DIRS):
+            continue
+        client = any(path.startswith(s) for s in scope) and not any(s in path for s in outside) and os.path.basename(path) != "tests.rs"
+        shared = any(path.startswith(s) for s in server_scope) and not any(s in path for s in server_outside) and os.path.basename(path) != "tests.rs"
+        for number, line in code_lines(path):
+            text = line.split("//")[0] if not line.lstrip().startswith("///") else ""
+            for what, pattern, homes, instead in compiled:
+                if what in EXEMPT and EXEMPT[what] in line:
+                    continue
+                if pattern.search(text) and not any(path.startswith(h) for h in homes):
+                    bad.append(f"{path}:{number}: {what} — есть {instead}: {line.strip()}")
+            if client and motion_pattern.search(text):
+                bad.append(f"{path}:{number}: {motion} — есть {motion_instead}: {line.strip()}")
+            if shared and server_pattern.search(text) and EXEMPT[server] not in line:
+                bad.append(f"{path}:{number}: {server} — есть {server_instead}: {line.strip()}")
+    return bad
+
+
+def long_lines(paths):
+    """{path: [(number, length)]} of code lines over MAX_LINE characters."""
+    found = {}
+    for path in paths:
+        if any(s in "/" + path for s in SKIP_DIRS):
+            continue
+        over = [(n, len(line)) for n, line in code_lines(path) if len(line) > MAX_LINE]
+        if over:
+            found[path] = over
+    return found
+
+
+def allowed_long():
+    try:
+        with open(LONG, encoding="utf-8") as f:
+            return {p: int(n) for p, n in (line.split() for line in f if line.strip() and not line.startswith("#"))}
+    except FileNotFoundError:
+        return {}
+
+
+def lengths(found):
+    bad = []
+    allowed = allowed_long()
+    for path, over in sorted(found.items()):
+        if len(over) > allowed.get(path, 0):
+            where = ", ".join(f"{n} ({w})" for n, w in over)
+            bad.append(f"{path}: строк длиннее {MAX_LINE} знаков — {len(over)}, можно {allowed.get(path, 0)}; перенести новую (номер и длина): {where}")
+    for path, n in sorted(allowed.items()):
+        if len(found.get(path, ())) < n:
+            print(f"check-hygiene: длинных строк в {path} стало {len(found.get(path, ()))}, поправьте scripts/hygiene-long-lines", file=sys.stderr)
+    return bad
+
+
+def remote_aware(paths):
+    """{path: lines} of nova-comp's code outside backend/remote/ naming Remote Navision."""
+    found = {}
+    for path in paths:
+        if not path.startswith("crates/nova-comp/src/") or path.startswith(REMOTE_HOME) or any(s in "/" + path for s in SKIP_DIRS):
+            continue
+        n = sum(1 for _, line in code_lines(path) if REMOTE.search(line.split("//")[0] if not line.lstrip().startswith("///") else ""))
+        if n:
+            found[path] = n
+    return found
+
+
+def remote_counts(found):
+    try:
+        with open(REMOTE_AWARE, encoding="utf-8") as f:
+            allowed = {p: int(n) for p, n in (line.split() for line in f if line.strip() and not line.startswith("#"))}
+    except FileNotFoundError:
+        allowed = {}
+    bad = []
+    for path, n in sorted(found.items()):
+        if n > allowed.get(path, 0):
+            bad.append(f"{path}: Remote Navision названа вне backend/remote/ в {n} строках, можно {allowed.get(path, 0)} — спросите через порт бэкенда (scripts/hygiene-remote-aware)")
+    for path, n in sorted(allowed.items()):
+        if found.get(path, 0) < n:
+            print(f"check-hygiene: Remote Navision в {path} названа {found.get(path, 0)} раз, поправьте scripts/hygiene-remote-aware", file=sys.stderr)
+    return bad
+
+
+KEYWORDS = set("fn let mut if else match for while loop return pub use struct enum impl self Self true false Some None Ok Err as in ref move break continue const static where mod crate super dyn unsafe".split())
+TOKEN = re.compile(r'[A-Za-z_][A-Za-z0-9_]*|\d+|"(?:\\.|[^"\\])*"|\S')
+
+
+def normalise(line):
+    s = line.strip()
+    if not s or s.startswith("//") or s in ("{", "}", "};", "},", ")", ");"):
+        return None
+    # Names become one token, so a copy with other names is still a copy.
+    return " ".join("I" if (t[0].isalpha() or t[0] == "_") and t not in KEYWORDS else t for t in TOKEN.findall(s))
+
+
+def crate_of(path):
+    return path.split("/")[1]
+
+
+def clones(paths):
+    """Groups of files sharing a run of WINDOW normalised lines across crates: {key: [(path, first, last)]}."""
+    index = collections.defaultdict(list)
+    for path in paths:
+        if any(s in "/" + path for s in SKIP_DIRS):
+            continue
+        lines = [(n, norm) for n, line in code_lines(path) if (norm := normalise(line))]
+        for k in range(len(lines) - WINDOW + 1):
+            window = lines[k : k + WINDOW]
+            text = "\n".join(x[1] for x in window)
+            # Runs of short or repeated lines are idiom (match arms, struct fields).
+            if len(text) < WINDOW * 12 or len({x[1] for x in window}) < WINDOW * 0.7:
+                continue
+            index[hashlib.md5(text.encode()).hexdigest()].append((path, window[0][0], window[-1][0]))
+    groups = collections.defaultdict(dict)
+    for places in index.values():
+        if len({crate_of(p) for p, _, _ in places}) < 2:
+            continue
+        key = " | ".join(sorted({p for p, _, _ in places}))
+        spans = groups[key]
+        for p, a, b in places:
+            lo, hi = spans.get(p, (a, b))
+            spans[p] = (min(lo, a), max(hi, b))
+    return groups
+
+
+def known():
+    try:
+        with open(KNOWN, encoding="utf-8") as f:
+            return {line.split("  #")[0].strip() for line in f if line.strip() and not line.startswith("#")}
+    except FileNotFoundError:
+        return set()
+
+
+
+
+def plugins():
+    """The rules of scripts/hygiene.d/, by file name."""
+    if not os.path.isdir(PLUGINS):
+        return []
+    found = []
+    for name in sorted(os.listdir(PLUGINS)):
+        if not name.endswith(".py") or name.startswith("_"):
+            continue
+        spec = importlib.util.spec_from_file_location("hygiene_" + name[:-3].replace("-", "_"), os.path.join(PLUGINS, name))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        found.append(mod)
+    return found
+
+
+def ratchet_file(rule):
+    return os.path.join(ROOT, "scripts", "hygiene-" + rule.NAME)
+
+
+def ratchet_allowed(rule):
+    try:
+        with open(ratchet_file(rule), encoding="utf-8") as f:
+            return {p: int(n) for p, n in (line.rsplit(None, 1) for line in f if line.strip() and not line.startswith("#"))}
+    except FileNotFoundError:
+        return {}
+
+
+def ratchet_write(rule, found):
+    with open(ratchet_file(rule), "w", encoding="utf-8") as f:
+        for line in rule.HEADER.strip().splitlines():
+            f.write("# " + line.strip() + "\n")
+        f.write("# The numbers only go down (scripts/check-hygiene, rule 9; scripts/hygiene.d/%s).\n" % os.path.basename(rule.__file__))
+        for path, hits in sorted(found.items()):
+            if hits:
+                f.write(f"{path} {len(hits)}\n")
+
+
+def ratchet(rule, found):
+    """Failures of a counted rule: a file with more hits than its list lets it."""
+    allowed = ratchet_allowed(rule)
+    bad = []
+    for path, hits in sorted(found.items()):
+        n = allowed.get(path, 0)
+        if len(hits) > n:
+            where = ", ".join(f"{ln}" for ln, _ in hits[:12]) + (" …" if len(hits) > 12 else "")
+            bad.append(f"{path}: {rule.WHAT} — {len(hits)}, можно {n} (строки {where}); {rule.INSTEAD}")
+    for path, n in sorted(allowed.items()):
+        if len(found.get(path, ())) < n:
+            print(f"check-hygiene: {rule.WHAT} в {path} стало {len(found.get(path, ()))}, поправьте scripts/hygiene-{rule.NAME}"
+                  " (scripts/check-hygiene --update)", file=sys.stderr)
+    return bad
+
+
+def plugin_failures(update):
+    bad = []
+    for rule in plugins():
+        if hasattr(rule, "count"):
+            found = rule.count(ROOT)
+            if update:
+                ratchet_write(rule, found)
+            else:
+                bad += ratchet(rule, found)
+        if hasattr(rule, "check") and not update:
+            bad += past_debt(os.path.basename(rule.__file__), rule.check(ROOT))
+    return bad
+
+
+# What whole rules (`check`) found in code they did not see before: until
+# #2616 a rule read a file up to its first #[cfg(test)] line, and a `use`
+# or `mod tests;` under one near the top hid the rest of the file. One line
+# each, `rule.py path n`: N failures of that rule in that file stay known;
+# one more fails, and the numbers only go down.
+DEBT = os.path.join(ROOT, "scripts", "hygiene-seen-late")
+
+
+def past_debt(rule, messages, known=None):
+    """`messages` (each `path:line: …`) without those the debt list knows of."""
+    if known is None:
+        known = {}
+        if os.path.exists(DEBT):
+            with open(DEBT, encoding="utf-8") as f:
+                for line in f:
+                    if line.strip() and not line.startswith("#"):
+                        name, path, n = line.split()
+                        known[(name, path)] = int(n)
+    by_path = collections.defaultdict(list)
+    for m in messages:
+        by_path[m.split(":", 1)[0]].append(m)
+    bad = []
+    for path, found in by_path.items():
+        if len(found) > known.get((rule, path), 0):
+            bad += found
+    for (name, path), n in sorted(known.items()):
+        if name == rule and len(by_path.get(path, ())) < n:
+            print(f"check-hygiene: замечаний {rule} в {path} стало {len(by_path.get(path, ()))}, поправьте scripts/hygiene-seen-late", file=sys.stderr)
+    return bad
+
+
+def main():
+    paths = sorted(rust_files())
+    found = clones(paths)
+    if "--clones" in sys.argv:
+        for key, spans in sorted(found.items()):
+            print(" | ".join(f"{p}:{a}-{b}" for p, (a, b) in sorted(spans.items())))
+        return 0
+    if "--update" in sys.argv:
+        old = {}
+        if os.path.exists(KNOWN):
+            with open(KNOWN, encoding="utf-8") as f:
+                old = {l.split("  #")[0].strip(): l.rstrip("\n") for l in f if l.strip() and not l.startswith("#")}
+        with open(KNOWN, "w", encoding="utf-8") as f:
+            f.write("# Copies across crates that scripts/check-hygiene knows of, one group a line:\n")
+            f.write("# the files, then `  # why it stays` (or what is to be done). Remove a line when\n")
+            f.write("# its copy is gone; a new copy belongs in a shared crate, not here.\n")
+            for key in sorted(found):
+                f.write((old.get(key) or f"{key}  # TODO: why") + "\n")
+        with open(LONG, "w", encoding="utf-8") as f:
+            f.write(f"# Lines of code longer than {MAX_LINE} characters that a file has today (scripts/check-hygiene).\n")
+            f.write("# The number only goes down: wrap a new long line by hand, and lower it when a line is wrapped.\n")
+            for path, over in sorted(long_lines(paths).items()):
+                f.write(f"{path} {len(over)}\n")
+        with open(REMOTE_AWARE, "w", encoding="utf-8") as f:
+            f.write("# Lines of nova-comp outside backend/remote/ that name Remote Navision (scripts/check-hygiene, rule 7).\n")
+            f.write("# The numbers only go down: ask the remote backend through its port instead of naming it.\n")
+            for path, n in sorted(remote_aware(paths).items()):
+                f.write(f"{path} {n}\n")
+        plugin_failures(update=True)
+        return 0
+    bad = allows(paths) + rules(paths) + sizes(paths) + lengths(long_lines(paths)) + remote_counts(remote_aware(paths)) + plugin_failures(update=False)
+    old = known()
+    for key, spans in sorted(found.items()):
+        if key not in old:
+            where = ", ".join(f"{p}:{a}-{b}" for p, (a, b) in sorted(spans.items()))
+            bad.append(f"копия кода в разных крейтах: {where} — вынести в общий крейт (ARCHITECTURE.md, «Общие помощники»)")
+    gone = sorted(old - set(found))
+    for key in gone:
+        print(f"check-hygiene: копии больше нет, уберите строку из scripts/hygiene-clones: {key}", file=sys.stderr)
+    for line in bad:
+        print(line)
+    if bad:
+        print(f"check-hygiene: {len(bad)} замечаний", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

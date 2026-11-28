@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the System Brain service's icon and popover in the top bar against a
+headless NovaOS: the icon at the start of the left pill shows the service
+calm while it runs, red while it does not answer and a turning ring while
+it restarts; its popover tells the sessions, asks before a restart while an
+agent waits for an answer, restarts the service and says so in a toast,
+shows why a restart failed, and offers «Запустить» while the service is
+down. `nova-ctl agent restart` does the same through the control socket.
+
+Nothing here touches the user's own service: the compositor runs on a
+private XDG_RUNTIME_DIR with `fake_agentd` (crates/nova-brain-app/examples)
+as the service, and NOVA_AGENTD_SCRIPT points at a stub that restarts that
+fake one (or fails, while a `fail` file lies next to it).
+
+    cargo build --release --workspace --bins --examples
+    scripts/check-agentd-pop [OUT_DIR]
+
+Frames stay in OUT_DIR (a temporary directory by default): look at them.
+The binaries come from $CARGO_TARGET_DIR (else target/). Needs a GPU render
+node.
+"""
+
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+FAKE = os.path.join(TARGET, "release", "examples", "fake_agentd")
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="agentd-pop-")
+os.makedirs(OUT, exist_ok=True)
+# A short runtime folder: socket paths have 108 bytes at most.
+RT = tempfile.mkdtemp(prefix="x.", dir="/tmp")
+CONF = tempfile.mkdtemp(prefix="agentd-pop-conf-")
+SOCK = os.path.join(RT, "nova", "agent.sock")
+
+# design/tokens.json: screenInset 12, topBarInset 8, topBarHeight 34. The
+# left pill's first icon (top_bar.rs) sits 12 px in, 16 px wide; its red dot
+# (agents_pop.rs) over the icon's top right. The popover: 8 px under the bar,
+# 10 px padding, a 48 px head (a 40 px disc 6 px in, 4 px down), an 18 px
+# line, its 32 px buttons at the right of its 300 px inside.
+ICON = (12 + 12 + 8, 8 + 17)
+DOT = (12 + 12 + 16 - 5, 8 + 17 - 8 - 2, 7, 7)
+POP = (12, 8 + 34 + 8)
+DISC = (POP[0] + 10 + 6 + 6, POP[1] + 10 + 4 + 20)
+BUTTONS_Y = POP[1] + 10 + 48 + 8 + 18 + 8 + 16
+MAIN_BUTTON = (POP[0] + 10 + 300 - 40, BUTTONS_Y)
+# With the question: its tile there, two lines and its buttons inside, 14 px in.
+CONFIRM_BUTTON = (POP[0] + 10 + 300 - 14 - 40, POP[1] + 10 + 48 + 8 + 18 + 8 + 14 + 2 * 18 + 12 + 16)
+REGION = "0,0,420,330"
+
+STUB = """#!/bin/sh
+# A stand-in for scripts/nova-agentd: restarts the fake service.
+echo "$@" >> "$STUB_DIR/calls"
+[ "$1" = restart ] || exit 2
+if [ -e "$STUB_DIR/fail" ]; then
+    echo "Job for nova-agentd.service failed." >&2
+    echo "nova-agentd is not built: run  cargo build --release  in /nowhere" >&2
+    exit 1
+fi
+[ -f "$STUB_DIR/agentd.pid" ] && kill "$(cat "$STUB_DIR/agentd.pid")" 2>/dev/null
+sleep "${STUB_GAP:-1.5}"
+setsid "$STUB_FAKE" "$STUB_DIR/nova/agent.sock" >>"$STUB_DIR/agentd.log" 2>&1 </dev/null &
+echo $! > "$STUB_DIR/agentd.pid"
+"""
+
+failures = []
+
+
+def check(ok, what):
+    print(("ok   " if ok else "FAIL ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Png:
+    """Pixels of an RGBA PNG as NovaOS writes it (Sub filter, rows on their own)."""
+
+    def __init__(self, path):
+        data = open(path, "rb").read()
+        pos, idat = 8, []
+        while pos < len(data):
+            length = int.from_bytes(data[pos:pos + 4], "big")
+            kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + length]
+            pos += 12 + length
+            if kind == b"IHDR":
+                self.w = int.from_bytes(body[:4], "big")
+            elif kind == b"IDAT":
+                idat.append(body)
+        self.raw = zlib.decompress(b"".join(idat))
+        self.stride = self.w * 4
+
+    def px(self, x, y):
+        start = y * (self.stride + 1)
+        kind, line = self.raw[start], bytearray(self.raw[start + 1:start + 1 + self.stride])
+        if kind == 1:
+            for i in range(4, (x + 1) * 4):
+                line[i] = (line[i] + line[i - 4]) & 0xFF
+        elif kind != 0:
+            raise ValueError("row filter %d: only None and Sub are decoded" % kind)
+        return tuple(line[x * 4:x * 4 + 3])
+
+    def reds(self, box):
+        x0, y0, w, h = box
+        return sum(1 for y in range(y0, y0 + h) for x in range(x0, x0 + w) if self.red(self.px(x, y)))
+
+    @staticmethod
+    def red(p):
+        return p[0] > 190 and p[1] < 140 and p[2] < 150
+
+
+class Run:
+    """A headless NovaOS of its own with a fake service."""
+
+    def __init__(self):
+        os.makedirs(os.path.join(RT, "nova"), mode=0o700)
+        stub = os.path.join(RT, "stub-agentd")
+        with open(stub, "w") as f:
+            f.write(STUB)
+        os.chmod(stub, 0o755)
+        self.socket = "wayland-agentd-%d" % os.getpid()
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY", "NOVA_AGENT_SOCKET", "NOVA_AGENTD"):
+            env.pop(name, None)
+        config = os.path.join(CONF, "config")
+        os.makedirs(os.path.join(config, "nova"))
+        with open(os.path.join(config, "nova", "settings.json"), "w") as f:
+            f.write('{"theme":"light"}')
+        env.update(
+            XDG_RUNTIME_DIR=RT,
+            NOVA_WAYLAND_SOCKET=self.socket,
+            XDG_CONFIG_HOME=config,
+            XDG_STATE_HOME=os.path.join(CONF, "state"),
+            NOVA_AGENTD_SCRIPT=stub,
+            STUB_DIR=RT,
+            STUB_FAKE=FAKE,
+        )
+        self.start_fake()
+        self.log = open(os.path.join(OUT, "comp.log"), "w")
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "1600x1000"], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RT, "nova", "comp-%s.sock" % self.socket)
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        time.sleep(1.0)
+
+    def start_fake(self):
+        log = open(os.path.join(RT, "agentd.log"), "a")
+        fake = subprocess.Popen([FAKE, SOCK], stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+        with open(os.path.join(RT, "agentd.pid"), "w") as f:
+            f.write(str(fake.pid))
+        until = time.time() + 5
+        while not os.path.exists(SOCK) and time.time() < until:
+            time.sleep(0.05)
+
+    def kill_fake(self):
+        try:
+            os.kill(int(open(os.path.join(RT, "agentd.pid")).read()), signal.SIGTERM)
+        except (OSError, ValueError):
+            pass
+
+    def ctl(self, *argv, timeout=60):
+        p = subprocess.run([CTL, *argv], env=self.env, capture_output=True, timeout=timeout)
+        return p.returncode, (p.stdout + p.stderr).decode(errors="replace")
+
+    def click(self, at):
+        self.ctl("pointer", str(at[0]), str(at[1]), "--click")
+        # Away from the buttons, so no hover light stays in the frames.
+        self.ctl("pointer", "800", "600")
+
+    def shot(self, name, region=REGION, wait=0.5):
+        time.sleep(wait)
+        path = os.path.join(OUT, name)
+        argv = ["screenshot", path] + (["--region", region] if region else [])
+        code, out = self.ctl(*argv)
+        check(code == 0, "%s captured (%s)" % (name, out.strip() or "ok"))
+        return Png(path) if code == 0 else None
+
+    def calls(self):
+        try:
+            return open(os.path.join(RT, "calls")).read().split("\n")
+        except OSError:
+            return []
+
+    def comp_log(self):
+        self.log.flush()
+        return open(self.log.name).read()
+
+    def finish(self):
+        self.comp.terminate()
+        try:
+            self.comp.wait(5)
+        except subprocess.TimeoutExpired:
+            self.comp.kill()
+        self.kill_fake()
+
+
+def disc(png):
+    """The popover's disc beside its spark: violet, red or plain."""
+    return png.px(*DISC) if png else (0, 0, 0)
+
+
+def main():
+    for binary in (COMP, CTL, FAKE):
+        if not os.path.exists(binary):
+            raise SystemExit("%s is missing: cargo build --release --workspace --bins --examples" % binary)
+    run = Run()
+    try:
+        bar = run.shot("1-bar-running.png")
+        check(bar is not None and bar.reds(DOT) == 0, "running: no red dot on the service's icon")
+
+        run.click(ICON)
+        pop = run.shot("2-pop-running.png")
+        violet = disc(pop)
+        check(violet[2] > violet[1] + 40 and violet[0] > violet[1], "running: the popover's disc is violet %s" % (violet,))
+
+        # The fake service has an agent waiting for an approval: it asks first.
+        run.click(MAIN_BUTTON)
+        run.shot("3-pop-confirm.png")
+        check(run.calls() == [], "asked first: nothing restarted yet")
+
+        run.click(CONFIRM_BUTTON)
+        restarting = run.shot("4-pop-restarting.png", wait=0.6)
+        plain = disc(restarting)
+        check(not Png.red(plain) and abs(plain[2] - plain[1]) < 40, "restarting: the disc is plain %s" % (plain,))
+        check("restart" in run.calls(), "the stub was run with «restart»: %s" % run.calls())
+        # The stub waits 1.5 s before the new service; the toast stays 1.8 s.
+        run.shot("5-toast.png", region="400,850,800,150", wait=1.4)
+        back = run.shot("5-pop-back.png", wait=1.0)
+        check(back is not None and back.reds(DOT) == 0, "back: no red dot")
+        check("System Brain service answers again" in run.comp_log(), "the compositor saw the new service answer")
+
+        # The control socket: a restart that works, then one that fails.
+        run.click(ICON)  # closes the popover
+        t0 = time.time()
+        code, out = run.ctl("agent", "restart")
+        check(code == 0 and "restarted" in out, "nova-ctl agent restart: %s (%.1f s)" % (out.strip(), time.time() - t0))
+        open(os.path.join(RT, "fail"), "w").close()
+        code, out = run.ctl("agent", "restart")
+        check(code != 0 and "not built" in out, "a failing restart says why: %s" % out.strip())
+        run.click(ICON)
+        run.shot("6-pop-error.png")
+        os.remove(os.path.join(RT, "fail"))
+        code, out = run.ctl("agent", "restart")
+        check(code == 0, "a restart after it works again: %s" % out.strip())
+        run.shot("6-pop-error-gone.png")
+        run.click(ICON)
+
+        # The service goes away: the icon turns red, the popover offers a start.
+        run.kill_fake()
+        down = run.shot("7-bar-down.png", wait=1.0)
+        check(down is not None and down.reds(DOT) > 6, "down: a red dot on the service's icon (%d px)" % (down.reds(DOT) if down else 0))
+        run.click(ICON)
+        pop = run.shot("8-pop-down.png")
+        red = disc(pop)
+        check(Png.red(red) or (red[0] > red[1] + 60), "down: the disc is red %s" % (red,))
+        before = len([c for c in run.calls() if c == "restart"])
+        run.click(MAIN_BUTTON)  # «Запустить»: no agents, no question
+        time.sleep(3.0)
+        started = run.shot("9-pop-started.png")
+        check(len([c for c in run.calls() if c == "restart"]) == before + 1, "«Запустить» ran the stub at once")
+        check(started is not None and started.reds(DOT) == 0, "started: the red dot is gone")
+    finally:
+        run.finish()
+        shutil.rmtree(RT, ignore_errors=True)
+        shutil.rmtree(CONF, ignore_errors=True)
+    print("frames in %s" % OUT)
+    if failures:
+        print("%d failed" % len(failures))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

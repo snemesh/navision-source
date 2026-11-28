@@ -1,0 +1,18 @@
+[package]
+name = "nova-settings"
+description = "Settings of NovaOS as data: the sections, each one's model and its controls' actions, as the compositor sends them to the Settings window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Data only: no drawing, no compositor. The window (nova-shell-ui), the
+# compositor and the socket protocol (nova-ipc) share these types.
+[dependencies]
+nova-system = { path = "../nova-system" }
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "nova-office"
+description = "Office files at a glance for NovaOS: a DOCX's paragraphs and headings, a spreadsheet's first sheet (XLSX, XLS, XLSB, ODS by calamine), within limits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+calamine = "0.38"
+quick-xml = "0.42"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[lints]
+workspace = true

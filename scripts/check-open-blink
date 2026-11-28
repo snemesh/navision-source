@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that a window comes in with one smooth motion, against a headless
+NovaOS at 1.5 (the user's monitor's scale) with motion on: every frame it
+draws is written (`nova-comp --frames DIR`) and the compositor's motion
+moves by those frames, not by the wall clock (`by_frames`: a frame the
+runner drew late is the next step of the coming in, not a jump past it,
+run 43140948447: «gtk4: drawn in several frames (0)»), and for each app opened —
+NovaOS's Files, Settings and Editor, and foot, GTK 4 (zenity), GTK 4 on
+X11 (zenity with GDK_BACKEND=x11) and xterm through Xwayland where they are
+installed, an X11 app that lists `_NET_WM_SYNC_REQUEST` and never
+answers it (`x11-probe --mute-sync`), and one that cannot be asked and is
+white for 80 ms before it draws, as Wine paints a window before its app
+(`x11-probe --white-first 80`; Battle.net flashed white as its windows came
+in), and one that chose a width below the layout's minimum, which it must
+keep (`x11-probe --size 240x300`) — each frame of its coming in is measured over the window's place:
+
+- the first frame that shows anything of it shows it grown in from 94 %,
+  not whole (before, NovaOS drew a window's empty frame — its glass,
+  shadow and buttons — at full size from the moment the app made it, and
+  the open motion started only once the app drew: the window flashed up
+  twice);
+- its brightness goes one way, from the desktop's to the window's, with no
+  dip on the way (a second start, an empty first buffer: Xwayland commits
+  an X11 window black as it is mapped, before the app painted it, and
+  NovaOS shows it only once the app answered `_NET_WM_SYNC_REQUEST`, or,
+  for one that cannot be asked, `UNASKED_HOLD` after the map — past Wine's
+  white);
+- it is drawn no narrower than in the frame before (no start over).
+
+The mute app's window must come too, by NovaOS's bound for an answer
+(`NO_ANSWER`, 1 s), and the compositor's log must name it as one that did
+not answer. An app that is not built or installed is skipped; with none, the check
+skips. The frames are deleted after each app (several MB each); the first
+frame of each coming in and one midway are kept in OUT_DIR as PNG.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-files-app -p nova-settings-app -p nova-editor-app --bins
+    cargo build --release -p nova-comp --example x11-probe
+    scripts/check-open-blink [OUT_DIR]
+
+OUT_DIR is under target/ by default (frames are large; /tmp is a tmpfs
+with a quota). Needs a GPU render node.
+"""
+
+import glob
+import os
+import re
+import shutil
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, ROOT, TARGET, Checks, Desk, skip, wait_for  # noqa: E402
+from headless_png import write_png  # noqa: E402
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(TARGET, "check-open-blink")
+SIZE, SCALE = (1024, 640), 1.5
+# A brightness step back of more than this (of 255, the mean over the
+# window's place) is a dip; the springs' overshoot moves it by under 1.
+DIP = 3.0
+# How wide the first frame may show the window, of its width at rest: it
+# grows from 94 %; its shadow makes the drawn width a little more.
+FIRST_WIDTH = 0.97
+# A frame may be drawn this much narrower than the one before (px): the
+# edge is found on a 2 px grid, and soft shadow edges blur it by a step —
+# on a wide window (the 1000 px probe) by up to 6 px at rest. A start over
+# grows from 94 %, 6 % narrower: the bound is half of that, 3 % of the width
+# at rest. At 1 % the small window (404 px, a bound of 4 px) failed on its
+# fading shadow alone, in some runs and not in others: its right edge read
+# 962, 958, 958, 964 px in four frames in a row while the left one went
+# steadily out (#959).
+NARROWER = 4
+NARROWER_SHARE = 0.03
+# A pixel of the window's rows differs from the empty desktop by more than this.
+DIFFERS = 12
+
+APPS = [
+    ("files", [os.path.join(RELEASE, "nova-files"), "/usr/bin"]),
+    ("settings", [os.path.join(RELEASE, "nova-settings")]),
+    ("editor", [os.path.join(RELEASE, "nova-editor")]),
+    ("foot", ["foot"]),
+    ("gtk4", ["zenity", "--info", "--text", "hello"]),
+    ("gtk4-x11", ["env", "GDK_BACKEND=x11", "zenity", "--info", "--text", "hello"]),
+    ("xterm", ["xterm"]),
+    ("x11-mute", [os.path.join(RELEASE, "examples", "x11-probe"), "--mute-sync"]),
+    ("x11-white", [os.path.join(RELEASE, "examples", "x11-probe"), "--white-first", "80"]),
+    ("x11-small", [os.path.join(RELEASE, "examples", "x11-probe"), "--size", "240x300"]),
+]
+# Apps whose window keeps a width below the layout's minimum (320) that
+# they chose themselves: (name, most px). Battle.net's sign-in window under
+# Wine (241 wide at ×1.5) was held at 320 and asked again ~500 times a
+# second, blank meanwhile, with a white strip beside it after.
+NARROW = {"x11-small": 260}
+# What the compositor's log must say for an app (its folder in OUT).
+LOGGED = {"x11-mute": "did not answer the sync request"}
+# The mute app's window shows by NovaOS's bound, 1 s, plus a start under load.
+MUTE_BY = 3.0
+
+
+def runnable(argv):
+    # The program past `env NAME=value`.
+    prog = next(a for a in argv if a != "env" and "=" not in a)
+    return os.path.exists(prog) if os.path.isabs(prog) else shutil.which(prog) is not None
+
+
+def frames(folder):
+    """The frames written, in the order they were drawn: (path, w, h)."""
+    out = []
+    for path in sorted(glob.glob(os.path.join(folder, "*.rgba"))):
+        w, h = map(int, os.path.basename(path)[:-5].rsplit("-", 1)[1].split("x"))
+        out.append((path, w, h))
+    return out
+
+
+def measure(path, w, area, rows, bg):
+    """The mean green over `area` (physical x0, y0, x1, y1) and how far the
+    window's `rows` differ from the empty desktop `bg`, in any of red, green
+    and blue: (mean, (left, right)). By green alone, along one row, a window
+    fading in over a wallpaper of its colour is lost on part of the row, and
+    a frame of it reads narrower than the one before (x11-small and x11-mute
+    over the light theme's gradient: 342 → 244 px, 908 → 894 px)."""
+    px = open(path, "rb").read()
+    stride = w * 4
+    x0, y0, x1, y1 = area
+    total = n = 0
+    for y in range(y0, y1, 3):
+        seg = px[y * stride + x0 * 4 + 1:y * stride + x1 * 4:12]
+        total += sum(seg)
+        n += len(seg)
+    xs = []
+    for row_y in rows if bg is not None else ():
+        row = range(row_y * stride, (row_y + 1) * stride, 8)
+        xs += [(i - row_y * stride) // 4 for i in row if max(abs(px[i + c] - bg[i + c]) for c in range(3)) > DIFFERS]
+    return total / max(1, n), ((min(xs), max(xs)) if xs else None), px
+
+
+def keep(px, w, h, area, name):
+    """The part of the frame around the window, as a PNG in OUT."""
+    x0, y0, x1, y1 = max(0, area[0] - 60), max(0, area[1] - 60), min(w, area[2] + 60), min(h, area[3] + 60)
+    rows = b"".join(px[y * w * 4 + x0 * 4:y * w * 4 + x1 * 4] for y in range(y0, y1))
+    write_png(os.path.join(OUT, name + ".png"), x1 - x0, y1 - y0, rows)
+
+
+def logged(checks, name, path):
+    """The compositor named the app as LOGGED says, by MUTE_BY."""
+    plain = (re.sub(r"\x1b\[[0-9;]*m", "", l) for l in open(path, errors="replace"))
+    lines = [l for l in plain if LOGGED[name] in l]
+    if not checks.check(bool(lines), "%s: the log says it %s" % (name, LOGGED[name])):
+        return
+    m = re.search(r"after_ms=(\d+)", lines[0])
+    after = int(m.group(1)) / 1000 if m else None
+    checks.check(after is not None and after <= MUTE_BY, "%s: its window shows by the bound (after %s s)" % (name, after))
+    print("  " + lines[0].strip()[:240])
+
+
+def opened(checks, name, argv):
+    folder = os.path.join(OUT, name + "-frames")
+    shutil.rmtree(folder, True)
+    os.makedirs(folder)
+    settings = {"theme": "light", "dust": False, "motion": True}
+    # What the compositor decided about an X11 window's first paint (asked,
+    # answered, cannot ask and why) is a debug line: kept in the log, so a
+    # run where the mute app was never asked says why (#1237).
+    log = {"RUST_LOG": "info,nova_comp::xwayland=debug"} if name.startswith("x11") else {}
+    with Desk("ob%d%s" % (os.getpid(), name[:3]), os.path.join(OUT, name), size=SIZE, scale=SCALE, settings=settings, args=("--frames", folder),
+              slow=True, by_frames=True, env=log) as d:
+        d.ctl("pointer", 2, 2)
+        d.settle()
+        # The desktop as it stands, then only what the opening draws.
+        last = frames(folder)[-1:]
+        for path, _, _ in frames(folder)[:-1]:
+            os.remove(path)
+        started = d.ctl("spawn", *argv)
+        if started.returncode != 0:
+            checks.check(False, "%s: NovaOS starts it (%s)" % (name, started.stderr.strip()[:200]))
+            return
+        w = d.wait_window(lambda w: not w.get("builtin"))
+        if not checks.check(w is not None, "%s: its window comes" % name):
+            return
+        # A window kept back for its app (the mute one: until the bound) is
+        # still screen: it is waited for by the log first.
+        if name in LOGGED:
+            wait_for(lambda: LOGGED[name] in open(d.log_path, errors="replace").read(), MUTE_BY + 5, d.alive)
+        # Once the screen is still every frame of the coming in is written.
+        d.settle()
+        w = d.window(lambda x: x["id"] == w["id"]) or w
+    if name in LOGGED:
+        logged(checks, name, os.path.join(OUT, name, "nova-comp.log"))
+    f = w["frame"]
+    if name in NARROW:
+        checks.check(f["w"] <= NARROW[name], "%s: it keeps the width it chose (%.0f, at most %d)" % (name, f["w"], NARROW[name]))
+    area = tuple(int(v * SCALE) for v in (f["x"], f["y"], f["x"] + f["w"], f["y"] + f["h"]))
+    # Five rows over its middle: one alone may cross the wallpaper where it
+    # is the window's colour.
+    rows = [area[1] + (area[3] - area[1]) * k // 10 for k in (3, 4, 5, 6, 7)]
+    shots = frames(folder)
+    if not last or len(shots) < 3:
+        checks.check(False, "%s: frames were written (%d)" % (name, len(shots)))
+        return
+    _, _, bg = measure(*last[0][:2], area, rows, None)
+    seen = []
+    for path, fw, fh in shots[1:]:
+        mean, span, px = measure(path, fw, area, rows, bg)
+        if span is None and not seen:
+            continue
+        seen.append((mean, span))
+        if len(seen) == 1:
+            keep(px, fw, fh, area, name + "-first")
+        if len(seen) == 3:
+            keep(px, fw, fh, area, name + "-mid")
+    shutil.rmtree(folder, True)
+    if not checks.check(len(seen) >= 3, "%s: its coming in is drawn in several frames (%d)" % (name, len(seen))):
+        return
+    means = [m for m, _ in seen]
+    widths = [(s[1] - s[0]) if s else 0 for _, s in seen]
+    print("  %s: brightness %s" % (name, " ".join("%.0f" % m for m in means[:14])))
+    print("  %s: width      %s" % (name, " ".join(str(x) for x in widths[:14])))
+    rest = widths[-1]
+    checks.check(widths[0] <= FIRST_WIDTH * rest, "%s: the first frame shows it grown in from 94 %%, not whole (%d of %d px)" % (name, widths[0], rest))
+    sign = 1 if means[-1] >= means[0] else -1
+    dips = [(i, means[i - 1], means[i]) for i in range(1, len(means)) if (means[i] - means[i - 1]) * sign < -DIP]
+    checks.check(not dips, "%s: its brightness goes one way, without a dip (%s)" % (name, ", ".join("frame %d: %.0f → %.0f" % d for d in dips) or "none"))
+    back = [(i, widths[i - 1], widths[i]) for i in range(1, len(widths)) if widths[i] < widths[i - 1] - max(NARROWER, NARROWER_SHARE * rest)]
+    checks.check(not back, "%s: it never starts over narrower (%s)" % (name, ", ".join("frame %d: %d → %d px" % b for b in back) or "none"))
+
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    apps = [(n, a) for n, a in APPS if runnable(a)]
+    for n, a in APPS:
+        if (n, a) not in apps:
+            print("  skip  %s: %s is not there" % (n, a[0]))
+    if not apps:
+        skip("none of the apps is built or installed")
+    checks = Checks()
+    for name, argv in apps:
+        print("== " + name)
+        opened(checks, name, argv)
+    checks.finish(OUT)
+
+
+if __name__ == "__main__":
+    os.chdir(ROOT)
+    main()

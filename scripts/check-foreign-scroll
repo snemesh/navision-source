@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check what other toolkits' apps get from NovaOS, against a headless NovaOS:
+the defaults of `nova-launch` (`crates/nova-launch/src/toolkit.rs`) and how
+many frames they draw for one notch of the wheel (`docs/FOREIGN-APPS.md`).
+
+- A program started as the dock starts it (`nova-ctl spawn`, through
+  nova-launch) has the defaults in its environment: Electron 28–37 told to
+  pick Wayland, `XDG_SESSION_TYPE=wayland`, Qt's exact scale and its
+  accessibility tree — the ones the check itself was not started with.
+- Google Chrome (or Chromium) started the same way, with no `--ozone-platform`,
+  comes up as a Wayland client, and one notch scrolls its page over several
+  frames: its own smooth scrolling, on while the desktop's animations are
+  (`org.gnome.desktop.interface enable-animations`). A fail here means it
+  jumps a whole notch in one frame, as with `--disable-smooth-scrolling`.
+  Chrome gets the notch as one wheel event: the compositor does not glide
+  it a second time (`nova-comp/src/input/wheel/rules.rs`).
+- A GTK 3 list and foot jump a notch in one frame by their own code; the
+  compositor glides the notch to them over several frames
+  (`nova-comp/src/input/wheel/`), and its pieces add up to exactly one notch:
+  120 in `axis_value120` (or one `axis_discrete` for an older seat).
+
+Frames are counted from the app's own Wayland log (`WAYLAND_DEBUG=1`): the
+`wl_surface.commit` requests after the wheel's first `axis_source` event.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins
+    scripts/check-foreign-scroll [OUT_DIR]
+
+Needs a GPU render node, Chrome or Chromium; GTK 3's Python bindings and foot
+for their part. Never touches the desktop on the monitor. The apps it starts
+end with the headless compositor: they lose their Wayland connection.
+"""
+
+import os
+import re
+import shlex
+import shutil
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import Checks, Desk, skip, wait_for  # noqa: E402
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-foreign-scroll-")
+os.makedirs(OUT, exist_ok=True)
+
+# What nova-launch sets when the check's own environment has none of it.
+DEFAULTS = {
+    "ELECTRON_OZONE_PLATFORM_HINT": "auto",
+    "QT_SCALE_FACTOR_ROUNDING_POLICY": "PassThrough",
+    "QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "1",
+}
+# Chrome's smooth scrolling moves a notch over ~200 ms (12-13 frames at the
+# headless 60 Hz were measured); without it, one frame. Fewer than this
+# many frames is a jump.
+SMOOTH_FRAMES = 4
+# foot moves by whole lines, `scrollback.multiplier` (3) of them a notch:
+# glided, a line a frame at best.
+FOOT_FRAMES = 3
+# How long after the notch frames are counted: Chrome's animation is over
+# in ~220 ms; the rest is margin for a loaded machine, where frames come late.
+AFTER_NOTCH = 1.5
+# Chrome starts its first window in ~1 s on a quiet machine, several under
+# load; it loads the page and lays it out after the window shows. Waiting
+# for the window ends early when Chrome exits; this is the time after it.
+PAGE_SETTLE = 3.0
+
+STAMP = r"\[\s*([\d:.]+)\](?: \{[^}]*\})?\s+"
+CHROMES = ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser")
+
+
+def stamp_ms(s):
+    """libwayland's stamp (ms) or Chromium's own (H:M:S.us), in ms."""
+    if ":" in s:
+        h, m, sec = s.split(":")
+        return (int(h) * 3600 + int(m) * 60 + float(sec)) * 1000
+    return float(s)
+
+
+def frames_after_notch(text):
+    """Commits after the first wheel event in `text`, as ms after it; None
+    when the app got no wheel event at all."""
+    wheel = [stamp_ms(m.group(1)) for m in re.finditer(STAMP + r"wl_pointer#\d+\.axis_source", text)]
+    if not wheel:
+        return None
+    commits = [stamp_ms(m.group(1)) for m in re.finditer(STAMP + r"->\s+wl_surface#\d+\.commit\(\)", text)]
+    return [round(t - wheel[0], 1) for t in commits if t >= wheel[0]]
+
+
+def notch_events(text):
+    """The wheel as the app heard it in `text`: (wheel events, value120 summed
+    over both axes, discrete steps summed)."""
+    events = len(re.findall(STAMP + r"wl_pointer#\d+\.axis_source", text))
+    v120 = sum(int(m.group(1)) for m in re.finditer(r"wl_pointer#\d+\.axis_value120\(\d+, (-?\d+)\)", text))
+    discrete = sum(int(m.group(1)) for m in re.finditer(r"wl_pointer#\d+\.axis_discrete\(\d+, (-?\d+)\)", text))
+    return events, v120, discrete
+
+
+def one_notch(d, w, log, dy=1):
+    """Turn the wheel one notch over window `w`; the frames its app drew and
+    the wheel events it got ([`notch_events`])."""
+    f = w["frame"]
+    x, y = f["x"] + f["w"] / 2, f["y"] + f["h"] / 2
+    d.ctl("pointer", int(x), int(y))
+    d.settle()
+    mark = os.path.getsize(log)
+    d.gesture({"kind": "scroll", "at": {"x": x, "y": y}, "dy": dy})
+    time.sleep(AFTER_NOTCH)
+    with open(log, "rb") as fh:
+        fh.seek(mark)
+        text = fh.read().decode(errors="replace")
+        return frames_after_notch(text), notch_events(text)
+
+
+def one_whole_notch(c, name, heard, dy):
+    """`heard` ([`notch_events`]) adds up to one notch of `dy`, no more, no less."""
+    events, v120, discrete = heard
+    c.check(v120 == 120 * dy or (v120 == 0 and discrete == dy),
+            "%s hears exactly one notch: value120 %d, discrete %d over %d events" % (name, v120, discrete, events))
+
+
+def spawn_logged(d, name, argv):
+    """`argv` started as the dock starts apps, its Wayland log in OUT."""
+    log = os.path.join(OUT, name + ".log")
+    open(log, "w").close()
+    line = "sh -c " + shlex.quote("WAYLAND_DEBUG=1 exec \"$@\" 2>>" + shlex.quote(log)) + " sh " + " ".join(map(shlex.quote, argv))
+    d.ctl("spawn", line)
+    return log
+
+
+def by_app(*names):
+    return lambda w: any(n in ((w.get("app_id") or "") + " " + (w.get("title") or "")).lower() for n in names)
+
+
+def main():
+    chrome = next((c for c in CHROMES if shutil.which(c)), None)
+    if not chrome:
+        skip("needs Google Chrome or Chromium")
+    c = Checks()
+    work = tempfile.mkdtemp(prefix="foreign-scroll-")
+    with Desk("foreign", OUT, size=(1600, 1000)) as d:
+        print("environment of an app started as the dock starts it")
+        env_file = os.path.join(work, "env")
+        d.ctl("spawn", "sh -c " + shlex.quote("env > " + shlex.quote(env_file)))
+        got = wait_for(lambda: os.path.exists(env_file) and os.path.getsize(env_file) and open(env_file).read(), alive=d.alive) or ""
+        env = dict(line.split("=", 1) for line in got.splitlines() if "=" in line)
+        c.check(env.get("XDG_SESSION_TYPE") == "wayland", "XDG_SESSION_TYPE=wayland (got %r)" % env.get("XDG_SESSION_TYPE"))
+        for var, value in DEFAULTS.items():
+            want = os.environ.get(var, value)
+            c.check(env.get(var) == want, "%s=%s%s (got %r)" % (var, want, "" if var not in os.environ else ", the check's own", env.get(var)))
+
+        print("Chrome: Wayland by itself, one notch over several frames")
+        page = "data:text/html," + "<body style='font:20px sans-serif'>" + "".join("<p>line %d</p>" % i for i in range(2000))
+        log = spawn_logged(d, "chrome", [chrome, "--no-first-run", "--no-default-browser-check", "--password-store=basic",
+                                         "--user-data-dir=" + os.path.join(work, "chrome"), "--new-window", page])
+        w = d.wait_window(by_app("chrome", "chromium"))
+        c.check(w is not None, "Chrome opened a Wayland window with no --ozone-platform")
+        if w:
+            time.sleep(PAGE_SETTLE)
+            frames, heard = one_notch(d, w, log)
+            print("  chrome: %s frames after one notch, ms: %s" % (len(frames) if frames is not None else "no wheel event,", (frames or [])[:30]))
+            c.check(frames is not None and len(frames) >= SMOOTH_FRAMES, "Chrome scrolls a notch over %d+ frames" % SMOOTH_FRAMES)
+            c.check(heard[0] == 1, "Chrome gets the notch as one wheel event, not glided again (%d)" % heard[0])
+            one_whole_notch(c, "Chrome", heard, 1)
+
+        print("GTK 3 and foot: the compositor glides the notch")
+        try:
+            import gi  # noqa: F401
+            gtk = "import gi; gi.require_version('Gtk','3.0'); from gi.repository import Gtk\n" \
+                  "w=Gtk.Window(title='gtk3-scroll'); w.set_default_size(700,500); s=Gtk.ScrolledWindow(); t=Gtk.TextView()\n" \
+                  "t.get_buffer().set_text('\\n'.join('line %d'%i for i in range(3000))); s.add(t); w.add(s)\n" \
+                  "w.connect('destroy', Gtk.main_quit); w.show_all(); Gtk.main()"
+            log = spawn_logged(d, "gtk3", ["python3", "-c", gtk])
+            w = d.wait_window(by_app("gtk3-scroll"))
+            if w:
+                d.settle()
+                frames, heard = one_notch(d, w, log)
+                print("  gtk3: %d wheel events, frames after one notch, ms: %s" % (heard[0], frames))
+                c.check(frames is not None and len(frames) >= SMOOTH_FRAMES, "GTK 3 scrolls a notch over %d+ frames" % SMOOTH_FRAMES)
+                one_whole_notch(c, "GTK 3", heard, 1)
+        except ImportError:
+            print("  gtk3: no Python bindings, not measured")
+        if shutil.which("foot"):
+            nums = os.path.join(work, "nums")
+            with open(nums, "w") as f:
+                f.write("\n".join(map(str, range(3000))) + "\n")
+            log = spawn_logged(d, "foot", ["foot", "-a", "foreign-foot", "sh", "-c", "cat %s; exec cat" % shlex.quote(nums)])
+            w = d.wait_window(by_app("foreign-foot"))
+            if w:
+                d.settle()
+                # Up: the history is above, and at the bottom a notch down has nowhere to go.
+                frames, heard = one_notch(d, w, log, dy=-1)
+                print("  foot: %d wheel events, frames after one notch up, ms: %s" % (heard[0], frames))
+                c.check(frames is not None and len(frames) >= FOOT_FRAMES, "foot scrolls a notch over %d+ frames" % FOOT_FRAMES)
+                one_whole_notch(c, "foot", heard, -1)
+    shutil.rmtree(work, True)
+    c.finish(OUT)
+
+
+if __name__ == "__main__":
+    main()

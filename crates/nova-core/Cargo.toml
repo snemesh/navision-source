@@ -1,0 +1,18 @@
+[package]
+name = "nova-core"
+description = "Window management domain of the NovaOS shell (no I/O)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Serde for the types Remote Navision sends (docs/REMOTE.md); NovaOS itself
+# does not need it.
+serde = ["dep:serde", "nova-anim/serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+nova-anim.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "nova-words"
+description = "Numbers in NovaOS's Russian words: the form of a noun after a count, sizes in bytes, decimal commas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

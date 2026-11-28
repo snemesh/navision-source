@@ -1,0 +1,11 @@
+[package]
+name = "nova-highlight"
+description = "Syntax highlighting for NovaOS: what kind each piece of a line of code is, by a small table-driven lexer per language, and the one palette of kinds the editor (nova-syntax) colours by too"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

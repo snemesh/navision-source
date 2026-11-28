@@ -1,0 +1,19 @@
+[package]
+name = "nova-image"
+description = "Picture files to RGBA for NovaOS: PNG, JPEG (turned as its EXIF says), WebP, GIF and SVG told by their first bytes, with a limit on pixels; Lanczos resampling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fast_image_resize = "6"
+gif = "0.14"
+kamadak-exif = "0.6"
+resvg = "=0.48.1"
+image-webp = "0.2"
+png = "0.17"
+tracing.workspace = true
+zune-jpeg = "0.5"
+
+[lints]
+workspace = true

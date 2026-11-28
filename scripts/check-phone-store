@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Actual isolated agentd store recovery/crash checks. Synthetic identities; no model or live service."""
+import argparse
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import headless_wait
+
+ROOT = Path(__file__).resolve().parent.parent
+STEP = 60  # Local synthetic startup/ACK hang watchdog; never a production task deadline.
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin", type=Path, help="nova-agentd to check (default: built here, target/debug/nova-agentd)")
+    parser.add_argument("out", nargs="?", metavar="OUT_DIR", help="the folder scripts/check-ci gives each check; nothing is kept in it")
+    args = parser.parse_args()
+    if args.bin is None:
+        # The runner builds only the release (headless.yml): the binary this check starts is built here, as check-phone-relay builds its own.
+        subprocess.run(["cargo", "build", "-q", "-p", "nova-agentd"], cwd=ROOT, check=True)
+        args.bin = ROOT / "target/debug/nova-agentd"
+    run = Path(tempfile.mkdtemp(prefix="phone-store-"))
+    children = []
+    checks = []
+
+    class Fixture:
+        def __init__(self, name, anchored=True):
+            self.root = run / name
+            for part in ["home", "config/nova", "state/agents", "runtime", "bin", "work"]:
+                (self.root / part).mkdir(parents=True, exist_ok=True)
+            self.root.chmod(0o700)
+            self.phone = self.root / "phone.sock"
+            self.store = self.root / "state/agents/phone-authority"
+            self.anchor = self.root / "retained-checkpoint" if anchored else None
+            self.registry = self.root / "import.json"
+            self.registry.write_text(json.dumps([dict(device_id=d, capability="public-fixture", projects=["fixture"], allow_say=True)
+                                                 for d in ["victim", "new-device"]]))
+            self.env = dict(HOME=str(self.root / "home"), PATH=str(self.root / "bin"),
+                            XDG_CONFIG_HOME=str(self.root / "config"), XDG_STATE_HOME=str(self.root / "state"),
+                            XDG_RUNTIME_DIR=str(self.root / "runtime"), LANG="C.UTF-8")
+
+        def start(self, initialize=False, crash=None, expect_failure=False, secondary=False, recover=False):
+            command = [str(args.bin.resolve()), "--socket", str(self.root / "agent.sock"), "--state", str(self.root / "state/agents"),
+                       "--test-phone-socket", str(self.phone), "--test-phone-registry", str(self.registry)]
+            if secondary:
+                command[2] = str(self.root / "second-agent.sock")
+                command[6] = str(self.root / "second-phone.sock")
+            if initialize:
+                command += ["--test-phone-init", "yes"]
+            if recover:
+                command += ["--test-phone-recover-checkpoint", "yes"]
+            if self.anchor:
+                command += ["--test-phone-checkpoint", str(self.anchor)]
+            env = self.env.copy()
+            if crash:
+                env["NOVA_TEST_PHONE_STORE_CRASH"] = crash
+            with (self.root / "agentd.log").open("ab") as log:
+                process = subprocess.Popen(command, env=env, cwd=self.root / "work", stdout=log, stderr=log, start_new_session=True)
+            children.append(process)
+            if expect_failure:
+                assert process.wait(timeout=STEP) != 0, self.root.name
+                return process
+
+            def ready():
+                try:
+                    with socket.socket(socket.AF_UNIX) as peer:
+                        peer.settimeout(1)
+                        peer.connect(str(self.phone))
+                    return True
+                except OSError:
+                    return False
+            headless_wait.until(ready, "isolated authority door ready", waiting_on=(process,))
+            return process
+
+        def auth(self, device="victim"):
+            with socket.socket(socket.AF_UNIX) as peer:
+                peer.settimeout(STEP)
+                peer.connect(str(self.phone))
+                with peer.makefile("rw") as stream:
+                    def ask(body):
+                        stream.write(json.dumps(dict(request_id="fixture", **body)) + "\n")
+                        stream.flush()
+                        line = stream.readline()
+                        return json.loads(line) if line else None
+                    assert ask(dict(op="hello", protocol=1))["kind"] == "welcome"
+                    return ask(dict(op="auth", device_id=device, capability="public-fixture"))
+
+        def control(self, operation="victim"):
+            with socket.socket(socket.AF_UNIX) as peer:
+                peer.settimeout(STEP)
+                peer.connect(str(self.phone.with_suffix(".control")))
+                peer.sendall(((json.dumps(operation) if isinstance(operation, dict) else operation) + "\n").encode())
+                return peer.recv(64)
+
+        def stop(self, process):
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=STEP)
+
+    try:
+        for operation in ["revoke", "enroll"]:
+            for stage in ["pending", "snapshot", "checkpoint", "committed"]:
+                f = Fixture(operation + "-" + stage)
+                p = f.start(initialize=True)
+                assert f.auth()["kind"] == "authenticated"
+                f.stop(p)
+                p = f.start(crash=stage)
+                if operation == "revoke":
+                    assert f.control() == b"", "crash never returns successful ACK"
+                else:
+                    assert f.auth("new-device") is None
+                assert p.wait(timeout=STEP) == 86, (operation, stage)
+                if stage != "committed":
+                    assert (f.store / "pending").exists()
+                    f.start(expect_failure=True)
+                    if stage == "checkpoint":
+                        p = f.start(recover=True)
+                        outcome = f.auth("victim" if operation == "revoke" else "new-device")
+                        assert outcome["kind"] == ("error" if operation == "revoke" else "authenticated")
+                        assert not (f.store / "pending").exists()
+                        f.stop(p)
+                    else:
+                        f.start(expect_failure=True, recover=True)
+                else:
+                    assert not (f.store / "pending").exists()
+                    p = f.start()
+                    outcome = f.auth("victim" if operation == "revoke" else "new-device")
+                    assert outcome["kind"] == ("error" if operation == "revoke" else "authenticated"), outcome
+                    f.stop(p)
+                checks.append(dict(operation=operation, crash_stage=stage, recovered=stage == "checkpoint", passed=True))
+
+        f = Fixture("ack-restart")
+        p = f.start(initialize=True)
+        assert f.auth()["kind"] == "authenticated"
+        assert f.control(dict(device="victim", projects=[], allow_say=False)) == b"cutoff\n"
+        f.stop(p)
+        p = f.start()
+        assert f.auth()["kind"] == "authenticated"
+        payload = json.loads(json.loads((f.store / "snapshot").read_text())["payload"])
+        victim = next(d for d in payload["devices"] if d["device_id"] == "victim")
+        assert victim["projects"] == [] and victim["allow_say"] is False
+        assert f.control() == b"cutoff\n"
+        f.stop(p)
+        p = f.start()
+        assert f.auth()["code"] == "unauthorized"
+        f.start(expect_failure=True, secondary=True)  # Actual second process cannot acquire same store lock.
+        f.stop(p)
+        checks.append(dict(operation="ack/reduction/revoke/restart/exclusive-lock", passed=True))
+
+        f = Fixture("runtime-write-failure")
+        p = f.start(initialize=True)
+        peer = socket.socket(socket.AF_UNIX); peer.settimeout(STEP); peer.connect(str(f.phone))
+        stream = peer.makefile("rw")
+        for body in [dict(op="hello", protocol=1), dict(op="auth", device_id="victim", capability="public-fixture")]:
+            stream.write(json.dumps(dict(request_id="active", **body)) + "\n"); stream.flush()
+            assert json.loads(stream.readline())["kind"] in ["welcome", "authenticated"]
+        (f.store / "snapshot").rename(f.store / "saved-snapshot")
+        (f.store / "snapshot").mkdir()  # Actual rename failure, including when tests run as root.
+        assert f.control() == b"failed\n"
+        assert stream.readline() == "", "IO failure closes an already authenticated idle connection"
+        stream.close(); peer.close()
+        assert f.auth()["code"] == "unauthorized", "store failure freezes new auth too"
+        f.stop(p); f.start(expect_failure=True)
+        checks.append(dict(operation="runtime-IO-failure/freezes-idle-and-new-auth", passed=True))
+
+        for fault in ["corrupt", "missing", "pending", "lost-directory"]:
+            f = Fixture("fault-" + fault)
+            p = f.start(initialize=True)
+            assert f.auth()["kind"] == "authenticated"
+            f.stop(p)
+            if fault == "corrupt":
+                (f.store / "snapshot").write_text("{truncated")
+            elif fault == "missing":
+                (f.store / "snapshot").unlink()
+            elif fault == "pending":
+                (f.store / "pending").write_text("unfinished")
+            else:
+                f.store.rename(f.store.with_name("saved-for-investigation"))
+            f.start(expect_failure=True)
+            checks.append(dict(operation=fault, recovery="startup refused; evidence preserved", passed=True))
+
+        for mode in ["retained-anchor", "unanchored", "joint-rollback"]:
+            f = Fixture("rollback-" + mode, anchored=mode != "unanchored")
+            p = f.start(initialize=True)
+            assert f.auth()["kind"] == "authenticated"
+            old = (f.store / "snapshot").read_bytes()
+            old_anchor = f.anchor.read_bytes() if f.anchor else None
+            assert f.control() == b"cutoff\n"
+            f.stop(p)
+            (f.store / "snapshot").write_bytes(old)
+            if mode == "joint-rollback":
+                f.anchor.write_bytes(old_anchor)
+            if mode == "retained-anchor":
+                f.start(expect_failure=True)
+            else:
+                p = f.start()
+                assert f.auth()["kind"] == "authenticated", "rollback without independently retained anchor is UNDETECTABLE"
+                f.stop(p)
+            checks.append(dict(operation=mode, detected=mode == "retained-anchor", passed=True))
+        print(json.dumps(dict(production_release=False, actual_agentd=True, checks=checks, evidence=str(run)), indent=2), flush=True)
+    finally:
+        for process in reversed(children):
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=STEP)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+        print("Evidence: " + str(run), flush=True)
+
+
+if __name__ == "__main__":
+    main()

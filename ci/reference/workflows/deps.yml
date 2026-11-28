@@ -1,0 +1,64 @@
+# Every night: the dependencies against today's RustSec advisory database
+# (scripts/check-deps, deny.toml). Cargo.lock need not change for a crate in it
+# to get a new advisory, and ci.yml checks the dependencies only when a pull
+# request changes them. A red night opens an issue labelled bug, or comments on
+# the one still open, so the next session sees it (CLAUDE.md, «Баги — в issues»).
+name: Dependencies
+
+on:
+  schedule:
+    - cron: "43 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  RUST_TOOLCHAIN: "1.99.1"
+  # The open issue a red night comments on instead of opening another.
+  ISSUE_TITLE: "Зависимости: новый совет RustSec (cargo deny, ночной прогон)"
+
+jobs:
+  advisories:
+    name: advisories
+    # Forks have no runner of ours and no issues to open.
+    if: github.repository == 'snemesh/navision-source'
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","novaos-ci"]') }}
+    # cargo metadata and the advisory database's git fetch: a minute or two; ten
+    # means the network or the database hangs, and the job fails saying so.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: ${{ runner.environment == 'github-hosted' }}
+      - name: On our own machine the last job's leftovers go, its build stays
+        if: runner.environment != 'github-hosted'
+        run: scripts/ci-own-machine
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+      - name: The dependencies against today's advisories
+        run: |
+          set -o pipefail
+          scripts/check-deps 2>&1 | tee "$RUNNER_TEMP/deps.txt"
+      - name: A red night is an issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # The advisories' headers and their IDs, short enough for an issue.
+          found=$(grep -E '^(error|warning)\[|├ ID:|├ Solution:' "$RUNNER_TEMP/deps.txt" | head -60 || true)
+          body=$(printf '%s\n\n```\n%s\n```\n\nЧто делать: `cargo update -p <крейт> --precise <исправленная>` (прицельно, не весь Cargo.lock), или замена крейта, или запись в `[advisories] ignore` в `deny.toml` с причиной, почему совет не достаёт до NovaOS. Проверка: `scripts/check-deps`.\n\nПрогон: %s\n' \
+            "**Что видно.** Ночной \`scripts/check-deps\` красный: в зависимостях новый совет RustSec." "$found" "$RUN_URL")
+          # gh api, not gh issue: the latter asks GitHub for Projects classic, which this repository refuses.
+          num=$(gh api -X GET search/issues -f q="repo:$GITHUB_REPOSITORY is:issue is:open in:title \"$ISSUE_TITLE\"" --jq '.items[0].number // empty')
+          if [ -n "$num" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/issues/$num/comments" -f body="$body" --jq .html_url
+          else
+            gh api "repos/$GITHUB_REPOSITORY/issues" -f title="$ISSUE_TITLE" -f body="$body" -f 'labels[]=bug' --jq .html_url
+          fi

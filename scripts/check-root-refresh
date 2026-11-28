@@ -1,0 +1,118 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Check that installing a release brings root's services along (#2450),
+# without root: scripts/refresh-root-services --dry-run refreshes a stand-in
+# of / in a temporary folder from a stand-in release.
+#
+# - an installed copy that differs is refreshed, the release's files land;
+# - a running one is not stopped: its program goes on from the old inode,
+#   the path holds the new one (a rename, never a write into it);
+# - one never installed stays so; one already equal is not touched;
+# - --check names exactly what differs, and nothing after the refresh;
+# - every `separate` row of scripts/apply-table has an installer that lists
+#   its files (`--files`) with the program first;
+# - scripts/promote runs the release's refresher as root after install-base
+#   and before apply-release, and says so with its own exit code.
+#
+#   scripts/check-root-refresh
+set -eu
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+T=$(mktemp -d "${CLAUDE_CODE_TMPDIR:-${TMPDIR:-/tmp}}/check-root-refresh.XXXXXX")
+held=
+cleanup() {
+    [ -z "$held" ] || kill "$held" 2>/dev/null || true
+    rm -rf "$T"
+}
+trap cleanup EXIT INT TERM
+
+fails=0
+ok() { echo "ok    $1"; }
+bad() { echo "FAIL  $1${2:+: $2}"; fails=$((fails + 1)); }
+check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "ждали «$3», вышло «$2»"; fi; }
+
+if [ ! -x "$ROOT/scripts/refresh-root-services" ]; then
+    bad "scripts/refresh-root-services exists" "нет: установка не обновляет службы root"
+    echo "check-root-refresh: $fails failed" >&2
+    exit 1
+fi
+
+# The stand-in release: its scripts, session files and programs.
+R="$T/release"
+mkdir -p "$R/scripts" "$R/target/release"
+cp "$ROOT/scripts/refresh-root-services" "$ROOT/scripts/apply-table" "$R/scripts/"
+cp -r "$ROOT/session" "$R/session"
+services=$(awk '$1 !~ /^#/ && $2 == "separate" { print $1 ":" $3 }' "$ROOT/scripts/apply-table")
+for s in $services; do
+    prog=${s%%:*}
+    installer=${s#*:}
+    cp "$ROOT/scripts/$installer" "$R/scripts/"
+    first=$("$ROOT/scripts/$installer" --files | awk 'NR == 1 { print $1 }')
+    check "$installer lists its files, $prog first" "$first" "target/release/$prog"
+    printf 'new %s\n' "$prog" >"$R/target/release/$prog"
+done
+
+# The stand-in of /: nova-rootd installed long ago and running, nova-wifid
+# already equal to the release, nova-phone-authd never installed.
+D="$T/root"
+put_all() { # installer, then which file the program is
+    "$R/scripts/$1" --files | while read -r from to mode; do
+        install -D -m "$mode" "$R/$from" "$D$to"
+    done
+}
+put_all install-wifi
+put_all install-root
+# A copy of bash (coreutils' sleep may be one program that goes by its name),
+# asleep until the check ends it; 600 s only so a killed check leaves nothing for long.
+cp "$(command -v bash)" "$D/usr/local/libexec/nova-rootd"
+echo "# old unit" >>"$D/etc/systemd/system/nova-rootd.service"
+"$D/usr/local/libexec/nova-rootd" -c 'read -t 600 x <> <(:)' &
+held=$!
+wifi_inode=$(stat -c %i "$D/usr/local/libexec/nova-wifid")
+
+check "--check names what differs" "$("$R/scripts/refresh-root-services" --check "$D")" "nova-rootd install-root"
+
+out=$("$R/scripts/refresh-root-services" --dry-run "$D" 2>&1) || bad "refresh succeeds" "$out"
+check "the program is the release's" "$(cat "$D/usr/local/libexec/nova-rootd")" "new nova-rootd"
+if cmp -s "$R/session/nova-rootd.service" "$D/etc/systemd/system/nova-rootd.service"; then
+    ok "the unit is the release's"
+else
+    bad "the unit is the release's"
+fi
+if kill -0 "$held" 2>/dev/null; then
+    ok "the running service is not stopped"
+else
+    bad "the running service is not stopped"
+fi
+case "$(readlink "/proc/$held/exe" 2>/dev/null || true)" in
+    *"(deleted)") ok "it goes on from its old program, replaced by a rename" ;;
+    *) bad "it goes on from its old program, replaced by a rename" "$(readlink "/proc/$held/exe" || true)" ;;
+esac
+[ ! -e "$D/usr/local/libexec/nova-phone-authd" ] && ok "a service never installed stays so" \
+    || bad "a service never installed stays so"
+check "an equal copy is not touched" "$(stat -c %i "$D/usr/local/libexec/nova-wifid")" "$wifi_inode"
+check "nothing differs after it" "$("$R/scripts/refresh-root-services" --check "$D")" ""
+leftovers=$(find "$D" -name '*.nova-new' | wc -l)
+check "no copies left beside" "$leftovers" "0"
+
+# promote: the refresher runs as root after install-base and before apply-release.
+P="$ROOT/scripts/promote"
+line() { grep -n "$1" "$P" | head -n 1 | cut -d: -f1; }
+installed=$(line '"$as_root" "$installer" "$TREE"')
+refreshed=$(line '"$as_root" "$refresher"')
+applied=$(line '"$(applier)" "$before" "$BASE/current"')
+if [ -n "$installed" ] && [ -n "$refreshed" ] && [ -n "$applied" ] \
+    && [ "$installed" -lt "$refreshed" ] && [ "$refreshed" -lt "$applied" ]; then
+    ok "promote refreshes root's services between install-base and apply-release"
+else
+    bad "promote refreshes root's services between install-base and apply-release" "install $installed, refresh $refreshed, apply $applied"
+fi
+grep -q 'refresh-root-services' "$P" && grep -q 'exit 5' "$P" && ok "promote ends with its own code when it could not" \
+    || bad "promote ends with its own code when it could not"
+
+if [ "$fails" -ne 0 ]; then
+    echo "check-root-refresh: $fails failed" >&2
+    exit 1
+fi
+echo "check-root-refresh: all passed"

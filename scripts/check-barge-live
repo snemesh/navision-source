@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check «Разговор»'s barge-in on a real voice service, in a private sound
+graph: the installed (or built) `nova-voxd` speaks with the real Soniox
+voice and hears with the real Soniox recogniser, but every sound stays in
+a PipeWire daemon of the check's own — no devices, no session manager, no
+sound of the user's room or speakers (#1329).
+
+The graph (`check-aec`'s): a fake speaker and a fake microphone. What the
+speaker plays reaches the microphone through `check-aec`'s desk room, with
+no echo canceller (the service tells the speakers apart by their own
+recording, `nova-voxd/src/doubletalk.rs`); a «person» — a phrase in another
+voice, made by the same Soniox voice beforehand — is played straight into
+the microphone, nearer to it than the speakers. The canceller of a real
+desktop needs the session manager's links, which the private graph has
+not: without it the person must be louder than the room's echo, and the
+echo's words in what was heard are told apart by the answer's words, as
+the window's judge does (`talk/judge.rs`).
+
+Each scenario does what the Помощник window does (`talk/hold.rs`) with the
+events it gets: the user's voice over the speech (`near`) pauses it; their
+words decide — a request hushes it, a «угу» or no words let it go on.
+
+1. False interruption: «Угу.» over a long answer. The speech pauses at
+   once and goes on where it was heard, a short overlap before (back to a
+   punctuation mark near, else two words: `nova_words::overlap`). The
+   recording shows the speakers silent while paused; what comes after the
+   pause is, sample for sample, what played a moment before it (the
+   overlap), and nothing more of it is said twice; and it goes on from the
+   start of a word of the answer no later than the characters the service
+   says were heard (`heard`), never from inside one (#1551). Both stretches are
+   transcribed again by the recogniser, so the overlap is seen in words.
+2. Real interruption: a question over the answer. The pause comes within
+   half a second of the person's voice, their words come in a phrase, the
+   speech is hushed and never goes on; the next speech plays (the queue is
+   not held).
+3. A whisper of the canceller: the same question at −63 dBFS — what the
+   canceller leaves in a pause between sentences — is never the user.
+
+    scripts/check-barge-live [--voxd PATH] [--keep DIR] [OUT_DIR]
+
+Needs the network and a Soniox key in the keyring (the user's, as NovaOS
+uses it: half a minute of synthesis and recognition) and pipewire-bin;
+without the key it skips (exit 77), as on the CI runners. The service is
+`--voxd`, else $NOVA_VOXD, else the installed one, else the built one.
+OUT_DIR (as `check-ci` gives it) keeps the recordings and logs, as `--keep`.
+"""
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import wave
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_wait import Stuck, until  # noqa: E402
+
+_spec = importlib.util.spec_from_loader("check_aec", importlib.machinery.SourceFileLoader("check_aec", os.path.join(HERE, "check-aec")))
+aec = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(aec)
+
+INSTALLED = "/usr/lib/novaos/current/target/release/nova-voxd"
+BUILT = os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(os.path.dirname(HERE), "target"), "release", "nova-voxd")
+SKIP = 77
+RATE = 24000  # Soniox's voice and the recording
+# The person on the microphone: Soniox's voice for any language, not the assistant's.
+PERSON = {"voice": "Adrian", "language": "ru"}
+ASSISTANT = {"voice": "Juliet", "language": "ru"}
+# Waits on Soniox (synthesis, recognition) leave the check's processes idle
+# while the network works: they give up only after this much of nothing.
+NETWORK_QUIET = 30.0
+# The person's loudest at the microphone, dBFS: nearer than the speakers,
+# whose echo comes through the room about 10 dB under their −16 dBFS.
+PERSON_DB = -6.0
+# A whisper as the canceller leaves it in a pause between sentences (23:39:44, #1329).
+WHISPER_DB = -63.0
+# The user's voice must pause the speech this soon (the detector needs ~0.3 s of it).
+NEAR_WITHIN = 0.8
+# The speakers fall silent this soon after a pause (the player is killed; the
+# recording has its own latency of tens of milliseconds).
+SILENT_WITHIN = 0.25
+# What is said again can be set against what played before, sample for
+# sample, when there is this much of it; less (the pause fell where a
+# clause begins, and the speech goes on from that word) is checked in words.
+MATCHABLE = 0.3
+# The overlap the text asks for is a clause at most: under this.
+OVERLAP_MAX = 3.0
+# How often the stand-in for the session manager looks for new streams to
+# link: the service starts a player for each piece and on each resume, and
+# a player not linked yet loses what it plays meanwhile.
+LINK_EVERY = 0.05
+# After the person's voice, how long the graph plays on before its absence
+# of a turn counts: the detector's turn comes ~0.4 s into a voice, its end 1.6 s after.
+VOICE_SETTLES = 1.8
+# Silence after a recording to transcribe: the recogniser hears its last words.
+TAIL_SILENCE = 0.8
+
+ANSWER = ("Сборка на сервере прошла без ошибок, тесты зелёные, а установка новой версии начнётся сразу "
+          "после проверки на стенде. Потом поезд вольёт следующую пачку, и задачи пойдут дальше.")
+QUESTION = "Подожди, а сколько это стоит в месяц?"
+BACKCHANNEL = "Угу."
+
+failures = []
+
+
+def check(ok, what):
+    print("%s %s" % ("ok  " if ok else "FAIL", what))
+    if not ok:
+        failures.append(what)
+
+
+# ---------------------------------------------------------------- sound
+
+
+def read_raw(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    n = len(data) // 2
+    return list(struct.unpack("<%dh" % n, data[: n * 2]))
+
+
+def write_wav(path, samples, rate=RATE):
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(struct.pack("<%dh" % len(samples), *[max(-32767, min(32767, int(v))) for v in samples]))
+
+
+def levels(s, step=RATE // 100):
+    """dBFS of each 10 ms."""
+    out = []
+    for i in range(0, len(s) - step + 1, step):
+        p = sum(v * v for v in s[i : i + step]) / step
+        out.append(10 * math.log10(max(p / 32768 ** 2, 1e-12)))
+    return out
+
+
+def trimmed(s, floor=-50.0):
+    lv = levels(s)
+    loud = [i for i, d in enumerate(lv) if d > floor]
+    if not loud:
+        return []
+    step = RATE // 100
+    return s[loud[0] * step : (loud[-1] + 1) * step]
+
+
+def scaled(s, db):
+    """`s` with its loudest 10 ms at `db` dBFS."""
+    top = max(levels(s))
+    g = 10 ** ((db - top) / 20)
+    return [v * g for v in s]
+
+
+def silence_start(s, lo, hi):
+    """Where the longest silence in `s[lo:hi]` begins (the pause)."""
+    step = RATE // 100
+    lv = levels(s[lo:hi])
+    best, run, at = (0, 0), 0, 0
+    for i, d in enumerate(lv):
+        if d < -55:
+            if run == 0:
+                at = i
+            run += 1
+            if run > best[1]:
+                best = (at, run)
+        else:
+            run = 0
+    return lo + best[0] * step
+
+
+def match(probe, within):
+    """Where `probe` begins in `within`, sample-exact, and how alike (1: the
+    same samples). The fade-in of a piece going on (15 ms) is left out of
+    the probe; the place is found on the 1 ms envelope first."""
+    skip = int(0.02 * RATE)
+    probe = probe[skip:]
+    pe = math.sqrt(sum(v * v for v in probe)) or 1.0
+
+    def corr(o):
+        seg = within[o : o + len(probe)]
+        if len(seg) < len(probe) // 2:
+            return -1.0
+        return sum(a * b for a, b in zip(probe, seg)) / (pe * (math.sqrt(sum(v * v for v in seg)) or 1.0))
+
+    step = RATE // 1000
+    env = lambda s: [sum(abs(v) for v in s[i : i + step]) for i in range(0, len(s) - step + 1, step)]  # noqa: E731
+    pe_env, we = env(probe), env(within)
+    norm = math.sqrt(sum(v * v for v in pe_env)) or 1.0
+
+    def env_corr(k):
+        seg = we[k : k + len(pe_env)]
+        if len(seg) < len(pe_env) // 2:
+            return -1.0
+        return sum(a * b for a, b in zip(pe_env, seg)) / (norm * (math.sqrt(sum(v * v for v in seg)) or 1.0))
+
+    best = sorted(range(len(we)), key=env_corr, reverse=True)[:5]
+    alike, at = max((corr(o), o) for k in best for o in range(max(0, k * step - 2 * step), k * step + 2 * step))
+    return at - skip, alike
+
+
+# ---------------------------------------------------------------- the graph and the service
+
+
+class Rig:
+    """A private PipeWire with a fake speaker and microphone, a recorder of
+    the speaker, and `nova-voxd` talking JSON lines; a thread links each
+    stream the service starts (no session manager does it here)."""
+
+    def __init__(self, tmp, voxd, ir):
+        self.tmp, self.voxd_path = tmp, voxd
+        self.log = open(os.path.join(tmp, "graph.log"), "w")
+        self.g = aec.Graph(tmp, self.log)
+        self.events = []
+        self.t0 = time.monotonic()
+        self.stopping = False
+        conf = os.path.join(tmp, "daemon.conf")
+        with open(conf, "w") as f:
+            f.write(aec.DAEMON % dict(quantum=1024, min=32, max=2048, core=aec.CORE))
+        # The service's streams set up their own ports and wait to be linked.
+        self.cfg = os.path.join(tmp, "cfg")
+        os.makedirs(self.cfg)
+        with open("/usr/share/pipewire/client.conf") as f:
+            base = f.read()
+        with open(os.path.join(self.cfg, "client.conf"), "w") as f:
+            f.write(base.replace("stream.properties = {", "stream.properties = {\n    adapter.auto-port-config = { mode = dsp }\n    node.autoconnect = false", 1))
+        g = self.g
+        g.spawn(["pipewire", "-c", conf])
+        g.until(lambda: os.path.exists(os.path.join(tmp, aec.CORE)), "the private PipeWire's socket")
+        g.wait_ports(["check-speaker:monitor_MONO", "check-mic:playback_MONO", "check-mic:monitor_MONO"], "fake devices")
+        room = os.path.join(tmp, "room.conf")
+        with open(room, "w") as f:
+            f.write(aec.ROOM % {"ir": ir})
+        g.spawn(["pipewire", "-c", room])
+        g.wait_ports(["check-room-in:input_MONO", "check-room-out:output_MONO"], "the room")
+        g.link("check-speaker:monitor_MONO", "check-room-in:input_MONO")
+        g.link("check-room-out:output_MONO", "check-mic:playback_MONO")
+        self.rec_path = os.path.join(tmp, "speaker.raw")
+        g.spawn(["pw-record", "-P", "{ node.name = check-rec node.autoconnect = false adapter.auto-port-config = { mode = dsp } }",
+                 "--rate", str(RATE), "--channels", "1", "--format", "s16", "--raw", self.rec_path])
+        g.wait_ports(["check-rec:input_MONO"], "the recorder")
+        g.link("check-speaker:monitor_MONO", "check-rec:input_MONO")
+        g.until(lambda: os.path.exists(self.rec_path) and os.path.getsize(self.rec_path) > 0, "the recorder's first samples")
+        self.rec_at = time.monotonic()  # the recording's first sample, about
+        env = dict(g.env, PIPEWIRE_CONFIG_DIR=self.cfg, RUST_LOG="info", NO_COLOR="1")
+        self.vlog_path = os.path.join(tmp, "voxd.log")
+        self.vox = subprocess.Popen([voxd], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(self.vlog_path, "w"),
+                                    text=True, start_new_session=True)
+        g.procs.append(self.vox)
+        threading.Thread(target=self._read, daemon=True).start()
+        threading.Thread(target=self._link, daemon=True).start()
+
+    def _read(self):
+        for line in self.vox.stdout:
+            self.events.append((time.monotonic(), json.loads(line)))
+
+    def _link(self):
+        """Speech into the speaker; the service's microphone from the fake
+        one, its speakers' recording (a capture of a sink) from the
+        speaker's monitor. By ids: both recorders are called `pw-record`."""
+        while not self.stopping:
+            try:
+                objs = json.loads(self.g.run(["pw-dump"]).stdout or "[]")
+            except ValueError:
+                objs = []
+            nodes = {o["id"]: o["info"].get("props", {}) for o in objs if o.get("type") == "PipeWire:Interface:Node" and o.get("info")}
+            ports = [(o["id"], o["info"]["props"]) for o in objs if o.get("type") == "PipeWire:Interface:Port" and o.get("info")]
+            links = {(o["info"]["output-port-id"], o["info"]["input-port-id"]) for o in objs if o.get("type") == "PipeWire:Interface:Link" and o.get("info")}
+            by_name = {(nodes.get(pr.get("node.id"), {}).get("node.name"), pr.get("port.name")): pid for pid, pr in ports}
+            for pid, pr in ports:
+                node = nodes.get(pr.get("node.id"), {})
+                if str(node.get("node.name", "")).startswith("check-") or pr.get("port.monitor"):
+                    continue
+                if pr.get("port.direction") == "out":
+                    pair = (pid, by_name.get(("check-speaker", "playback_MONO")))
+                elif node.get("stream.capture.sink") in (True, "true"):
+                    pair = (by_name.get(("check-speaker", "monitor_MONO")), pid)
+                else:
+                    pair = (by_name.get(("check-mic", "monitor_MONO")), pid)
+                if None not in pair and pair not in links:
+                    self.g.run(["pw-link", str(pair[0]), str(pair[1])])
+            time.sleep(LINK_EVERY)
+
+    def send(self, req):
+        self.vox.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+        self.vox.stdin.flush()
+        return time.monotonic()
+
+    def got(self, pred, after=0.0):
+        return next(((t, m) for t, m in self.events if t >= after and m.get("kind") == "event" and pred(m)), None)
+
+    def wait(self, pred, what, after=0.0, quiet=NETWORK_QUIET):
+        try:
+            return until(lambda: self.got(pred, after), what, waiting_on=[self.vox], quiet=quiet)
+        except Stuck as e:
+            raise RuntimeError(str(e))
+
+    def recorded(self):
+        return read_raw(self.rec_path)
+
+    def at(self, t):
+        """The recording's sample at monotonic time `t`."""
+        return max(0, int((t - self.rec_at) * RATE))
+
+    def wait_played(self, t, seconds):
+        """Until the graph has played `seconds` past `t` (its recording grew so far)."""
+        self.wait_recorded(t + seconds)
+
+    def wait_recorded(self, t):
+        self.g.until(lambda: os.path.getsize(self.rec_path) // 2 >= self.at(t), "the recording to reach %.1f s" % (t - self.rec_at))
+
+    def journal(self, pattern):
+        with open(self.vlog_path, errors="replace") as f:
+            return [line.strip() for line in f if re.search(pattern, line)]
+
+    def stop(self):
+        self.stopping = True
+        try:
+            self.vox.stdin.close()
+        except OSError:
+            pass
+        self.g.stop()
+        self.log.close()
+
+
+def ev(name):
+    return lambda m: m.get("event") == name or (isinstance(m.get("event"), dict) and name in m["event"])
+
+
+def speak(rig, sid, text, voice):
+    rig.send({"op": "speak", "id": sid, "text": text, "voice": voice, "priority": "conversation"})
+    t, _ = rig.wait(lambda m: m.get("id") == sid and ev("speaking")(m), "speech %d to sound" % sid)
+    return t
+
+
+def make_voice(rig, sid, text, voice):
+    """What the speaker played of `text`, as samples."""
+    start = speak(rig, sid, text, voice)
+    end, _ = rig.wait(lambda m: m.get("id") == sid and (ev("spoken")(m) or ev("failed")(m)), "speech %d to end" % sid)
+    rig.wait_recorded(end + 0.3)
+    s = rig.recorded()
+    return trimmed(s[rig.at(start - 0.2) : rig.at(end + 0.3)])
+
+
+def play_person(rig, path):
+    """`path` into the fake microphone, as a person in the room."""
+    name = "check-person-%d" % len(rig.g.procs)
+    p = rig.g.spawn(["pw-play", "-P", "{ node.name = %s node.autoconnect = false adapter.auto-port-config = { mode = dsp } }" % name, path])
+    rig.g.ending.append(p)
+    rig.g.wait_ports(["%s:output_MONO" % name], "the person")
+    rig.g.link("%s:output_MONO" % name, "check-mic:playback_MONO")
+    return time.monotonic(), p
+
+
+def transcribe(rig, sid, path):
+    """What the recogniser hears in `path` played into the microphone (a dictation)."""
+    rig.send({"op": "start", "id": sid, "options": {"pause_after_ms": None, "keepalive_ms": 10000, "quiet_peak": 600}})
+    rig.wait(lambda m: m.get("id") == sid and ev("recording")(m), "the dictation to record", quiet=10)
+    _, p = play_person(rig, path)
+    rig.g.until(lambda: p.poll() is not None, "the recording to play")
+    rig.send({"op": "stop", "id": sid})
+    _, m = rig.wait(lambda m: m.get("id") == sid and (ev("final")(m) or ev("error")(m)), "the dictation's text")
+    return m["event"].get("final", "") if isinstance(m["event"], dict) else ""
+
+
+# ---------------------------------------------------------------- scenarios
+
+
+def conversation(rig, sid):
+    rig.send({"op": "start", "id": sid, "options": {"pause_after_ms": 1200, "keepalive_ms": 10000, "quiet_peak": 600, "utterances": True}})
+    rig.wait(lambda m: m.get("id") == sid and ev("recording")(m), "the conversation to listen", quiet=10)
+
+
+def phrase_after(rig, sid, after):
+    """The conversation's next phrase after `after` (its utterance), or None when it ended with no words."""
+    t, m = rig.wait(lambda m: m.get("id") == sid and (ev("utterance")(m) or m.get("event") == {"near": False}), "the person's words or their end", after=after)
+    return (t, m["event"]["utterance"]) if "utterance" in m["event"] else (t, None)
+
+
+def own_words(text):
+    """The words of `text` that are not the answer's: its echo is the speakers'."""
+    answer = set(re.findall(r"\w+", ANSWER.lower()))
+    return set(re.findall(r"\w+", (text or "").lower())) - answer
+
+
+def went_on_at_a_word(head, chars):
+    """Whether the speech went on from the start of a word of the answer that
+    begins no later than its first `chars` characters heard: `head` is what
+    the recogniser made of the sound after the pause. A speech that went on
+    inside a word is heard as another word, or as none of the answer's
+    (#1551: «…ты зелёные» for «Тесты зелёные»)."""
+    plain = lambda t: t.lower().replace("ё", "е")  # noqa: E731
+    first = re.findall(r"\w+", plain(head or ""))[:1]
+    return bool(first) and any(m.group() == first[0] and m.start() <= chars for m in re.finditer(r"\w+", plain(ANSWER)))
+
+
+def false_interruption(rig, files, session):
+    print("1. «Угу» over the answer: it pauses and goes on with a short overlap")
+    start = speak(rig, 20, ANSWER, ASSISTANT)
+    rig.wait_recorded(start + 3.0)
+    heard_at, _ = play_person(rig, files["backchannel"])
+    near, _ = rig.wait(lambda m: m.get("id") == session and m.get("event") == {"near": True}, "the user's voice over the speech", after=heard_at - 0.1)
+    paused = rig.send({"op": "pause", "id": 20})
+    # How many characters of the answer were heard, as the service counts them (`heard`).
+    said = lambda m: m.get("id") == 20 and isinstance(m.get("event"), dict) and "heard" in m["event"]  # noqa: E731
+    _, heard = rig.wait(said, "how much of the answer was heard", after=paused - 0.1)
+    heard = heard["event"]["heard"]
+    _, words = phrase_after(rig, session, paused)
+    # The window: a «угу» (or no words) only listened — on with the answer.
+    print("    the person said: %r" % words)
+    own = own_words(words)
+    check(not own or own <= {"угу", "ага", "ну", "мм", "да"}, "the recogniser heard a «угу» or nothing of the person's own (%s)" % (sorted(own) or "nothing"))
+    resumed = rig.send({"op": "resume", "id": 20})
+    end, _ = rig.wait(lambda m: m.get("id") == 20 and ev("spoken")(m), "the answer to end")
+    rig.wait_recorded(end + 0.3)
+    s = rig.recorded()
+    check(near - heard_at <= NEAR_WITHIN, "the user's voice paused it %.2f s after it began" % (near - heard_at))
+    gap = levels(s[rig.at(paused + SILENT_WITHIN) : rig.at(resumed)])
+    check(max(gap) < -55, "the speakers were silent while paused (%.1f s, loudest %.0f dBFS)" % (resumed - paused, max(gap)))
+    # Cut where the recording falls silent, not by the clock: the recorder
+    # hands its samples over tens of milliseconds late.
+    quiet_from = silence_start(s, rig.at(paused - 0.5), rig.at(resumed))
+    before = trimmed(s[rig.at(start - 0.2) : quiet_from])
+    after = trimmed(s[quiet_from + int(0.3 * RATE) : rig.at(end + 0.3)])
+    journal = rig.journal(r"speech: (paused|goes on)")
+    # What the service says it went back by: with almost nothing said again
+    # (the pause fell at the start of a clause) there are no samples to set
+    # against each other, and the words decide (`went_on_at_a_word`).
+    told = [int(m.group(1)) / 1000 for m in (re.search(r"overlap_ms=(\d+)", line) for line in journal) if m]
+    again, alike = (told[-1] if told else 0.0), None
+    if not told or again >= MATCHABLE:
+        probe = after[: int(MATCHABLE * RATE)]
+        off, alike = match(probe, before)
+        again = (len(before) - off) / RATE
+        check(alike > 0.98, "what came after the pause is what played before it, sample for sample (correlation %.3f)" % alike)
+        check(0.2 <= again <= OVERLAP_MAX, "the overlap is short: %.2f s said again of %.1f s heard" % (again, len(before) / RATE))
+    else:
+        print("ok   next to nothing is said again (%.2f s, the pause fell where a clause begins): the words decide" % again)
+    for line in journal:
+        print("    voxd: %s" % line.split("speech: ", 1)[1][:220])
+    # For the words (after the conversation: one microphone at a time).
+    quiet = [0] * int(TAIL_SILENCE * RATE)
+    write_wav(files["tail"], before[-int(2.5 * RATE) :] + quiet)
+    write_wav(files["head"], after[: int(2.5 * RATE)] + quiet)
+    return {"near_s": near - heard_at, "said_again_s": again, "alike": alike, "heard": heard}
+
+
+def real_interruption(rig, files, session):
+    print("2. A question over the answer: it pauses, the words hush it, it never goes on")
+    start = speak(rig, 21, ANSWER, ASSISTANT)
+    rig.wait_recorded(start + 3.0)
+    asked_at, _ = play_person(rig, files["question"])
+    near, _ = rig.wait(lambda m: m.get("id") == session and m.get("event") == {"near": True}, "the user's voice over the speech", after=asked_at - 0.1)
+    paused = rig.send({"op": "pause", "id": 21})
+    t, words = phrase_after(rig, session, paused)
+    print("    the person said: %r" % words)
+    check({"сколько", "стоит"} <= own_words(words), "their words came as a phrase")
+    hushed = rig.send({"op": "stop", "id": 21})
+    after_at = speak(rig, 22, "Следующая речь.", ASSISTANT)
+    end, _ = rig.wait(lambda m: m.get("id") == 22 and ev("spoken")(m), "the next speech to end")
+    rig.wait_recorded(end + 0.3)
+    s = rig.recorded()
+    check(near - asked_at <= NEAR_WITHIN, "the user's voice paused it %.2f s after it began" % (near - asked_at))
+    gap = levels(s[rig.at(paused + SILENT_WITHIN) : rig.at(after_at - 0.05)])
+    check(max(gap) < -55, "nothing of the answer was heard after the pause (%.1f s, loudest %.0f dBFS)" % (after_at - paused, max(gap)))
+    check(rig.got(lambda m: m.get("id") == 21 and (ev("spoken")(m) or ev("failed")(m)), paused) is None, "the hushed answer says nothing more")
+    check(end > after_at, "the next speech played: the queue is not held")
+    return {"near_s": near - asked_at, "words": words, "hushed_after_s": hushed - paused}
+
+
+def whisper(rig, files, session):
+    print("3. The canceller's whisper (%.0f dBFS) with the speakers quiet: never the user" % WHISPER_DB)
+    # Between two sentences the speakers are quiet: then any voice loud enough
+    # is the user's (doubletalk.rs), and a whisper of what is left is not.
+    start = speak(rig, 23, "Короткая фраза.", ASSISTANT)
+    end, _ = rig.wait(lambda m: m.get("id") == 23 and ev("spoken")(m), "the speech to end")
+    played_at, p = play_person(rig, files["whisper"])
+    rig.g.until(lambda: p.poll() is not None, "the whisper to play")
+    rig.wait_played(time.monotonic(), VOICE_SETTLES)
+    near = rig.got(lambda m: m.get("id") == session and m.get("event") == {"near": True}, played_at - 0.1)
+    check(near is None, "no user's voice: the whisper is under the floor")
+    # The same words at the person's loudness, in the same quiet, are.
+    loud_at, p = play_person(rig, files["question"])
+    near, _ = rig.wait(lambda m: m.get("id") == session and m.get("event") == {"near": True}, "the user's voice in the quiet", after=loud_at - 0.1)
+    check(near - loud_at <= NEAR_WITHIN, "the same words aloud are the user's (%.2f s)" % (near - loud_at))
+    rig.g.until(lambda: p.poll() is not None, "the question to play")
+    phrase_after(rig, session, near)
+    return {"whisper_near": False, "loud_near_s": near - loud_at, "spoke_s": end - start}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--voxd", default=os.environ.get("NOVA_VOXD") or (INSTALLED if os.path.exists(INSTALLED) else BUILT), help="the service to check")
+    ap.add_argument("--keep", help="keep the recordings and logs in this directory")
+    ap.add_argument("out", nargs="?", help="as --keep (check-ci's OUT_DIR)")
+    opts = ap.parse_args()
+    opts.keep = opts.keep or opts.out
+    if not os.path.exists(opts.voxd):
+        print("skip: no %s (cargo build --release -p nova-voxd)" % opts.voxd)
+        return SKIP
+    try:
+        key = subprocess.run(["secret-tool", "lookup", "application", "nova-vox", "provider", "soniox"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        key = None
+    if not key or key.returncode != 0 or not key.stdout.strip():
+        print("skip: no Soniox key in the keyring (a check of the real voice)")
+        return SKIP
+    for tool in ("pipewire", "pw-cli", "pw-link", "pw-play", "pw-record", "pw-dump"):
+        if not shutil.which(tool):
+            print("cannot check: %s is not installed (pipewire-bin)" % tool)
+            return 2
+    # The daemon's socket must fit sun_path: a short directory.
+    tmp = tempfile.mkdtemp(prefix="nova-barge.", dir="/tmp")
+    rig = None
+    report = {}
+    try:
+        ir = os.path.join(tmp, "room.wav")
+        aec.write_float_wav(ir, aec.room_ir(aec.ROOMS["desk"]), 48000)
+        rig = Rig(tmp, opts.voxd, ir)
+        print("the person's voice…")
+        files = {k: os.path.join(tmp, "%s.wav" % k) for k in ("question", "backchannel", "whisper", "tail", "head")}
+        question = make_voice(rig, 10, QUESTION, PERSON)
+        write_wav(files["question"], scaled(question, PERSON_DB))
+        write_wav(files["whisper"], scaled(question, WHISPER_DB))
+        write_wav(files["backchannel"], scaled(make_voice(rig, 11, BACKCHANNEL, PERSON), PERSON_DB))
+        conversation(rig, 1)
+        report["false"] = false_interruption(rig, files, 1)
+        report["real"] = real_interruption(rig, files, 1)
+        report["whisper"] = whisper(rig, files, 1)
+        rig.send({"op": "cancel", "id": 1})
+        print("1, in words: the end of what was heard before the pause, and how it went on")
+        tail, head = transcribe(rig, 31, files["tail"]), transcribe(rig, 32, files["head"])
+        print("    heard last: …%s\n    went on:    %s…" % (tail, head))
+        heard = report["false"]["heard"]
+        check(went_on_at_a_word(head, heard["chars"]), "it went on from the start of a word, no later than the %d characters heard (exact: %s)" % (heard["chars"], heard.get("exact")))
+        report["false"].update(tail=tail, head=head)
+    except Exception as err:  # noqa: BLE001 - report the reason, not a trace
+        print("cannot check: %s" % err)
+        failures.append(str(err))
+    finally:
+        if rig:
+            rig.stop()
+        with open(os.path.join(tmp, "report.json"), "w") as f:
+            json.dump(report, f, ensure_ascii=False, indent=1)
+        if opts.keep:
+            shutil.copytree(tmp, opts.keep, dirs_exist_ok=True)
+            print("kept in %s" % opts.keep)
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("\n%s" % ("FAILED: %d" % len(failures) if failures else "all good"))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

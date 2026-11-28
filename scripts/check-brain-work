@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the work beside the turn in Помощник (`docs/BRAIN-UI.md`, «Подагенты,
+фоновые задачи, режимы и откат»; `docs/TEST-PLAN.md` § 24.12) against a
+headless NovaOS with `fake_agentd --work`:
+
+- session 10: the work folded to «Ход работы · …» opens to the subagent,
+  one line, «Подагент · Explore: …», that opens to its steps and folds again;
+- the title row's «Фоновые задачи» opens the pane; the background `sleep 300` is
+  there with «Остановить», and a press stops it (the button goes);
+- beside the user's message, while the agent rests, «↶ Вернуть сюда»; a press asks which files would change (a card with «Вернуть»),
+  «Вернуть» puts them back (the card goes);
+- session 11, in plan mode: its plan waits as a card; accepted, the card
+  goes and the session leaves plan mode;
+- the mode chip's menu lists the five permission modes, as Claude Code's;
+  picking «План» closes it and the chip under the field says «План».
+
+Everything is found in the window's accessibility tree (nova-mcp `ui_tree`,
+which names a button by the words drawn on it);
+frames of each state stay in OUT_DIR to look at.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/check-brain-work [OUT_DIR]
+
+Needs a GPU render node, dbus-run-session and gdbus.
+"""
+
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import Checks, Desk, own_session_bus, skip  # noqa: E402
+
+WIDE, HEIGHT = 1500, 900
+FIELD = "Сообщение"
+TASKS = "Фоновые задачи"
+# The tree names a button by the words drawn on it.
+SUBAGENT = "Подагент · Explore"
+WORK = "Ход работы"
+STOP = "Остановить"
+BACK = "Вернуть сюда"
+GO = "Вернуть"
+ACCEPT = "Принять план"
+MODES = ["Спрашивать", "Принимать правки", "План", "Авто", "Автономно"]
+
+c = Checks()
+
+
+def one(nodes, name, role=""):
+    got = [n for n in nodes if n.name == name and role in n.role]
+    return got[0] if got else None
+
+
+def having(nodes, words):
+    """The first button whose words hold `words`."""
+    return next((n for n in nodes if words in n.name and "button" in n.role), None)
+
+
+def shot(d, b, name):
+    d.shot(name, "--window", b.window()["id"], "--frame")
+
+
+def main():
+    own_session_bus()
+    from brain_desk import Brain  # after the re-run inside its own bus
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="brain-work-")
+    with Desk("bw%d" % os.getpid(), out, size=(1600, 1000)) as d:
+        b = Brain(d, extra=["--work"])
+        try:
+            if not b.open(["--session", "10"]):
+                c.check(False, "the Помощник window opens")
+                c.finish(out)
+            b.place(40, 50, WIDE, HEIGHT)
+            nodes = b.nodes()
+            # The work between two replies is folded to «Ход работы · …» (by
+            # default, `docs/system-brain/window.md`): the subagent is in it.
+            fold = having(nodes, WORK)
+            if fold is not None and having(nodes, SUBAGENT) is None:
+                d.click(*fold.centre)
+                nodes, _ = b.wait_nodes(lambda ns: having(ns, SUBAGENT) is not None)
+            if having(nodes, SUBAGENT) is None and one(nodes, TASKS, "toggle") is None:
+                skip("нет функции — пропуск: в окне нет подагентов и панели «Фоновые задачи» (этап 5)")
+
+            print("the subagent")
+            line = having(nodes, SUBAGENT)
+            c.check(line is not None, "the subagent is one line: %s" % line)
+            shot(d, b, "1-subagent-folded")
+            if line:
+                d.click(*line.centre)
+                shot(d, b, "2-subagent-open")
+                nodes = b.nodes()
+                again = having(nodes, SUBAGENT)
+                c.check(again is not None and again.y == line.y, "it opens in place: %s" % again)
+                d.click(*again.centre)
+
+            print("the tasks pane")
+            toggle = next((n for n in b.nodes() if n.name == TASKS and "toggle" in n.role), None)
+            c.check(toggle is not None, "the title row has «%s»" % TASKS)
+            if toggle:
+                d.click(*toggle.centre)
+                nodes, ok = b.wait_nodes(lambda ns: one(ns, STOP) is not None)
+                c.check(ok, "the background command is there with «%s»" % STOP)
+                shot(d, b, "3-tasks")
+                if ok:
+                    d.click(*one(nodes, STOP).centre)
+                    nodes, ok = b.wait_nodes(lambda ns: one(ns, STOP) is None)
+                    c.check(ok, "a press stops it: the button goes")
+                    shot(d, b, "4-task-stopped")
+                d.click(*toggle.centre)
+                b.wait_nodes(lambda ns: one(ns, STOP) is None)
+
+            print("going back")
+            back = having(b.nodes(), BACK)
+            c.check(back is not None, "«%s» is beside the user's message while the agent rests" % BACK)
+            if back:
+                shot(d, b, "5-back-link")
+                d.click(*back.centre)
+                nodes, ok = b.wait_nodes(lambda ns: one(ns, GO) is not None)
+                c.check(ok, "a press asks which files would change: «%s»" % GO)
+                shot(d, b, "6-rewind-card")
+                if ok:
+                    d.click(*one(nodes, GO).centre)
+                    nodes, ok = b.wait_nodes(lambda ns: one(ns, GO) is None)
+                    c.check(ok, "«%s» puts them back: the card goes" % GO)
+                    shot(d, b, "7-rewound")
+
+            print("the plan")
+            b.p.terminate()
+            b.p.wait()
+            b.close()
+            b.open(["--session", "11"])
+            b.place(40, 50, WIDE, HEIGHT)
+            nodes, ok = b.wait_nodes(lambda ns: having(ns, ACCEPT) is not None)
+            c.check(ok, "the plan waits as a card with «%s»" % ACCEPT)
+            shot(d, b, "8-plan")
+            if ok:
+                d.click(*having(nodes, ACCEPT).centre)
+                nodes, ok = b.wait_nodes(lambda ns: having(ns, ACCEPT) is None)
+                c.check(ok, "accepted, the card's buttons go")
+                shot(d, b, "9-plan-accepted")
+
+            print("the modes")
+            # The mode chip is named by the mode it shows.
+            chip = next((n for n in b.nodes() if n.name in MODES and "button" in n.role), None)
+            c.check(chip is not None, "the mode chip is there")
+            if chip:
+                d.click(*chip.centre)
+                nodes, ok = b.wait_nodes(lambda ns: all(any(n.name.startswith(m + " ") and "menu" in n.role for n in ns) for m in MODES))
+                c.check(ok, "its menu lists the five modes: %s" % [n.name for n in nodes if "menu" in n.role])
+                shot(d, b, "10-modes")
+                # A mode is its name over what it does: one item, both read.
+                plan = next((n for n in nodes if n.name.startswith("План ") and "menu" in n.role), None)
+                if plan:
+                    d.click(*plan.centre)
+                    # Picked, the menu closes and the chip names the mode.
+                    nodes, ok = b.wait_nodes(lambda ns: one(ns, "План", "button") is not None)
+                    c.check(ok, "the chip under the field now says «План»")
+                    shot(d, b, "11-plan-mode")
+        finally:
+            b.close()
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

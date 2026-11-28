@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Phone access brought up on demand (crates/nova-agentd/src/phone/owner/start.rs, Request::PhoneAccess): a computer's
+# first pairing. The real nova-phone-authd (`--session` on a private dbus-daemon, a fixed answer in place of the
+# person) starts with no declaration of the owner's keys and refuses an offer («typed semantics», what Настройки →
+# Телефон showed on 2026-11-23); the production owner's start then declares the keys, starts the real nova-phoned
+# relay in its cage and the offer comes — with nothing restarted. With «no» in place of the person nothing is left
+# running and the next asker is asked again. Then the client's `Offer` against the same authority
+# (crates/nova-phone-access/tests/offers.rs): every press gets its code — projects in any order (#1883), the fifth
+# press within five minutes too (#1887). 127.0.0.1 only; isolated temporary state; no user state, services or desktop.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cargo build -q -p nova-phoned -p nova-phone-authd
+target="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+export NOVA_PHONED="$target/debug/nova-phoned"
+export NOVA_PHONE_AUTHD="$target/debug/nova-phone-authd"
+cargo test -q -p nova-agentd --bin nova-agentd phone::owner::start -- --ignored --nocapture
+cargo test -q -p nova-phone-access --test offers -- --ignored --nocapture

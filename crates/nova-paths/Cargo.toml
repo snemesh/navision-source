@@ -1,0 +1,13 @@
+[package]
+name = "nova-paths"
+description = "How NovaOS names its files: file:// URIs and percent-encoding, the XDG folders, ~ in paths, writing a file whole or not at all"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# renameat2(RENAME_NOREPLACE): a new file's name taken in one step (`file::write_new`).
+libc = "0.2"
+
+[lints]
+workspace = true

@@ -1,0 +1,95 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Set up the build server's own GitHub Actions runner, the one
+# .github/workflows/install.yml runs on (docs/AUTO-INSTALL.md): downloads the
+# runner into ~/.local/share/nova/actions-runner, registers it with the repo
+# under the label novaos-install, and runs it as the user unit
+# nova-runner.service, which starts with the user's systemd and outlives
+# NovaOS restarts. Once; again only to move it to a new version.
+#
+#   scripts/install-runner            download, register, start
+#   scripts/install-runner --remove   stop, unregister, delete
+#
+# The registration token comes from `gh` (signed in, admin of the repo) and
+# goes to the runner through its environment, never a command line or the
+# terminal. NOVA_RUNNER_REPO names the repo (set NOVA_RUNNER_REPO explicitly).
+set -eu
+
+REPO="${NOVA_RUNNER_REPO:?Set the repository that owns your runner}"
+DIR="${XDG_DATA_HOME:-$HOME/.local/share}/nova/actions-runner"
+UNIT=nova-runner.service
+UNIT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$UNIT"
+LABEL=novaos-install
+
+die() { printf 'install-runner: %s\n' "$*" >&2; exit 1; }
+command -v gh >/dev/null || die "нет gh: sudo apt install gh && gh auth login"
+gh auth status >/dev/null 2>&1 || die "gh не вошёл: gh auth login"
+
+token() {
+    gh api -X POST "repos/$REPO/actions/runners/$1-token" --jq .token \
+        || die "GitHub не дал токен ($1): нужен admin в $REPO"
+}
+
+if [ "${1:-}" = --remove ]; then
+    systemctl --user disable --now "$UNIT" 2>/dev/null || true
+    rm -f "$UNIT_FILE"
+    systemctl --user daemon-reload
+    if [ -x "$DIR/config.sh" ]; then
+        t=$(token remove)
+        ACTIONS_RUNNER_INPUT_TOKEN=$t "$DIR/config.sh" remove --unattended
+    fi
+    rm -rf "$DIR"
+    echo "Runner снят."
+    exit 0
+fi
+[ $# -eq 0 ] || { sed -n '11,12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+if [ ! -x "$DIR/config.sh" ]; then
+    version=$(gh api repos/actions/runner/releases/latest --jq .tag_name) || die "не узнал версию runner"
+    version=${version#v}
+    case "$(uname -m)" in x86_64) arch=x64 ;; aarch64) arch=arm64 ;; *) die "архитектура $(uname -m)" ;; esac
+    tar="actions-runner-linux-$arch-$version.tar.gz"
+    mkdir -p "$DIR"
+    echo "Скачиваю runner $version…"
+    gh release download "v$version" --repo actions/runner --pattern "$tar" --dir "$DIR" --clobber
+    tar -xzf "$DIR/$tar" -C "$DIR"
+    rm -f "$DIR/$tar"
+fi
+
+if [ ! -f "$DIR/.runner" ]; then
+    echo "Регистрирую в $REPO с меткой $LABEL…"
+    t=$(token registration)
+    (cd "$DIR" && ACTIONS_RUNNER_INPUT_TOKEN=$t ./config.sh \
+        --unattended --url "https://github.com/$REPO" \
+        --name "$(hostname)" --labels "$LABEL" --work _work --replace)
+fi
+
+mkdir -p "$(dirname "$UNIT_FILE")"
+cat >"$UNIT_FILE" <<EOF
+# GitHub Actions runner of $REPO: installs merged main (docs/AUTO-INSTALL.md).
+[Unit]
+Description=NovaOS auto-install runner (GitHub Actions)
+After=network-online.target
+
+[Service]
+ExecStart=$DIR/run.sh
+WorkingDirectory=$DIR
+# A job asks the compositor for a restart: the runner's environment must
+# reach the user's session (XDG_RUNTIME_DIR comes from the user manager).
+Environment=PATH=$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+# Not the desk the user manager last named: a remote desk or an agent's
+# desk would take the job's nova-ctl. scripts/auto-install names the monitor.
+UnsetEnvironment=WAYLAND_DISPLAY DISPLAY NOVA_COMP_SOCKET
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
+EOF
+systemctl --user daemon-reload
+systemctl --user enable --now "$UNIT"
+# The user manager, and with it the runner, keeps running with no one logged in.
+loginctl show-user "$USER" -p Linger | grep -q 'Linger=yes' \
+    || echo "Чтобы runner жил и без входа: sudo loginctl enable-linger $USER"
+echo "Готово: $UNIT работает. Проверка: systemctl --user status $UNIT"

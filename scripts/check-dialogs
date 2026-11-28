@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check dialogs against a headless NovaOS: a window and a dialog of it
+(`crates/nova-comp/examples/dialog_client.rs`, an orange window that draws
+its own frame and a white dialog with a translucent black shadow of its own,
+as GTK draws one).
+
+A dialog picks its own size, comes in centered over its parent with the
+keyboard, rounded and without its own shadow; a modal one darkens its parent
+under the scrim and keeps the keyboard when the parent is clicked; it goes
+where its parent goes; when it closes the scrim fades and the parent has the
+keyboard again. A dialog that says it is not modal leaves its parent as it is.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example dialog_client
+    scripts/check-dialogs [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL and DIALOG_CLIENT name them. Needs a GPU render node.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_png import Png  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+CLIENT = os.environ.get("DIALOG_CLIENT") or os.path.join(TARGET, "release", "examples", "dialog_client")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-dialogs-")
+os.makedirs(OUT, exist_ok=True)
+SIZE = (1920, 1080)
+ORANGE = (255, 144, 32)
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Desktop:
+    """A headless NovaOS of its own at scale 1 (the desktop on the monitor is never touched)."""
+
+    def __init__(self):
+        self.socket = "wayland-dialogcheck-%d" % os.getpid()
+        conf = tempfile.mkdtemp(prefix="check-dialogs-conf-")
+        os.makedirs(os.path.join(conf, "config", "nova"))
+        os.makedirs(os.path.join(conf, "state"))
+        with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+            f.write('{"theme": "light"}')
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(name, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+        self.log = open(os.path.join(OUT, "nova-comp.log"), "w")
+        args = [COMP, "--backend", "headless", "--size", "%dx%d" % SIZE, "--scale", "1"]
+        self.comp = subprocess.Popen(args, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RUNTIME, self.socket)
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        self.clients = []
+
+    def client(self, name, *args):
+        out = open(os.path.join(OUT, name + ".out"), "w+")
+        p = subprocess.Popen([CLIENT, "--title", name, *args], env=self.env, stdout=out, stderr=subprocess.STDOUT)
+        self.clients.append(p)
+        return out
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *args], env=self.env, capture_output=True, text=True)
+
+    def windows(self):
+        try:
+            return json.loads(self.ctl("windows", "--json").stdout)
+        except json.JSONDecodeError:
+            return []
+
+    def window(self, title):
+        return next((w for w in self.windows() if w["title"] == title), None)
+
+    def wait_window(self, title):
+        until = time.time() + 10
+        while time.time() < until:
+            w = self.window(title)
+            if w:
+                return w
+            time.sleep(0.1)
+        raise SystemExit("%s never showed a window" % title)
+
+    def shot(self, name):
+        path = os.path.join(OUT, name + ".png")
+        self.ctl("screenshot", path)
+        return Png(path)
+
+    def close(self):
+        for p in self.clients:
+            p.terminate()
+        self.comp.terminate()
+        self.comp.wait()
+
+
+def heard(out):
+    out.flush()
+    with open(out.name) as f:
+        return [line.split() for line in f.read().splitlines()]
+
+
+def last_focus(out):
+    lines = [l for l in heard(out) if l and l[0] == "focus"]
+    return lines[-1][1] if lines else None
+
+
+def middle(f):
+    return f["x"] + f["w"] / 2, f["y"] + f["h"] / 2
+
+
+def rgb(png, x, y):
+    return png.rgba(int(x), int(y))[:3]
+
+
+def darker(c, than):
+    return all(a < b - 10 for a, b in zip(c[:2], than[:2]))
+
+
+def close_to(c, want, tol=14):
+    return all(abs(a - b) <= tol for a, b in zip(c, want))
+
+
+def main():
+    d = Desktop()
+    try:
+        print("a modal dialog comes in over its window")
+        out = d.client("probe", "--after", "0.6")
+        window = d.wait_window("probe")
+        d.wait_window("probe dialog")
+        time.sleep(1.0)
+        window, dialog = d.window("probe"), d.window("probe dialog")
+        sizes = [l for l in heard(out) if l[:2] == ["configure", "dialog"]]
+        check(bool(sizes) and sizes[0][2:] == ["0", "0"], "it is asked for no size: it picks its own (%s)" % sizes[:1])
+        f = dialog["frame"]
+        check((f["w"], f["h"]) == (360, 180), "its frame is its window geometry, its own shadow left out: %s" % f)
+        mw, md = middle(window["frame"]), middle(f)
+        check(abs(mw[0] - md[0]) <= 1 and abs(mw[1] - md[1]) <= 1, "centered on its window: %s vs %s" % (md, mw))
+        check(dialog["focused"] and last_focus(out) == "dialog", "it has the keyboard (client heard %s)" % last_focus(out))
+
+        png = d.shot("modal")
+        wf = window["frame"]
+        far = rgb(png, wf["x"] + 30, wf["y"] + 30)
+        check(darker(far, ORANGE), "the window is darkened under the scrim: %s" % (far,))
+        inside = rgb(png, *md)
+        check(all(c >= 245 for c in inside), "the dialog is drawn: %s" % (inside,))
+        corner = rgb(png, f["x"] + 1, f["y"] + 1)
+        check(not all(c >= 245 for c in corner), "its corners are rounded off: %s" % (corner,))
+        # Up and left of it its own shadow was (translucent black); now only the darkened window and a faint shadow of ours.
+        shadow = rgb(png, f["x"] - 18, f["y"] - 18)
+        check(close_to(shadow, far, 24), "its own shadow is cut away: %s next to %s" % (shadow, far))
+
+        print("a click on the window leaves the keyboard with the dialog")
+        d.ctl("pointer", str(int(wf["x"] + 40)), str(int(wf["y"] + 40)), "--click")
+        time.sleep(0.4)
+        check(d.window("probe dialog")["focused"] and last_focus(out) == "dialog", "the keyboard stays (client heard %s)" % last_focus(out))
+
+        print("the dialog goes where its window goes")
+        d.ctl("move", str(window["id"]), "200", "150")
+        time.sleep(0.4)
+        mw, md = middle(d.window("probe")["frame"]), middle(d.window("probe dialog")["frame"])
+        check(abs(mw[0] - md[0]) <= 1 and abs(mw[1] - md[1]) <= 1, "still centered on it: %s vs %s" % (md, mw))
+
+        print("the dialog closes")
+        d.ctl("close", str(dialog["id"]))
+        time.sleep(0.8)
+        check(["dialog", "closed"] in heard(out), "the client was asked to close it")
+        check(d.window("probe dialog") is None, "it is gone")
+        wf = d.window("probe")["frame"]
+        back = rgb(d.shot("closed"), wf["x"] + 30, wf["y"] + 30)
+        check(close_to(back, ORANGE, 3), "the scrim faded away: %s" % (back,))
+        check(last_focus(out) == "window", "the window has the keyboard again (client heard %s)" % last_focus(out))
+        d.ctl("close", str(d.window("probe")["id"]))
+        time.sleep(0.5)
+
+        print("a dialog that is not modal")
+        out = d.client("free", "--after", "0.6", "--modeless")
+        d.wait_window("free dialog")
+        time.sleep(1.0)
+        window = d.window("free")
+        wf = window["frame"]
+        here = rgb(d.shot("modeless"), wf["x"] + 30, wf["y"] + 30)
+        check(close_to(here, ORANGE, 3), "its window is not darkened: %s" % (here,))
+        d.ctl("pointer", str(int(wf["x"] + 40)), str(int(wf["y"] + 40)), "--click")
+        time.sleep(0.4)
+        check(d.window("free")["focused"] and last_focus(out) == "window", "a click gives its window the keyboard (client heard %s)" % last_focus(out))
+        ids = [w["title"] for w in d.windows()]
+        check(ids.index("free dialog") == ids.index("free") + 1, "and it stays over it: %s" % ids)
+    finally:
+        d.close()
+    print("frames and logs in", OUT)
+    if failures:
+        print("%d check(s) failed" % len(failures))
+        sys.exit(1)
+    print("all good")
+
+
+if __name__ == "__main__":
+    main()

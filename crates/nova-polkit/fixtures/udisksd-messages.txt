@@ -1,0 +1,70 @@
+# Every "Authentication is required to …" message in /usr/libexec/udisks2/udisksd of udisks2 2.10.91-1ubuntu2.1 (strings), without that prefix.
+abort a SMART self-test on $(drive)
+abort a device self-test on $(drive)
+activate swapspace on $(drive)
+add a device to a RAID array
+add an entry to the /etc/crypttab file
+add an entry to the /etc/fstab file
+back up the encrypted header of $(device.name)
+cancel a job
+change ownership of the filesystem on $(drive)
+change the filesystem UUID on $(drive)
+change the filesystem label on $(drive)
+check power state for $(drive)
+check the filesystem on $(drive)
+configure settings for $(drive)
+configure the write-intent bitmap on a RAID array
+connect to an NVMe over Fabrics controller
+convert device $(drive) to a different LUKS version.
+create a RAID array
+create a partition on $(drive)
+deactivate swapspace on $(drive)
+delete a RAID array
+delete the loop device $(drive)
+disable SMART on $(drive)
+disconnect a NVMe over Fabrics controller $(drive)
+eject $(drive)
+enable SMART on $(drive)
+format $(drive)
+format a namespace on $(drive)
+lock the encrypted device $(drive) unlocked by another user
+modify the /etc/crypttab file
+modify the /etc/fstab file
+modify the loop device $(drive)
+modify the partition on device $(drive)
+modify the system configuration
+mount $(drive)
+mount $(drive) referenced in the /etc/fstab file
+open $(drive) for benchmarking
+open $(drive) for reading
+open $(drive) for writing
+open $(drive).
+perform a sanitize operation of $(drive)
+perform a secure erase of $(drive)
+power off $(drive)
+put $(drive) in standby mode
+read system-level secrets
+remove a device from a RAID array
+remove an entry from /etc/fstab file
+remove an entry from the /etc/crypttab file
+repair the filesystem on $(drive)
+rescan $(drive)
+resize the encrypted device $(drive)
+resize the filesystem on $(drive)
+restore the encrypted header on $(device.name)
+set NVMe Host ID
+set NVMe Host NQN
+set SMART data from a blob on $(drive)
+set swapspace UUID on $(drive)
+set swapspace label on $(drive)
+set up a loop device
+start a RAID array
+start a SMART self-test on $(drive)
+start a device self-test on $(drive)
+start/stop data scrubbing of a RAID array
+stop a RAID array
+unlock the encrypted device $(drive)
+unmount $(drive) mounted by another user
+unmount $(drive) referenced in the /etc/fstab file
+update SMART data from $(drive)
+wake up $(drive) from standby mode

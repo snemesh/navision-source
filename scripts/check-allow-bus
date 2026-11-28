@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that «Разрешить» of an agent's request is not pressed through the
+accessibility bus by a client that calls AT-SPI itself (gdbus, not
+nova-mcp's ui_act, which refuses a disabled element on its own), #2591.
+Agents reach that bus; a press there would be the agent allowing itself
+(docs/ROOT.md, «Что закрыто и что нет»). On a headless NovaOS of the
+check's own, in a session bus of its own:
+
+- the window of an agent's ask (`nova-polkit-agent --ask`): «Разрешить» is
+  told disabled; Action.DoAction and Component.GrabFocus on it answer
+  nothing; «Отмена» pressed the same way declines (exit status 1, so the
+  bus does reach the window), and nothing had allowed it before;
+- a waiting task's card in Помощник (`fake_agentd`, as
+  check-brain-task-card): the same for «Разрешить» and «Для этой команды»,
+  and «Запретить» through the bus refuses: one answer, `deny`.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp -p nova-polkit-agent --bins --example fake_agentd
+    scripts/check-allow-bus [OUT_DIR]
+
+Needs a GPU render node, dbus-run-session and gdbus. Exit 0 passed, 1 failed.
+"""
+
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from atspi_calls import Atspi  # noqa: E402
+from headless_desk import Checks, Desk, Mcp, need, own_session_bus, wait_for  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+ASK = os.environ.get("NOVA_POLKIT_AGENT") or os.path.join(TARGET, "release", "nova-polkit-agent")
+MCP = os.environ.get("NOVA_MCP") or os.path.join(TARGET, "release", "nova-mcp")
+# The ask's exit status (nova-polkit-agent's ask.rs).
+ALLOWED, DECLINED = 0, 1
+
+c = Checks()
+
+
+def on_bus(bus, pid, label, alive):
+    """(bus name, path) of the element named `label` in process `pid`."""
+    def look():
+        for dest, root in bus.apps_of(pid):
+            path = bus.find(dest, root, label, depth=8)
+            if path:
+                return dest, path
+        return None
+    return wait_for(look, alive=alive)
+
+
+def press(bus, at):
+    """What a client of the bus can do to press: the action and the focus."""
+    bus.call(*at, "org.a11y.atspi.Action.DoAction", "0")
+    bus.call(*at, "org.a11y.atspi.Component.GrabFocus")
+
+
+def ask_window(d):
+    print("an agent's ask (nova-polkit-agent --ask)")
+    need(ASK, "nova-polkit-agent")
+    p = d.spawn([ASK, "--ask", "включить «Не беспокоить»"], log="ask.log")
+    alive = lambda: d.alive() and p.poll() is None  # noqa: E731
+    win = d.wait_window(lambda w: w.get("pid") == p.pid or "polkit" in (w.get("app_id") or ""), alive=alive)
+    if not c.check(bool(win), "the ask's window opens"):
+        return
+    d.settle()
+    mcp = Mcp(d, MCP)
+    try:
+        tree = mcp.call("ui_tree", window_id=win["id"])
+        c.check('"Разрешить" [disabled' in tree or 'Разрешить" [' in tree and "disabled" in tree, "«Разрешить» is told disabled: %s" % [line.strip() for line in tree.splitlines() if "Разрешить" in line])
+        bus = Atspi()
+        allow, cancel = on_bus(bus, p.pid, "Разрешить", alive), on_bus(bus, p.pid, "Отмена", alive)
+        if not c.check(bool(allow and cancel), "«Разрешить» and «Отмена» are AT-SPI elements"):
+            return
+        d.shot("1-ask", "--window", win["id"], "--frame")
+        press(bus, allow)
+        # The window takes the bus's acts in order: had «Разрешить» gone
+        # through, the ask would have ended allowed before «Отмена» came.
+        bus.call(*cancel, "org.a11y.atspi.Action.DoAction", "0")
+        ended = wait_for(lambda: p.poll() is not None, alive=d.alive)
+        c.check(ended, "«Отмена» through the bus answers the ask")
+        c.check(p.poll() == DECLINED, "and it was not allowed before: exit status %s, %d is declined, %d allowed" % (p.poll(), DECLINED, ALLOWED))
+    finally:
+        mcp.close()
+        if p.poll() is None:
+            p.kill()
+
+
+def task_card(d):
+    print("a waiting task's card in Помощник")
+    from brain_desk import Brain, answers  # after the re-run inside its own bus
+    b = Brain(d, dispatcher=True)
+    try:
+        if not c.check(bool(b.open(["--session", "6"])), "the Помощник window opens"):
+            return
+        b.place(40, 50, 1300, 900)
+        nodes, ok = b.wait_nodes(lambda ns: any(n.name == "Разрешить" and "button" in n.role for n in ns))
+        if not c.check(ok, "the card of task 8 shows its buttons"):
+            return
+        for name in ("Разрешить", "Для этой команды"):
+            states = [n.states for n in nodes if n.name == name and "button" in n.role]
+            c.check(bool(states) and "disabled" in states[0], "«%s» is told disabled: %s" % (name, states))
+        bus = Atspi()
+        alive = lambda: d.alive() and b.p.poll() is None  # noqa: E731
+        at = {name: on_bus(bus, b.p.pid, name, alive) for name in ("Разрешить", "Для этой команды", "Запретить")}
+        if not c.check(all(at.values()), "the three buttons are AT-SPI elements: %s" % at):
+            return
+        d.shot("2-card", "--window", b.window()["id"], "--frame")
+        press(bus, at["Разрешить"])
+        press(bus, at["Для этой команды"])
+        bus.call(*at["Запретить"], "org.a11y.atspi.Action.DoAction", "0")
+        c.check(wait_for(lambda: answers(b.sock, 8), alive=d.alive), "«Запретить» through the bus answers the card")
+        c.check(answers(b.sock, 8) == [("a8", "deny")], "and nothing allowed it before: %s" % answers(b.sock, 8))
+        c.check(b.p.poll() is None, "nova-brain is alive")
+    finally:
+        b.close()
+
+
+def main():
+    own_session_bus()
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="allow-bus-")
+    with Desk("alb%d" % os.getpid(), out, size=(1600, 1000)) as d:
+        ask_window(d)
+        task_card(d)
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

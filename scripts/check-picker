@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check NovaOS's file chooser against a headless NovaOS and a D-Bus of its
+own: nova-portal serves org.freedesktop.impl.portal.FileChooser, and each
+call opens Files in picker mode as a dialog of the asking window.
+
+The asking app is `crates/nova-comp/examples/dialog_client.rs --export`, an
+orange window exported with xdg-foreign v2 as browsers export theirs; calls
+are made with gdbus as xdg-desktop-portal makes them, on a bus of the
+check's own that starts nova-portal on demand. The picker comes in
+centered over that window without a frame of the compositor's, darkens it,
+has the keyboard, shows what the filter lets through, and answers the call:
+OpenFile with the picked file's URI, SaveFile with the typed name (and in
+a folder made with «Новая папка» and named on the spot), Esc with
+"cancelled", the app's Request.Close ends it. The backend goes when idle.
+Each step waits for the event it needs (a window drawn, the desk gone
+quiet, the call's answer: `scripts/headless_wait.py`), never for a time:
+on a loaded runner a picker's first frame came seconds late (#1092).
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-files-app -p nova-portal --bins --example dialog_client
+    scripts/check-picker [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL, NOVA_PORTAL and DIALOG_CLIENT name them (nova-files is found
+beside nova-portal). Needs a GPU render node, dbus-daemon and gdbus.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, STILL, Checks, Desk, Stuck, need  # noqa: E402
+
+PORTAL = os.environ.get("NOVA_PORTAL") or os.path.join(RELEASE, "nova-portal")
+CLIENT = os.environ.get("DIALOG_CLIENT") or os.path.join(RELEASE, "examples", "dialog_client")
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-picker-")
+os.makedirs(OUT, exist_ok=True)
+SIZE = (1920, 1080)
+ORANGE = (255, 144, 32)
+NAME = "org.freedesktop.impl.portal.desktop.nova"
+OBJECT = "/org/freedesktop/portal/desktop"
+CHOOSER = "org.freedesktop.impl.portal.FileChooser"
+# nova-portal's `--idle`: it exits after this many seconds without a request.
+PORTAL_IDLE = 3
+# gdbus's limit on a chooser call, in seconds: the call waits for the
+# picker as long as a person would, so no number of its own ends it. The
+# check ends a wait that cannot come (`Desk.until`: the desk went quiet),
+# and the bus going away with the desk ends gdbus.
+CALL_UNLIMITED = 2**31 // 1000 - 1
+
+checks = Checks()
+check = checks.check
+
+
+class Desktop:
+    """A headless NovaOS at scale 1, a session bus and nova-portal on it."""
+
+    def __init__(self):
+        self.desk = Desk("pick-%d" % os.getpid(), OUT, size=SIZE, settings=STILL)
+        # A runtime folder of the bus's own: accessibility started from it
+        # stays off the session's socket (#679, scripts/own-bus).
+        self.bus_runtime = tempfile.mkdtemp(prefix="nb.", dir="/tmp")
+        bus_env = dict(self.desk.env, XDG_RUNTIME_DIR=self.bus_runtime)
+        # The bus starts nova-portal when a call comes, as the session's
+        # does, and it goes after PORTAL_IDLE seconds without one: on a
+        # loaded machine a check's steps may be further apart than that.
+        services = os.path.join(self.bus_runtime, "services")
+        os.makedirs(services)
+        portal = "/usr/bin/env XDG_RUNTIME_DIR=%s WAYLAND_DISPLAY=%s %s --any-caller --idle %d" % (self.desk.runtime, self.desk.socket, PORTAL, PORTAL_IDLE)
+        for name in (NAME, "org.freedesktop.FileManager1"):
+            with open(os.path.join(services, name + ".service"), "w") as f:
+                f.write("[D-BUS Service]\nName=%s\nExec=%s\n" % (name, portal))
+        config = os.path.join(self.bus_runtime, "bus.conf")
+        with open(config, "w") as f:
+            f.write('<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" '
+                    '"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">\n'
+                    '<busconfig><include>/usr/share/dbus-1/session.conf</include><servicedir>%s</servicedir></busconfig>\n' % services)
+        # The address on a pipe of its own: what the bus and the services it
+        # starts print goes to bus.log (a pipe nobody reads would fill and block them).
+        read, write = os.pipe()
+        with open(os.path.join(OUT, "bus.log"), "w") as log:
+            self.bus = subprocess.Popen(["dbus-daemon", "--config-file", config, "--nofork", "--print-address=%d" % write], env=bus_env,
+                                        stdout=log, stderr=subprocess.STDOUT, pass_fds=[write])
+        os.close(write)
+        with os.fdopen(read) as address:
+            self.env = self.desk.env
+            self.env["DBUS_SESSION_BUS_ADDRESS"] = address.readline().strip()
+        self.portal = self.bus
+
+    def portal_pid(self):
+        """The process of nova-portal while it runs, else None."""
+        r = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path", "/org/freedesktop/DBus",
+                            "--method", "org.freedesktop.DBus.GetConnectionUnixProcessID", NAME], env=self.env, capture_output=True, text=True)
+        digits = "".join(c for c in r.stdout if c.isdigit() or c == " ").split()
+        return int(digits[-1]) if r.returncode == 0 and digits else None
+
+    def client(self, name, *args):
+        return self.desk.client([CLIENT, "--title", name, *args], name)
+
+    def ctl(self, *args):
+        return self.desk.ctl(*args)
+
+    def settle(self):
+        """What the last action started is over (`Desk.idle`)."""
+        self.desk.idle(waiting_on=[self.portal])
+
+    def keys(self, combo):
+        self.ctl("gesture", json.dumps({"kind": "keys", "combo": combo}), "--pace", "instant")
+        self.settle()
+
+    def type(self, text):
+        self.ctl("gesture", json.dumps({"kind": "type", "text": text}), "--pace", "instant")
+        self.settle()
+
+    def windows(self):
+        return self.desk.windows()
+
+    def window(self, title):
+        return next((w for w in self.windows() if w["title"] == title), None)
+
+    def shown(self, title):
+        """The window `title` once its app drew it and the desk settled:
+        listed is not enough (#1092: its first frame came seconds later)."""
+        w = self.desk.drawn(lambda w: w["title"] == title, "%s drawn" % title, waiting_on=[self.portal])
+        self.settle()
+        return self.window(title) or w
+
+    def gone(self, title):
+        self.desk.until(lambda: self.window(title) is None, "%s gone" % title, waiting_on=[self.portal])
+
+    def shot(self, name):
+        return self.desk.shot(name)
+
+    def call(self, method, handle, parent, title, options):
+        """Call the chooser in the background; `.result()` waits for its reply."""
+        return Call(self, method, handle, parent, title, options)
+
+    def close(self):
+        self.desk.close()
+        if self.bus.poll() is None:
+            self.bus.terminate()
+            self.bus.wait()
+        shutil.rmtree(self.bus_runtime, ignore_errors=True)
+
+
+class Call:
+    def __init__(self, d, method, handle, parent, title, options):
+        args = ["gdbus", "call", "--session", "--timeout", str(CALL_UNLIMITED), "--dest", NAME, "--object-path", OBJECT,
+                "--method", "%s.%s" % (CHOOSER, method), handle, "org.example.App", parent, title, options]
+        self.d, self.what = d, "the answer to %s %s" % (method, title)
+        self.p = subprocess.Popen(args, env=d.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def result(self):
+        """The call's reply once gdbus has it, or None (the reason printed)."""
+        try:
+            self.d.desk.until(lambda: self.p.poll() is not None, self.what, waiting_on=[self.d.portal])
+        except Stuck as e:
+            print("  wait  %s" % e)
+            self.p.kill()
+            self.p.wait()
+            return None
+        return self.p.stdout.read().strip() or None
+
+
+def middle(f):
+    return f["x"] + f["w"] / 2, f["y"] + f["h"] / 2
+
+
+def rgb(png, x, y):
+    return png.rgba(int(x), int(y))[:3]
+
+
+def darker(c, than):
+    return all(a < b - 10 for a, b in zip(c[:2], than[:2]))
+
+
+def close_to(c, want, tol=14):
+    return all(abs(a - b) <= tol for a, b in zip(c, want))
+
+
+def folder():
+    d = tempfile.mkdtemp(prefix="check-picker-files-")
+    os.makedirs(os.path.join(d, "Pictures"))
+    for name in ("photo.png", "notes.txt"):
+        with open(os.path.join(d, name), "w") as f:
+            f.write(name)
+    return d
+
+
+def main():
+    for path, what in ((PORTAL, "nova-portal"), (CLIENT, "the dialog_client example")):
+        need(path, what)
+    files = folder()
+    d = Desktop()
+    try:
+        scenario(d, files)
+    except Stuck as e:
+        check(False, "the scenario could not go on: %s" % e)
+    finally:
+        d.close()
+        shutil.rmtree(files, ignore_errors=True)
+    checks.finish(OUT)
+
+
+def scenario(d, files):
+    out = d.client("probe", "--export", "--size", "1100x760")
+    handle = out.wait_said("exported ").split(" ", 1)[1]
+    parent = "wayland:" + handle
+    wf = d.shown("probe")["frame"]
+    # The folder as the portal sends it: bytes ending in NUL (gdbus's own
+    # b'...' literal comes out mangled).
+    bytes_folder = "[byte %s]" % ", ".join("0x%02x" % c for c in files.encode() + b"\0")
+
+    print("OpenFile: the picker comes in over its window")
+    filters = "[('Изображения', [(uint32 0, '*.png')]), ('Все файлы', [(uint32 0, '*')])]"
+    call = d.call("OpenFile", "/org/freedesktop/portal/desktop/request/1_1/t1", parent, "Открыть файл", "{'filters': <%s>, 'current_folder': <%s>}" % (filters, bytes_folder))
+    picker = d.shown("Открыть файл")
+    f = picker["frame"]
+    check((f["w"], f["h"]) == (880, 560), "its own size, no title bar of the compositor's: %s" % f)
+    mw, mp = middle(wf), middle(f)
+    check(abs(mw[0] - mp[0]) <= 1 and abs(mw[1] - mp[1]) <= 1, "centered on its window: %s vs %s" % (mp, mw))
+    check(picker["focused"], "it has the keyboard")
+    png = d.shot("open")
+    if png:
+        far = rgb(png, wf["x"] + 20, wf["y"] + 20)
+        check(darker(far, ORANGE), "its window is darkened: %s" % (far,))
+        corner = rgb(png, f["x"] + 1, f["y"] + 1)
+        inside = rgb(png, f["x"] + 40, f["y"] + f["h"] - 30)
+        check(corner != inside, "its corners are rounded off: %s vs %s" % (corner, inside))
+
+    print("arrows and Enter pick the file the filter shows")
+    # The list: Pictures, photo.png (notes.txt is not an image).
+    d.keys("down")
+    d.keys("down")
+    d.keys("enter")
+    r = call.result()
+    print("    " + str(r))
+    want = "file://%s/photo.png" % files
+    check(r is not None and r.startswith("(uint32 0,") and want in r, "OpenFile answered with %s" % want)
+    check(r is not None and "'current_filter': <('Изображения'" in r, "and the filter in use")
+    d.gone("Открыть файл")
+    d.settle()
+    back = d.shot("answered")
+    back = back and rgb(back, wf["x"] + 20, wf["y"] + 20)
+    check(back and close_to(back, ORANGE, 3), "its window is bright again: %s" % (back,))
+
+    print("SaveFile: a typed name in the folder shown")
+    call = d.call("SaveFile", "/org/freedesktop/portal/desktop/request/1_1/t2", parent, "Сохранить как", "{'current_name': <'report.txt'>, 'current_folder': <%s>}" % bytes_folder)
+    d.shown("Сохранить как")
+    d.shot("save")
+    # The name's stem is selected: typing replaces it.
+    d.type("summary")
+    d.keys("enter")
+    r = call.result()
+    print("    " + str(r))
+    check(r is not None and r.startswith("(uint32 0,") and ("file://%s/summary.txt" % files) in r, "SaveFile answered with summary.txt")
+    d.gone("Сохранить как")
+
+    print("SaveFile: «Новая папка», named, gone into, saved there")
+    call = d.call("SaveFile", "/org/freedesktop/portal/desktop/request/1_1/t6", parent, "Сохранить как", "{'current_name': <'plan.txt'>, 'current_folder': <%s>}" % bytes_folder)
+    f = d.shown("Сохранить как")["frame"]
+    # The button at the footer's far left (ui/picker.rs: 16 px in, the footer 64 px tall).
+    d.ctl("gesture", json.dumps({"kind": "click", "at": {"x": f["x"] + 70, "y": f["y"] + f["h"] - 32}, "target": {"w": 120, "h": 30}}), "--pace", "instant")
+    d.settle()
+    check(os.path.isdir(os.path.join(files, "Новая папка")), "a click on «Новая папка» made the folder")
+    d.shot("new-folder")
+    # Its name is open for typing, all of it selected.
+    d.type("Отчёты")
+    d.keys("enter")
+    check(os.path.isdir(os.path.join(files, "Отчёты")), "named as typed")
+    d.shot("new-folder-in")
+    d.keys("enter")
+    r = call.result()
+    print("    " + str(r))
+    want = "file://%s/%s/plan.txt" % (files, urllib.parse.quote("Отчёты"))
+    check(r is not None and r.startswith("(uint32 0,") and (want in r or ("%s/Отчёты/plan.txt" % files) in r), "the file goes into the new folder: %s" % r)
+    d.gone("Сохранить как")
+
+    print("SaveFile over an existing file asks first")
+    call = d.call("SaveFile", "/org/freedesktop/portal/desktop/request/1_1/t3", parent, "Сохранить как", "{'current_name': <'notes.txt'>, 'current_folder': <%s>}" % bytes_folder)
+    d.shown("Сохранить как")
+    d.keys("enter")
+    d.shot("replace")
+    check(d.window("Сохранить как") is not None and call.p.poll() is None, "Enter asks whether to replace it")
+    d.keys("enter")
+    r = call.result()
+    check(r is not None and ("file://%s/notes.txt" % files) in r, "a second Enter replaces it: %s" % r)
+    d.gone("Сохранить как")
+
+    print("Esc cancels")
+    call = d.call("OpenFile", "/org/freedesktop/portal/desktop/request/1_1/t4", parent, "Открыть файл", "{'current_folder': <%s>}" % bytes_folder)
+    d.shown("Открыть файл")
+    d.keys("escape")
+    r = call.result()
+    check(r is not None and r.startswith("(uint32 1,"), "the call says cancelled: %s" % r)
+    d.gone("Открыть файл")
+
+    print("the app's Request.Close ends the picker")
+    h = "/org/freedesktop/portal/desktop/request/1_1/t5"
+    call = d.call("OpenFile", h, parent, "Открыть файл", "{'directory': <true>}")
+    d.shown("Открыть файл")
+    subprocess.run(["gdbus", "call", "--session", "--dest", NAME, "--object-path", h, "--method", "org.freedesktop.impl.portal.Request.Close"], env=d.env, capture_output=True)
+    r = call.result()
+    check(r is not None and r.startswith("(uint32 2,"), "the call ended otherwise: %s" % r)
+    d.gone("Открыть файл")
+    check(True, "the picker went away")
+
+    print("FileManager1 shows a file in its folder in Files")
+    def manager(method, uri):
+        return subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.FileManager1", "--object-path", "/org/freedesktop/FileManager1", "--method", "org.freedesktop.FileManager1." + method, "['%s']" % uri, ""], env=d.env, capture_output=True, text=True)
+    r = manager("ShowItems", "file://" + urllib.parse.quote(os.path.join(files, "notes.txt")))
+    check(r.returncode == 0, "ShowItems answered: %s" % (r.stdout.strip() or r.stderr.strip()))
+    w = d.shown(os.path.basename(files))
+    check(w["app_id"] == "nova-files", "a Files window over the file's folder")
+    d.shot("show-items")
+    r = manager("ShowFolders", "file:///tmp")
+    d.shown("tmp")
+    files_windows = [w["title"] for w in d.windows() if w["app_id"] == "nova-files"]
+    check(len(files_windows) == 1, "ShowFolders goes to the same window: %s" % files_windows)
+    check(manager("ShowItems", "https://example.com/x").returncode != 0, "a remote URI is refused")
+
+    print("the backend goes when idle")
+    # Its own timer, PORTAL_IDLE seconds of no request: the desk is quiet
+    # meanwhile, so the wait for it outlasts that.
+    pid = d.portal_pid()
+    gone = lambda: pid is None or not os.path.exists("/proc/%d" % pid) or "Z" in open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()[:1]  # noqa: E731
+    try:
+        d.desk.until(gone, "nova-portal to exit when idle", quiet=PORTAL_IDLE + 5)
+    except (Stuck, OSError) as e:
+        print("  wait  %s" % e)
+    check(d.portal_pid() is None, "nova-portal exited after %d s without requests (pid %s)" % (PORTAL_IDLE, pid))
+
+
+if __name__ == "__main__":
+    main()

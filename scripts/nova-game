@@ -1,0 +1,185 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# The game session of NovaOS (session/nova-game@.service runs it; installed
+# as /usr/local/lib/nova/nova-game by scripts/install-game-mode):
+#
+#   nova-game run          the session itself: Steam's console interface in gamescope
+#   nova-game ready        exit 0 when Steam is set up (licence accepted, logged in)
+#   nova-game back USER    USER's NovaOS console comes back to the screen
+#   nova-game keymap DIR   write the session's keyboard rules into DIR (for checks)
+#   nova-game size         the size Steam is drawn at (empty: the monitor's own)
+#
+# Steam is drawn 2560 px wide (1440 high on 16:9) on a monitor wider than that
+# and scaled up by gamescope: the integrated GPU here was 95-100 % busy in
+# 69 % of the samples drawing Steam's interface at 3840×2160, in 54-57 % at
+# 2560×1440 and 1920×1080 alike (HDR on or off made no difference). ~/.config/nova/game-mode.conf
+# changes that without reinstalling: `render=2560x1440`, or `render=native`.
+#
+# Inside the session Super+G (⌘G) goes back to NovaOS without stopping
+# anything, as Ctrl+Alt+F1 does where F1 is F1 (not on Apple keyboards, whose
+# F1 is the brightness key without Fn). Leaving Steam ends the session.
+# Stopping the unit sends SIGTERM to `run` alone (KillMode=mixed): Steam is
+# asked to close itself and gamescope ends with it.
+set -eu
+# Ubuntu puts steam and gamescope there.
+PATH="/usr/games:$PATH"
+export PATH
+
+# Ubuntu's steam keeps Steam here (a link to ~/.steam/debian-installation).
+STEAM_HOME="$HOME/.steam/steam"
+
+# USER's other session on this seat with a console of its own (NovaOS): its
+# id and its tty.
+nova_session() {
+    loginctl list-sessions | awk -v user="$1" '
+        NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+        $col["USER"] == user && $col["SEAT"] == "seat0" && $col["TTY"] ~ /^tty/ && $col["TTY"] != "tty7" { print $col["SESSION"], $col["TTY"]; exit }'
+}
+
+# Steam came up once on its own: its licence and login dialogs, which
+# gamescope does not show, are behind it.
+ready() {
+    [ -x "$STEAM_HOME/steam.sh" ] && [ -s "$STEAM_HOME/config/loginusers.vdf" ]
+}
+
+# The size Steam is drawn at: the user's choice, else 2560 px wide at the
+# monitor's aspect when it is wider (the first connected one), else nothing
+# (its own size).
+size() {
+    conf="${XDG_CONFIG_HOME:-$HOME/.config}/nova/game-mode.conf"
+    want=$(sed -n 's/^render=//p' "$conf" 2>/dev/null | tail -1)
+    case "$want" in
+        native) return ;;
+        [0-9]*x[0-9]*) echo "$want"; return ;;
+    esac
+    for c in /sys/class/drm/card*-*/; do
+        [ "$(cat "$c/status" 2>/dev/null)" = connected ] || continue
+        mode=$(head -1 "$c/modes" 2>/dev/null)
+        w=${mode%%x*}
+        h=${mode#*x}
+        h=${h%%[!0-9]*}
+        [ -n "$w" ] && [ -n "$h" ] || continue
+        [ "$w" -le 2560 ] || echo "2560x$((h * 2560 / w))"
+        return
+    done
+}
+
+# Keyboard rules for gamescope: the usual ones, and Super+G switching to
+# console $2 (NovaOS), with Shift and Caps Lock still giving G.
+keymap() {
+    mkdir -p "$1/rules" "$1/types" "$1/symbols"
+    cat > "$1/rules/nova" <<'EOF'
+! include %S/evdev
+
+! option = types
+  nova:back = +nova(back)
+
+! option = symbols
+  nova:back = +nova(back)
+EOF
+    cat > "$1/types/nova" <<'EOF'
+default partial xkb_types "back" {
+    virtual_modifiers Super;
+    type "NOVA_SUPER_BACK" {
+        modifiers = Shift + Lock + Super;
+        map[Shift] = Level2;
+        map[Lock] = Level2;
+        map[Super] = Level3;
+        map[Super+Shift] = Level3;
+        map[Super+Lock] = Level3;
+        map[Super+Shift+Lock] = Level3;
+        level_name[Level1] = "Base";
+        level_name[Level2] = "Caps";
+        level_name[Level3] = "Back to NovaOS";
+    };
+};
+EOF
+    cat > "$1/symbols/nova" <<EOF
+default partial alphanumeric_keys
+xkb_symbols "back" {
+    key <AC05> { type[Group1] = "NOVA_SUPER_BACK", symbols[Group1] = [ g, G, XF86Switch_VT_$2 ] };
+};
+EOF
+}
+
+case "${1:-}" in
+    run)
+        if ! ready; then
+            echo "Steam is not set up yet: open it in NovaOS first" >&2
+            exit 1
+        fi
+        # One Steam per user: one open in NovaOS closes before this one starts.
+        if pgrep -u "$(id -u)" -x steam >/dev/null; then
+            steam -shutdown >/dev/null 2>&1 || true
+            for _ in $(seq 30); do
+                pgrep -u "$(id -u)" -x steam >/dev/null || break
+                sleep 1
+            done
+        fi
+        tty=$(nova_session "$(id -un)" | awk '{ print $2 }')
+        vt="${tty#tty}"
+        xkb="${XDG_RUNTIME_DIR:-/tmp}/nova-game/xkb"
+        keymap "$xkb" "${vt:-1}"
+        export XKB_CONFIG_EXTRA_PATH="$xkb" XKB_DEFAULT_RULES=nova XKB_DEFAULT_LAYOUT=us XKB_DEFAULT_OPTIONS=nova:back
+        render=$(size)
+        set --
+        [ -z "$render" ] || set -- -w "${render%x*}" -h "${render#*x}"
+        # -e: Steam's integration (its overlay, focus and the rules of game windows).
+        # systemd gives this PAM session CAP_WAKE_ALARM as an ambient
+        # capability; Steam's sandbox (bwrap) refuses to run with any
+        # ("Unexpected capabilities", then "Steam now requires user
+        # namespaces"), so gamescope and Steam start without it.
+        stopping=
+        trap 'stopping=1; timeout 10 steam -shutdown >/dev/null 2>&1 || kill "$game"' TERM
+        attempt=1
+        while :; do
+            started=$(date +%s)
+            setpriv --inh-caps=-all --ambient-caps=-all -- gamescope "$@" -e -- steam -gamepadui &
+            game=$!
+            status=0
+            wait "$game" || status=$?
+            # The signal cut the wait short: Steam saves and quits. gamescope,
+            # its console in the background without the GPU, then hangs on
+            # its last commit ("finish_drm ... Permission denied") until
+            # systemd kills it: it is stopped once Steam is gone.
+            if [ -n "$stopping" ]; then
+                for _ in $(seq 150); do
+                    kill -0 "$game" 2>/dev/null || exit 0
+                    pgrep -u "$(id -u)" -x steam >/dev/null || break
+                    sleep 0.1
+                done
+                kill "$game" 2>/dev/null || exit 0
+                sleep 2
+                kill -9 "$game" 2>/dev/null || true
+                exit 0
+            fi
+            # gamescope 3.16 may abort as it starts (an input event before its
+            # lock is held: SIGABRT, 134) when the mouse moves: try again.
+            if [ "$status" -gt 128 ] && [ $(( $(date +%s) - started )) -lt 10 ] && [ "$attempt" -lt 3 ]; then
+                echo "gamescope stopped as it started ($status), attempt $attempt: again" >&2
+                attempt=$((attempt + 1))
+                continue
+            fi
+            exit "$status"
+        done
+        ;;
+    ready)
+        ready
+        ;;
+    size)
+        size
+        ;;
+    back)
+        user="${2:?nova-game back USER}"
+        id=$(nova_session "$user" | awk '{ print $1 }')
+        if [ -n "$id" ]; then loginctl activate "$id"; else chvt 1; fi
+        ;;
+    keymap)
+        keymap "${2:?nova-game keymap DIR [VT]}" "${3:-1}"
+        ;;
+    *)
+        sed -n '7,11p' "$0" | sed 's/^# \{0,1\}//' >&2
+        exit 2
+        ;;
+esac

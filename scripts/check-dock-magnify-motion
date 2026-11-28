@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check how the dock's «Увеличение» (Settings → Стол и Док) moves and
+rests, against headless NovaOS (its frame rate under the hands and the
+hit map are `scripts/check-dock-magnify`'s) (`crates/nova-shell-ui/src/chrome/dock/magnify.rs`,
+`crates/nova-comp/src/chrome/dock_bar/magnify.rs`):
+
+- «shots»: the pointer comes onto «Терминал» — the icon grows up out of
+  the dock on its way, caught midway in a burst of frames
+  (`grow-mid.png`), and rests twice its size with its neighbours grown
+  less and the dock spread (`grown.png`); the pointer goes up off the dock
+  and everything shrinks back to the dock at rest (`back.png`);
+- «idle»: the pointer resting on a magnified dock draws nothing and wakes
+  nothing (`NOVA_PROFILE=1` frame stats, as `scripts/check-idle`);
+- «still»: with reduced motion nothing grows;
+- «sweep»: the pointer swept along the dock again and again, on a 4K
+  monitor at ×1.5 (2560x1440 logical) as the user's: a frame per move,
+  none missed, and how long each takes to build and render (printed as
+  METRIC lines; a GPU's own time is `scripts/bench-scenes`').
+
+Each run is a NovaOS of its own (light, still star dust, the magnification
+slider at its largest, ×2): the desktop on the monitor is never touched.
+Without the feature (a build before it: no «dock magnification» in the binary) the
+check says so and passes.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins
+    scripts/check-dock-magnify-motion [OUT_DIR]
+
+Frames and logs stay in OUT_DIR (a temporary directory by default). The
+binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP and
+NOVA_CTL name them. Needs a GPU render node.
+"""
+
+import atexit
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import frames_env, judges_time, slow_env, slow_motion, wait_for  # noqa: E402
+from headless_png import Png  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+RUNTIME = tempfile.mkdtemp(prefix="magm-", dir=os.environ["XDG_RUNTIME_DIR"])
+atexit.register(shutil.rmtree, RUNTIME, True)
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="dock-magnify-")
+os.makedirs(OUT, exist_ok=True)
+
+TOKENS = json.load(open(os.path.join(ROOT, "design", "tokens.json")))
+SHELL = TOKENS["shell"]
+ICON, GAP, PAD = SHELL["dockIcon"], SHELL["dockGap"], SHELL["dockPad"]
+# The dock without other apps running: its seven apps, a separator, Nova
+# and «Программы» (`slots` in the dock's module).
+SLOTS = ["icon"] * 7 + ["sep"] + ["icon"] * 2
+PEAK = 2.0
+SETTINGS = {"theme": "light", "dust": False, "motion": True, "magnify": {"on": True, "size": 1.0}}
+# Statistics come every 5 s (`crates/nova-comp/src/frame/profile.rs`).
+STATS = re.compile(r"frame stats .*?frames (\d+) \(full (\d+), content (\d+), wallpaper (\d+), cursor (\d+), empty (\d+)\).*?"
+                   r"wakeups (\d+) \(timer (\d+)\), ambient ticks (\d+), build avg ([\d.]+) max ([\d.]+) ms.*?"
+                   r"render avg ([\d.]+) max ([\d.]+) ms.*?pointer motions (\d+)")
+NAMES = ("frames", "full", "content", "wallpaper", "cursor", "empty", "wakeups", "timer", "ticks", "build_avg", "build_max", "render_avg", "render_max", "motions")
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def dock_row(size):
+    """The icons' centres at rest and the line they stand on, on a `size` screen."""
+    w = PAD * 2 + sum(ICON if s == "icon" else 1 for s in SLOTS) + GAP * (len(SLOTS) - 1)
+    x = (size[0] - w) / 2 + PAD
+    centres = []
+    for s in SLOTS:
+        if s == "icon":
+            centres.append(x + ICON / 2)
+        x += (ICON if s == "icon" else 1) + GAP
+    h = SHELL["dockHeight"]
+    top = size[1] - SHELL["dockBottom"] - h
+    return centres, top + (h + ICON) / 2, top
+
+
+class Run:
+    """One headless NovaOS, gone `after` seconds in (or when closed)."""
+
+    def __init__(self, name, size=(1920, 1080), scale=1, after=None, settings=SETTINGS, slow=1.0, by_frames=False):
+        self.name, self.size, self.started = name, size, time.time()
+        self.socket = "wayland-magcheck-%d-%s" % (os.getpid(), name)
+        conf = tempfile.mkdtemp(prefix="mag-conf-")
+        os.makedirs(os.path.join(conf, "config", "nova"))
+        os.makedirs(os.path.join(conf, "state"))
+        with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+            json.dump(settings, f)
+        env = dict(os.environ)
+        for var in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(var, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, NOVA_PROFILE="1", XDG_RUNTIME_DIR=RUNTIME,
+                   XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+        env.update(slow_env(slow))
+        if by_frames:
+            env.update(frames_env())
+        self.path = os.path.join(OUT, name + ".log")
+        self.log = open(self.path, "w")
+        args = [COMP, "--backend", "headless", "--size", "%dx%d" % size, "--scale", str(scale)]
+        if after:
+            args += ["--after", str(after)]
+        self.after = after
+        self.comp = subprocess.Popen(args, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RUNTIME, self.socket)
+        # The control socket comes up after the Wayland one: wait until
+        # nova-ctl is answered, or the first `settle` finds nobody.
+        if not wait_for(lambda: os.path.exists(path) and self.ctl("version").returncode == 0, alive=lambda: self.comp.poll() is None):
+            raise SystemExit("%s: nova-comp did not start, see %s" % (name, self.path))
+        self.centres, self.base, self.top = dock_row(size)
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *map(str, args)], env=self.env, capture_output=True, text=True)
+
+    def at(self, secs, action):
+        """Do `action` `secs` after this NovaOS started."""
+        timer = threading.Timer(max(0.0, self.started + secs - time.time()), action)
+        timer.daemon = True
+        timer.start()
+
+    def shot(self, name):
+        path = os.path.join(OUT, "%s.png" % name)
+        self.ctl("screenshot", path)
+        return Png(path)
+
+    def settle(self, what):
+        out = self.ctl("settle").stdout.strip()
+        check(out.startswith("settled"), "%s: the screen settles (%s)" % (what, out or "no answer"))
+
+    def periods(self):
+        """The counters of each 5 s period, once it exited."""
+        try:
+            self.comp.wait(timeout=(self.after or 0) + 30)
+        except subprocess.TimeoutExpired:
+            self.comp.kill()
+        self.log.close()
+        out = []
+        for line in open(self.path):
+            m = STATS.search(line)
+            if m:
+                out.append({k: float(v) for k, v in zip(NAMES, m.groups())})
+        return out
+
+    def close(self):
+        self.comp.terminate()
+        self.comp.wait()
+        self.log.close()
+
+
+def grown_top(png, rest, x, from_y, to_y):
+    """The highest row between `from_y` and `to_y` where column `x` (and
+    two either side) differs from the dock at rest: the top of the icon
+    grown there."""
+    for y in range(int(from_y), int(to_y)):
+        if any(sum(abs(a - b) for a, b in zip(png.rgba(cx, y)[:3], rest.rgba(cx, y)[:3])) > 24 for cx in (int(x) - 2, int(x), int(x) + 2)):
+            return y
+    return None
+
+
+def band_diff(png, rest, top, bottom, size):
+    """How much of the band from `top` to `bottom` differs from the dock at rest (share of pixels)."""
+    n = changed = 0
+    for y in range(int(top), int(bottom), 2):
+        for x in range(0, size[0], 3):
+            n += 1
+            if sum(abs(a - b) for a, b in zip(png.rgba(x, y)[:3], rest.rgba(x, y)[:3])) > 24:
+                changed += 1
+    return changed / max(n, 1)
+
+
+def own(p):
+    """Frames the scene drew of its own: not the wallpaper's ticks or the cursor."""
+    return p["full"] + p["content"]
+
+
+def shots():
+    print("the pointer comes onto «Терминал», then goes")
+    # Its growth is caught midway: slowed where frames are slow.
+    r = Run("shots", slow=slow_motion())
+    try:
+        r.ctl("settle")
+        r.ctl("pointer", 960, 400)
+        r.settle("at rest")
+        rest = r.shot("rest")
+        term = r.centres[2]
+        rest_top = r.base - ICON
+        full_top = r.base - ICON * PEAK
+        r.ctl("pointer", term, r.base - ICON / 2)
+        tops = []
+        for i in range(10):
+            png = r.shot("grow-%d" % i)
+            tops.append(grown_top(png, rest, term, full_top - 4, rest_top + 2))
+        r.settle("magnified")
+        grown = r.shot("grown")
+        top = grown_top(grown, rest, term, full_top - 4, rest_top + 2)
+        check(top is not None and abs(top - full_top) <= 3, "it rests twice its size: its top at %s, %s wanted" % (top, full_top))
+        mids = [(i, t) for i, t in enumerate(tops) if t is not None and full_top + 4 < t < rest_top - 4]
+        check(bool(mids), "caught on its way: tops %s between %s and %s" % (tops, full_top, rest_top))
+        if mids:
+            shutil.copy(os.path.join(OUT, "grow-%d.png" % mids[0][0]), os.path.join(OUT, "grow-mid.png"))
+        # A neighbour grows less; the icon three slots off not at all.
+        near = grown_top(grown, rest, r.centres[1], full_top - 4, rest_top + 2)
+        far_x = r.centres[6]
+        far = grown_top(grown, rest, far_x, full_top - 4, rest_top - 2)
+        check(near is not None and top is not None and near > top + 4, "its neighbour grows less (top %s vs %s)" % (near, top))
+        # Far off the icons only moved aside: nothing pokes over the dock's top there.
+        check(far is None or far >= r.top - 1, "three slots off it does not grow (top %s)" % far)
+        r.ctl("pointer", term, 500)
+        r.settle("left")
+        back = r.shot("back")
+        share = band_diff(back, rest, r.top - ICON, r.size[1], r.size)
+        check(share < 0.002, "everything shrinks back to the dock at rest (%.4f of the band differs)" % share)
+    finally:
+        r.close()
+
+
+def main():
+    for path in (COMP, CTL):
+        if not os.path.exists(path):
+            raise SystemExit("%s is not built: cargo build --release -p nova-comp -p nova-ctl --bins" % path)
+    if b"dock magnification changed" not in open(COMP, "rb").read():
+        print("  skip  this nova-comp has no «Увеличение»")
+        return
+    # Idle: magnified at 5.5 s, the pointer at rest on it through 10–15 s.
+    # The top bar's clock draws a frame and wakes the loop on the minute:
+    # in the period at rest that read as the dock not resting (a stress run:
+    # «scene marked by [clock 1]», three timer wakes past the wallpaper's).
+    # The run starts clear of the minute.
+    left = 60 - time.time() % 60
+    if left < 17:
+        time.sleep(left + 0.5)
+    # Motion by frames drawn (NOVA_MOTION_FRAMES): the growth is as many
+    # frames on any runner; on the clock a runner half as fast drew 9 of it
+    # where the check asks for more than 10 (run 43202292144).
+    idle = Run("idle", after=16, by_frames=True)
+    centres = idle.centres
+    idle.at(5.5, lambda: idle.ctl("pointer", centres[2], idle.base - ICON / 2))
+    # Reduced motion: nothing grows, so the pointer on the dock draws only its hover.
+    still = Run("still", after=11, settings=dict(SETTINGS, motion=False))
+    still.at(5.5, lambda: still.ctl("pointer", centres[2], still.base - ICON / 2))
+    # The sweep, on the user's monitor: from one end of the dock to the
+    # other and back through 5–10 s, moved as a hand moves
+    # (`nova-ctl gesture`, a step per frame of the monitor).
+    sweep = Run("sweep", size=(2560, 1440), scale=1.5, after=11)
+
+    def sweep_on():
+        xs, y = sweep.centres, sweep.base - ICON / 2
+        sweep.ctl("pointer", xs[0], y)
+        ends = [xs[-1], xs[0]]
+        i = 0
+        while time.time() < sweep.started + 9.5:
+            move = {"kind": "move", "to": {"x": ends[i % 2], "y": y}}
+            sweep.ctl("gesture", json.dumps(move), "--pace", "human")
+            i += 1
+
+    sweep.at(5.0, sweep_on)
+    shots()
+
+    p = idle.periods()
+    print("idle")
+    if len(p) >= 3:
+        print("METRIC dock_magnify_idle_frames=%d" % own(p[2]))
+        check(own(p[1]) > 10, "coming onto the dock it grows at the monitor's pace (%d frames of its own)" % own(p[1]))
+        check(own(p[2]) <= 2 and p[2]["timer"] - p[2]["ticks"] <= 2, "resting on the magnified dock it draws nothing and wakes nothing (%s)" % p[2])
+    else:
+        check(False, "idle: frame stats for three periods in %s" % idle.path)
+    p = still.periods()
+    print("reduced motion")
+    if len(p) >= 2:
+        check(own(p[1]) <= 3, "with reduced motion the pointer on the dock draws no growth (%d frames of its own)" % own(p[1]))
+    else:
+        check(False, "still: frame stats in %s" % still.path)
+    p = sweep.periods()
+    print("sweep on 2560x1440 ×1.5")
+    if len(p) >= 2:
+        s = p[1]
+        print("METRIC dock_magnify_sweep_frames=%d" % own(s))
+        print("METRIC dock_magnify_sweep_motions=%d" % s["motions"])
+        for k in ("build_avg", "build_max", "render_avg", "render_max"):
+            print("METRIC dock_magnify_sweep_%s_ms=%.2f" % (k, s[k]))
+        # Headless runs at 60 Hz: moves between two vblanks share a frame.
+        check(own(s) <= s["motions"] + 5, "no more frames than moves (%d frames, %d pointer motions)" % (own(s), s["motions"]))
+        each = "a frame for the moves (%d frames, %d pointer motions)" % (own(s), s["motions"])
+        if judges_time():
+            check(own(s) >= min(s["motions"], 300) * 0.8, each)
+        else:
+            # llvmpipe draws 2560×1440 slower than the hand moves.
+            print("  info  %s — software render, not judged" % each)
+        cheap = "a frame over the dock is cheap: build %.2f + render %.2f ms on average" % (s["build_avg"], s["render_avg"])
+        if judges_time():
+            check(s["build_avg"] + s["render_avg"] < 4.0, cheap)
+        else:
+            print("  info  %s — software render, not judged" % cheap)
+    else:
+        check(False, "sweep: frame stats in %s" % sweep.path)
+    print("frames in %s" % OUT)
+    if failures:
+        print("%d failed" % len(failures))
+        sys.exit(1)
+    print("all passed")
+
+
+if __name__ == "__main__":
+    main()

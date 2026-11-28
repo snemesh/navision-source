@@ -1,0 +1,601 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check several monitors, hotplug and mode changes against headless
+NovaOS instances with virtual monitors (`--outputs`), plugged in and out
+through the control socket (`nova-ctl output-add`, `output-remove`) and
+changed with it (`output-set`, as Settings → Мониторы does).
+
+Each scenario starts its own `nova-comp --backend headless` on a socket of
+its own (the desktop on the monitor is never touched), drives it with the
+control socket, captures each monitor with `nova-ctl screenshot --output`
+and locks it with the locker of `examples/shell_client/main.rs`.
+
+    cargo build --release -p nova-comp -p nova-ctl --examples
+    scripts/check-outputs [OUT_DIR]
+
+Screenshots stay in OUT_DIR (a temporary directory by default). The
+binaries come from $CARGO_TARGET_DIR (else target/). Needs a GPU render
+node and foot.
+"""
+
+import glob
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_wait import Stuck, idle, lines, until  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+SHELL = os.path.join(TARGET, "release", "examples", "shell_client")
+# NovaOS's patched foot (scripts/build-foot), when it is built.
+NOVA_FOOT = os.path.join(TARGET, "release", "nova-foot")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="outputs-")
+os.makedirs(OUT, exist_ok=True)
+CONF = tempfile.mkdtemp(prefix="outputs-conf-")
+os.makedirs(os.path.join(CONF, "config", "nova"))
+os.makedirs(os.path.join(CONF, "state"))
+with open(os.path.join(CONF, "config", "nova", "settings.json"), "w") as f:
+    # A still wallpaper: frames drawn seconds apart are the same.
+    json.dump({"dust": False, "motion": False}, f)
+
+LEFT, RIGHT = "NOVA-HEADLESS-1", "NOVA-HEADLESS-2"
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def kept_outputs(path, done, comp):
+    """The monitors settings.json keeps, once `done` holds of them (or
+    NovaOS went quiet without it): NovaOS answers a change first and writes
+    the file a moment later, off its main thread (`nova-comp/src/fs/disk.rs`)."""
+    def kept():
+        with open(path) as f:
+            return json.load(f).get("outputs", {})
+    try:
+        return until(lambda: done(kept()) and kept(), "settings.json to keep the monitors", waiting_on=[comp])
+    except Stuck as e:
+        print("  wait  %s" % e)
+        return kept()
+
+
+class Run:
+    """One headless NovaOS with a 4K monitor at 2× and a 1280×1024 one at 1× to its right.
+    Each step waits for its event (`headless_wait.py`); the run ends when
+    the scenario has done (SIGTERM), its own frames read back first."""
+
+    def __init__(self, name, outputs="1920x1080@2,1280x1024@1"):
+        self.name = name
+        self.socket = "wayland-outcheck-%d-%s" % (os.getpid(), name)
+        self.dir = os.path.join(OUT, name)
+        os.makedirs(self.dir, exist_ok=True)
+        env = dict(os.environ)
+        env.pop("NOVA_COMP_SOCKET", None)
+        env.pop("WAYLAND_DISPLAY", None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(CONF, "config"), XDG_STATE_HOME=os.path.join(CONF, "state"))
+        self.log = open(os.path.join(self.dir, "comp.log"), "w")
+        args = [COMP, "--backend", "headless", "--outputs", outputs]
+        self.comp = subprocess.Popen(args, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.bg = []
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        try:
+            until(lambda: self.run(CTL, "version")[0] == 0, "%s: nova-comp to answer" % name, waiting_on=[self.comp])
+        except Stuck as e:
+            raise SystemExit("%s: nova-comp did not start (%s), see %s" % (name, e, self.log.name))
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def settle(self):
+        """Until what the last request started is over (the desk went quiet)."""
+        try:
+            idle(waiting_on=[self.comp])
+        except Stuck as e:
+            print("  wait  %s" % e)
+
+    def run(self, *argv):
+        """A client to its end: nova-ctl ends when the compositor answers or exits."""
+        p = subprocess.run(list(argv), env=self.env, capture_output=True)
+        return p.returncode, (p.stdout + p.stderr).decode(errors="replace")
+
+    def start(self, *argv):
+        """A client in the background, its output to a file of the run (`said`)."""
+        log = self.path("bg-%d.txt" % len(self.bg))
+        with open(log, "w") as out:
+            p = subprocess.Popen(list(argv), env=self.env, stdout=out, stderr=subprocess.STDOUT)
+        p.log = log
+        self.bg.append(p)
+        return p
+
+    def said(self, p, prefix):
+        """Until client `p` says a line starting with `prefix`."""
+        try:
+            return until(lambda: lines(p.log, prefix), "a client to say «%s»" % prefix, waiting_on=[self.comp, p])
+        except Stuck as e:
+            print("  wait  %s" % e)
+            return None
+
+    def ipc(self, req):
+        """One request, its reply: the compositor answers, or closes the socket when it exits."""
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket))
+        s.sendall((json.dumps(req) + "\n").encode())
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = s.recv(1 << 20)
+            if not chunk:
+                break
+            data += chunk
+        s.close()
+        return json.loads(data)
+
+    def windows(self):
+        return self.ipc({"op": "windows"})["windows"]
+
+    def outputs(self):
+        return {o["name"]: o for o in self.ipc({"op": "outputs"})["outputs"]}
+
+    def foot(self, command="foot"):
+        """Start foot (or `command`, another build of it) on the active
+        monitor; its window once it drew itself and the desk settled, else None."""
+        before = {w["id"] for w in self.windows()}
+        self.ipc({"op": "spawn", "command": command})
+        try:
+            new = until(lambda: [w for w in self.windows() if w["id"] not in before and w["app_id"] == "foot" and w.get("drawn")],
+                        "foot's window drawn", waiting_on=[self.comp])
+        except Stuck as e:
+            print("  wait  %s" % e)
+            return None
+        self.settle()
+        return [w for w in self.windows() if w["id"] == new[0]["id"]][0]
+
+    def shot(self, output, name):
+        code, out = self.run(CTL, "screenshot", self.path(name), "--output", output)
+        check(code == 0, "%s captured (%s)" % (name, out.strip() or "ok"))
+        return Png(self.path(name)) if code == 0 else None
+
+    def own(self):
+        """Each monitor's own frame, read back from the compositor."""
+        for name in self.outputs():
+            self.run(CTL, "scanout", self.path("own-%s.png" % name), "--output", name)
+
+    def finish(self):
+        """Stop the run as a session stops it (SIGTERM), then its clients:
+        what each of them said."""
+        if self.comp.poll() is None:
+            self.comp.terminate()
+        try:
+            until(lambda: self.comp.poll() is not None, "%s: nova-comp to exit on SIGTERM" % self.name)
+        except Stuck as e:
+            print("  wait  %s; killed" % e)
+            self.comp.kill()
+            self.comp.wait()
+        outs = []
+        for p in self.bg:
+            if p.poll() is None:
+                p.terminate()
+            p.wait()
+            with open(p.log, errors="replace") as f:
+                outs.append(f.read())
+        self.log.close()
+        return outs
+
+
+class Png:
+    """The pixels of an RGBA PNG NovaOS wrote (rows filtered None or Sub)."""
+
+    def __init__(self, path):
+        data = open(path, "rb").read()
+        pos, idat = 8, []
+        while pos < len(data):
+            length = int.from_bytes(data[pos:pos + 4], "big")
+            kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + length]
+            pos += 12 + length
+            if kind == b"IHDR":
+                self.w, self.h = int.from_bytes(body[:4], "big"), int.from_bytes(body[4:8], "big")
+            elif kind == b"IDAT":
+                idat.append(body)
+        self.raw = zlib.decompress(b"".join(idat))
+        self.stride = self.w * 4
+
+    def px(self, x, y):
+        start = y * (self.stride + 1)
+        kind, line = self.raw[start], bytearray(self.raw[start + 1:start + 1 + self.stride])
+        if kind == 1:
+            for i in range(4, (x + 1) * 4):
+                line[i] = (line[i] + line[i - 4]) & 0xFF
+        elif kind != 0:
+            raise ValueError("row filter %d: only None and Sub are decoded" % kind)
+        return tuple(line[x * 4:x * 4 + 3])
+
+    def grid(self, step=97):
+        return [(x, y) for x in range(5, self.w, step) for y in range(5, self.h, step)]
+
+
+def near(rgb, hexcolor, tolerance=6):
+    want = ((hexcolor >> 16) & 0xFF, (hexcolor >> 8) & 0xFF, hexcolor & 0xFF)
+    return all(abs(a - b) <= tolerance for a, b in zip(rgb, want))
+
+
+def inside(frame, o):
+    return o["x"] <= frame["x"] and frame["x"] + frame["w"] <= o["x"] + o["width"] and frame["y"] + frame["h"] <= o["y"] + o["height"]
+
+
+def two_monitors():
+    print("two monitors: their own desktops, a window moved between them, maximized on the second")
+    run = Run("two")
+    outs = run.outputs()
+    check(sorted(outs) == [LEFT, RIGHT], "two outputs listed: %s" % sorted(outs))
+    if sorted(outs) != [LEFT, RIGHT]:
+        run.finish()
+        return
+    l, r = outs[LEFT], outs[RIGHT]
+    check((l["x"], l["y"], l["width"], l["scale"]) == (0, 0, 1920, 2) and (r["x"], r["y"], r["width"], r["scale"]) == (1920, 0, 1280, 1),
+          "left to right, each at its own scale: %s" % [(o["name"], o["x"], o["y"], o["width"], o["height"], o["scale"]) for o in outs.values()])
+    check(l["active"] and not r["active"], "the first monitor is the active one")
+    check(r["work_area"]["y"] + r["work_area"]["h"] > l["work_area"]["y"] + l["work_area"]["h"] - 1080 + 1024 + 40,
+          "no room for a dock on the second monitor: %s vs %s" % (r["work_area"], l["work_area"]))
+    foot = run.foot()
+    check(foot is not None and foot["output"] == LEFT and inside(foot["frame"], l), "foot opens on the active monitor: %s" % foot)
+    if foot is None:
+        run.finish()
+        return
+    a1 = run.shot(LEFT, "left-before.png")
+    a2 = run.shot(RIGHT, "right-before.png")
+    check(a1 is not None and (a1.w, a1.h) == (3840, 2160) and a2 is not None and (a2.w, a2.h) == (1280, 1024), "each monitor is captured at its own size")
+    reply = run.ipc({"op": "move_to_output", "id": foot["id"], "output": RIGHT})
+    check(reply.get("kind") == "ok", "move_to_output: %s" % reply)
+    run.settle()
+    w = [x for x in run.windows() if x["id"] == foot["id"]][0]
+    check(w["output"] == RIGHT and inside(w["frame"], r), "the window is on the right monitor: %s" % w["frame"])
+    check(run.outputs()[RIGHT]["active"], "and took the keyboard (the active output) along")
+    run.ipc({"op": "toggle_maximize", "id": foot["id"]})
+    run.settle()
+    w = [x for x in run.windows() if x["id"] == foot["id"]][0]
+    check(w["maximized"] and w["frame"] == r["work_area"], "maximized into the right monitor's work area: %s" % w["frame"])
+    b1 = run.shot(LEFT, "left-after.png")
+    b2 = run.shot(RIGHT, "right-after.png")
+    if a1 and b1 and a2 and b2:
+        mid = (foot["frame"]["x"] + foot["frame"]["w"] / 2) * 2, (foot["frame"]["y"] + foot["frame"]["h"] / 2) * 2
+        mid = (int(mid[0]), int(mid[1]))
+        check(a1.px(*mid) != b1.px(*mid), "the window left the left monitor: %s → %s" % (a1.px(*mid), b1.px(*mid)))
+        check(a2.px(640, 500) != b2.px(640, 500), "and covers the right one: %s → %s" % (a2.px(640, 500), b2.px(640, 500)))
+    # Each monitor switches desktops on its own.
+    run.ipc({"op": "focus_output", "output": LEFT})
+    run.ipc({"op": "switch_workspace", "workspace": 3})
+    outs = run.outputs()
+    check((outs[LEFT]["workspace"], outs[RIGHT]["workspace"]) == (3, 1), "desktop 3 on the left, the right one stays on 1: %s"
+          % [(o["name"], o["workspace"]) for o in outs.values()])
+    workspaces = run.ipc({"op": "workspaces"})["workspaces"]
+    check(len(workspaces) == 6 and [w["output"] for w in workspaces].count(RIGHT) == 3, "three desktops on each monitor")
+    run.ipc({"op": "switch_workspace", "workspace": 1})
+    run.settle()
+    run.own()
+    run.finish()
+    for name in (LEFT, RIGHT):
+        check(os.path.exists(run.path("own-%s.png" % name)), "the compositor's own screenshot of %s" % name)
+
+
+def locked():
+    print("a lock covers every monitor; one plugged in while locked stays black")
+    run = Run("locked")
+    run.foot()
+    run.ipc({"op": "focus_output", "output": RIGHT})
+    run.foot()
+    locker = run.start(SHELL, "lock", "--color", "802080")
+    run.said(locker, "locked")
+    run.settle()
+    for output in (LEFT, RIGHT):
+        img = run.shot(output, "%s.png" % output)
+        if img:
+            leaks = [(at, img.px(*at)) for at in img.grid() if not (near(img.px(*at), 0x802080) or near(img.px(*at), 0xF0F0F0))]
+            check(not leaks, "%s shows nothing but its lock surface (%d points; leaks: %s)" % (output, len(img.grid()), leaks[:3]))
+    added = run.ipc({"op": "add_output", "mode": "800x600"})
+    check(added.get("kind") == "outputs" and len(added["outputs"]) == 3, "a third monitor plugged in: %s" % [o["name"] for o in added.get("outputs", [])])
+    run.settle()
+    img = run.shot("NOVA-HEADLESS-3", "third.png")
+    if img:
+        lit = [(at, img.px(*at)) for at in img.grid() if img.px(*at) != (0, 0, 0)]
+        check(not lit, "without a lock surface of its own it is black (%d points; lit: %s)" % (len(img.grid()), lit[:3]))
+    code, out = run.run(CTL, "windows")
+    check(code != 0 and "locked" in out, "the control socket lists no windows while locked: %s" % out.strip())
+    outs = run.finish()
+    check("locked" in outs[0], "the locker heard `locked` once both monitors showed it")
+
+
+def hotplug():
+    print("unplugging a monitor moves its windows; plugging it in brings them back")
+    run = Run("hotplug")
+    run.ipc({"op": "focus_output", "output": RIGHT})
+    run.ipc({"op": "switch_workspace", "workspace": 2})
+    foot = run.foot()
+    check(foot is not None and (foot["output"], foot["workspace"]) == (RIGHT, 2), "foot on desktop 2 of the right monitor: %s" % ((foot and (foot["output"], foot["workspace"])),))
+    if foot is None:
+        run.finish()
+        return
+    hidden = run.foot()
+    if hidden is None:
+        check(False, "a second foot opened for the minimized hotplug step")
+        run.finish()
+        return
+    wid = hidden["id"]
+    reply = run.ipc({"op": "minimize", "id": wid})
+    check(reply.get("kind") == "ok", "minimize before unplugging: %s" % reply)
+    run.settle()
+
+    def still_minimized(output, step):
+        w = next((w for w in run.windows() if w["id"] == wid), None)
+        check(w is not None and (w["output"], w["workspace"]) == (output, 2)
+              and w["minimized"] and not w["focused"],
+              "foot stays minimized on desktop 2 of %s %s: %s" % (output, step, w))
+
+    still_minimized(RIGHT, "before unplugging")
+    run.shot(RIGHT, "right-with-foot.png")
+    reply = run.ipc({"op": "remove_output", "output": RIGHT})
+    check(reply.get("kind") == "ok", "remove_output: %s" % reply)
+    run.settle()
+    outs = run.outputs()
+    check(list(outs) == [LEFT] and outs[LEFT]["active"], "one monitor left, and active: %s" % list(outs))
+    w = [x for x in run.windows() if x["id"] == foot["id"]]
+    check(len(w) == 1 and (w[0]["output"], w[0]["workspace"]) == (LEFT, 2) and inside(w[0]["frame"], outs[LEFT]),
+          "foot waits on desktop 2 of the left monitor: %s" % ((w and (w[0]["output"], w[0]["workspace"], w[0]["frame"])),))
+    run.ipc({"op": "switch_workspace", "workspace": 2})
+    run.settle()
+    still_minimized(LEFT, "after unplugging")
+    run.shot(LEFT, "left-with-foot.png")
+    added = run.ipc({"op": "add_output", "mode": "1280x1024@1"})
+    check(added.get("kind") == "outputs" and [o["name"] for o in added["outputs"]] == [LEFT, RIGHT], "the monitor is back: %s" % added)
+    run.settle()
+    w = [x for x in run.windows() if x["id"] == foot["id"]][0]
+    # foot snaps its size to its cell grid, which differs with the scale: the place is what comes back.
+    back = (w["output"], w["workspace"], w["frame"]["x"], w["frame"]["y"])
+    check(back == (RIGHT, 2, foot["frame"]["x"], foot["frame"]["y"]), "foot is back where it was: %s" % (back,))
+    check(run.outputs()[LEFT]["active"], "the user stays on the monitor they work on")
+    run.ipc({"op": "focus_output", "output": RIGHT})
+    run.ipc({"op": "switch_workspace", "workspace": 2})
+    run.settle()
+    still_minimized(RIGHT, "after reconnecting")
+    run.ipc({"op": "focus", "id": wid})
+    run.settle()
+    w = next((w for w in run.windows() if w["id"] == wid), None)
+    check(w is not None and (w["output"], w["workspace"]) == (RIGHT, 2)
+          and not w["minimized"] and w["drawn"] and w["focused"],
+          "explicit focus restores foot on the reconnected monitor: %s" % w)
+
+    # A tiled desktop is tiled again when its monitor is back, the same
+    # windows in the same tiles.
+    def tiles():
+        return {w["id"]: (w["output"], w["workspace"], w["frame"]) for w in run.windows() if w["id"] in (foot["id"], wid)}
+
+    reply = run.ipc({"op": "toggle_tiling"})
+    check(reply.get("kind") == "ok", "toggle_tiling: %s" % reply)
+    run.settle()
+    tiled = tiles()
+    area = run.outputs()[RIGHT]
+    widths = sorted(f["w"] for _, _, f in tiled.values())
+    check(len(tiled) == 2 and all(f["w"] < area["width"] * 0.6 for f in (t[2] for t in tiled.values())) and tiled[foot["id"]][2]["x"] != tiled[wid][2]["x"],
+          "two tiles side by side on the right monitor: %s (widths %s)" % (tiled, widths))
+    run.ipc({"op": "remove_output", "output": RIGHT})
+    run.settle()
+    run.ipc({"op": "add_output", "mode": "1280x1024@1"})
+    run.settle()
+    check(tiles() == tiled, "the tiles are back as they were: %s, were %s" % (tiles(), tiled))
+    run.finish()
+
+
+def modes():
+    print("a monitor changes its mode, scale and variable refresh, and keeps them in settings.json")
+    settings = os.path.join(CONF, "config", "nova", "settings.json")
+    with open(settings) as f:
+        before = f.read()
+    run = Run("modes")
+    outs = run.outputs()
+    left = outs[LEFT]
+    current = [m for m in left["modes"] if m["current"]]
+    check(left["make"] == "NovaOS" and len(left["modes"]) == 3, "the monitor tells who it is and its modes: %s %d" % (left["make"], len(left["modes"])))
+    check([(m["width"], m["height"], m["refresh_mhz"]) for m in current] == [(3840, 2160, 144000)], "it starts at its own size, at its fastest: %s" % current)
+    # Settings → Мониторы: a smaller size takes its scale along, so the desktop is not 960 across.
+    page = run.ipc({"op": "settings_model", "section": "monitors"})["model"]["model"]["displays"]
+    check(page["sizes"] == ["3840×2160", "1920×1080"] and page["refreshes"] == ["144", "60"], "Settings offer the sizes and rates that look right: %s %s" % (page["sizes"], page["refreshes"]))
+    run.ipc({"op": "settings_action", "action": {"Monitors": {"Resolution": 1}}})
+    left = run.outputs()[LEFT]
+    check((left["width"], left["scale"], left["refresh_mhz"]) == (1920, 1, 60000), "1920×1080 from Settings is 100 %%, as large as 4K at 200 %% was: %s" % ((left["width"], left["scale"], left["refresh_mhz"]),))
+    run.ipc({"op": "settings_action", "action": {"Monitors": "Revert"}})
+    left = run.outputs()[LEFT]
+    check((left["width"], left["scale"], left["refresh_mhz"]) == (1920, 2, 144000), "«Вернуть» brings the size, the rate and the scale back together: %s" % ((left["width"], left["scale"], left["refresh_mhz"]),))
+    code, out = run.run(CTL, "output-set", LEFT, "--mode", "1920x1080")
+    outs = run.outputs()
+    check(code == 0 and (outs[LEFT]["width"], outs[LEFT]["refresh_mhz"]) == (960, 60000), "a smaller mode: %s %s" % (out.strip(), (outs[LEFT]["width"], outs[LEFT]["refresh_mhz"])))
+    check(outs[RIGHT]["x"] == 960, "the monitor to its right moves along: x %s" % outs[RIGHT]["x"])
+    code, out = run.run(CTL, "output-set", LEFT, "--scale", "1", "--vrr", "on")
+    outs = run.outputs()
+    check(code == 0 and outs[LEFT]["width"] == 1920 and outs[LEFT]["vrr_policy"] == "fullscreen" and outs[RIGHT]["x"] == 1920,
+          "scale 1 and variable refresh for fullscreen windows: %s" % ((outs[LEFT]["width"], outs[LEFT]["vrr_policy"], outs[RIGHT]["x"]),))
+    check(outs[LEFT]["vrr"] is False, "on the desktop the refresh stays fixed: vrr %s" % outs[LEFT]["vrr"])
+
+    def vrr_becomes(want):
+        """The left monitor's variable refresh once it is `want` (a frame
+        applies it), or what it is when NovaOS went quiet without it."""
+        try:
+            until(lambda: run.outputs()[LEFT]["vrr"] is want, "variable refresh %s" % want, waiting_on=[run.comp])
+        except Stuck as e:
+            print("  wait  %s" % e)
+        return run.outputs()[LEFT]["vrr"]
+
+    foot = run.foot()
+    if foot is not None:
+        run.ipc({"op": "toggle_fullscreen", "id": foot["id"]})
+        got = vrr_becomes(True)
+        check(got is True, "a fullscreen window turns variable refresh on: %s" % [(w["output"], w["fullscreen"]) for w in run.windows()])
+        run.ipc({"op": "toggle_fullscreen", "id": foot["id"]})
+        check(vrr_becomes(False) is False, "and off again when it leaves fullscreen")
+    else:
+        check(False, "foot opened for the fullscreen step")
+    code, out = run.run(CTL, "output-set", LEFT, "--vrr", "always")
+    check(code == 0 and vrr_becomes(True) is True and run.outputs()[LEFT]["vrr_policy"] == "always", "«always»: on the desktop too: %s" % out.strip())
+    code, out = run.run(CTL, "output-set", LEFT, "--vrr", "on")
+    check(code == 0 and vrr_becomes(False) is False, "back to fullscreen windows only: %s" % out.strip())
+    code, out = run.run(CTL, "output-set", LEFT, "--mode", "5000x5000")
+    check(code != 0 and "no mode" in out, "a mode it does not have is refused: %s" % out.strip())
+    want = {"mode": "1920x1080@60", "scale": 1.0, "vrr": True}
+    kept = kept_outputs(settings, lambda outputs: outputs.get("NovaOS Headless 1") == want, run.comp)
+    check(kept.get("NovaOS Headless 1") == want, "kept under the monitor's own name: %s" % kept)
+    run.shot(LEFT, "left-1920x1080.png")
+    run.finish()
+    with open(settings, "w") as f:
+        f.write(before)
+
+
+def scales():
+    print("a terminal stays on the screen through scale changes (#1615)")
+    settings = os.path.join(CONF, "config", "nova", "settings.json")
+    with open(settings) as f:
+        before = f.read()
+    run = Run("scales", outputs="1920x1080@2")
+    foot = run.foot(NOVA_FOOT if os.access(NOVA_FOOT, os.X_OK) else "foot")
+    if foot is None:
+        check(False, "foot opened for the scale steps")
+        run.finish()
+        with open(settings, "w") as f:
+            f.write(before)
+        return
+    # The frame of the issue (at 250 % it reaches the work area's right edge).
+    run.ipc({"op": "set_frame", "id": foot["id"], "frame": {"x": 389, "y": 172, "w": 1135, "h": 576}})
+    run.settle()
+    widths = []
+    for scale in ("1.75", "2.5", "3", "1", "2"):
+        # Against the right edge before each step: a terminal that comes back
+        # wider at the new scale (foot keeps its grid) would hang over it.
+        area = run.outputs()[LEFT]["work_area"]
+        f = [w for w in run.windows() if w["id"] == foot["id"]][0]["frame"]
+        run.ipc({"op": "set_frame", "id": foot["id"], "frame": dict(f, x=area["x"] + area["w"] - f["w"])})
+        run.settle()
+        code, out = run.run(CTL, "output-set", LEFT, "--scale", scale)
+        run.settle()
+        area = run.outputs()[LEFT]["work_area"]
+        f = [w for w in run.windows() if w["id"] == foot["id"]][0]["frame"]
+        inside = f["x"] >= area["x"] and f["y"] >= area["y"] and f["x"] + f["w"] <= area["x"] + area["w"] + 0.5 \
+            and f["y"] + f["h"] <= area["y"] + area["h"] + 0.5
+        check(code == 0 and inside, "%s×: the window %s in the work area %s" % (scale, f, area))
+        widths.append(f["w"])
+    if os.access(NOVA_FOOT, os.X_OK):
+        # Fitted into the 1536 × 864 screen of 250 % once; after that NovaOS's foot keeps its width, as macOS does.
+        later = widths[1:]
+        check(max(later) - min(later) <= 1, "NovaOS's foot keeps its width through the scales: %s" % widths)
+    else:
+        print("  skip  %s is not built (scripts/build-foot): the width the terminal keeps is not checked" % NOVA_FOOT)
+    run.finish()
+    # The scales it went through stay out of the next scenarios.
+    with open(settings, "w") as f:
+        f.write(before)
+
+
+def quarter_turns(flat, raw):
+    """Which quarter turn of `flat` (W×H) `raw` (H×W) is, on a grid of
+    points: "cw", "ccw" or None, with the share of points that agree."""
+    if (raw.w, raw.h) != (flat.h, flat.w):
+        return None, 0.0
+    points = [(x, y) for x in range(7, flat.w, 61) for y in range(7, flat.h, 53)]
+    turns = {"cw": lambda x, y: (flat.h - 1 - y, x), "ccw": lambda x, y: (y, flat.w - 1 - x)}
+    best = (None, 0.0)
+    for name, at in turns.items():
+        agree = sum(1 for (x, y) in points if all(abs(a - b) <= 8 for a, b in zip(flat.px(x, y), raw.px(*at(x, y)))))
+        share = agree / len(points)
+        if share > best[1]:
+            best = (name, share)
+    return best
+
+
+def same(a, b):
+    """The share of grid points where two pictures of one size agree."""
+    points = a.grid(41)
+    return sum(1 for (x, y) in points if all(abs(p - q) <= 8 for p, q in zip(a.px(x, y), b.px(x, y)))) / len(points)
+
+
+def turned():
+    print("a panel turned in its case shows the desktop upright; --transform turns it and keeps it (#1629)")
+    settings = os.path.join(CONF, "config", "nova", "settings.json")
+    with open(settings) as f:
+        before = f.read()
+    flat = Run("flat", outputs="1280x800@1")
+    a = flat.shot(LEFT, "flat.png")
+    code, out = flat.run(CTL, "output-set", LEFT, "--transform", "90")
+    o = flat.outputs()[LEFT]
+    check(code == 0 and (o["width"], o["height"], o["transform"]) == (800, 1280, "90"), "output-set --transform 90: %s %s" % (out.strip(), (o["width"], o["height"], o["transform"])))
+    kept = kept_outputs(settings, lambda outputs: outputs.get("NovaOS Headless 1", {}).get("transform") == "90", flat.comp)
+    check(kept.get("NovaOS Headless 1", {}).get("transform") == "90", "kept in settings.json: %s" % kept)
+    code, out = flat.run(CTL, "output-set", LEFT, "--transform", "sideways")
+    check(code != 0 and "transform" in out, "a turn it does not know is refused: %s" % out.strip())
+    flat.run(CTL, "output-set", LEFT, "--transform", "normal")
+    check(flat.outputs()[LEFT]["width"] == 1280, "and back upright")
+    flat.finish()
+    with open(settings, "w") as f:
+        f.write(before)
+
+    run = Run("turned", outputs="1280x800@1/270")
+    o = run.outputs()[LEFT]
+    check((o["width"], o["height"], o["transform"]) == (1280, 800, "270"), "a portrait 800×1280 panel turned 270 is a 1280×800 screen: %s" % ((o["width"], o["height"], o["transform"]),))
+    b = run.shot(LEFT, "turned.png")
+    if a is not None and b is not None:
+        share = same(a, b) if (a.w, a.h) == (b.w, b.h) else 0.0
+        # The top bar's clock may tick between the two runs.
+        check(share >= 0.97, "its screenshot is the upright screen's: %dx%d, %.1f%% alike" % (b.w, b.h, share * 100))
+    code, out = run.run(CTL, "scanout", run.path("turned-own.png"), "--output", LEFT)
+    raw = Png(run.path("turned-own.png")) if code == 0 else None
+    if a is not None and raw is not None:
+        way, share = quarter_turns(a, raw)
+        # 270 is the kernel's "Right Side Up": the panel's right edge is up in its case, so the
+        # screen's top row is the panel's rightmost column (the picture turned a quarter clockwise).
+        check(way == "cw" and share >= 0.97, "the panel's own pixels are the screen turned a quarter: %dx%d, %s %.1f%%" % (raw.w, raw.h, way, share * 100))
+    else:
+        check(False, "the turned panel's frame read back: %s" % out.strip())
+    # The pointer goes where it is led: a click on the left window's middle focuses it, not the right one in front.
+    first, second = run.foot(), run.foot()
+    if first is None or second is None:
+        check(False, "two windows opened on the turned screen")
+    else:
+        run.ipc({"op": "set_frame", "id": first["id"], "frame": {"x": 40, "y": 80, "w": 480, "h": 360}})
+        run.ipc({"op": "set_frame", "id": second["id"], "frame": {"x": 700, "y": 80, "w": 480, "h": 360}})
+        run.ipc({"op": "focus", "id": second["id"]})
+        run.settle()
+        run.ipc({"op": "pointer", "x": 280, "y": 260, "click": True})
+        run.settle()
+        focused = [w["id"] for w in run.windows() if w.get("focused")]
+        check(focused == [first["id"]], "a click at 280,260 focuses the window there: %s, it is %s" % (focused, first["id"]))
+    run.finish()
+
+
+def main():
+    for path in (COMP, CTL, SHELL):
+        if not os.access(path, os.X_OK):
+            raise SystemExit("%s is not built: cargo build --release -p nova-comp -p nova-ctl --examples" % path)
+    two_monitors()
+    locked()
+    hotplug()
+    modes()
+    scales()
+    turned()
+    # Runs that ended locked leave their lock marks behind (lock/mark.rs).
+    for mark in glob.glob(os.path.join(RUNTIME, "nova", "comp-wayland-outcheck-%d-*.locked" % os.getpid())):
+        os.remove(mark)
+    print("screenshots and logs in", OUT)
+    if failures:
+        print("%d check(s) failed" % len(failures))
+        sys.exit(1)
+    print("all checks passed")
+
+
+main()

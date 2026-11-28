@@ -1,0 +1,4 @@
+# Checks that read a motion's frames (nova-comp --frames) with the motion on the wall clock
+# (scripts/hygiene.d/frames_clock.py, #1151): pass by_frames=True to Desk instead.
+# The numbers only go down (scripts/check-hygiene, rule 9; scripts/hygiene.d/frames_clock.py).
+scripts/check-settings-blink 1

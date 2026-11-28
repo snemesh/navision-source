@@ -1,0 +1,63 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Bluetooth headphones as on a Mac: when they connect they become the output
+# and the microphone at once, and when they go, what was chosen before
+# comes back.
+#
+# The first half is PipeWire's own module-switch-on-connect (pipewire-pulse):
+# it sets the configured default to a node that appears. Only Bluetooth's
+# (BLUETOOTH_ONLY): the module takes any node that appears for a device
+# connected, and WirePlumber makes every sound card's nodes anew when it
+# starts — with USB cards allowed, a restart of WirePlumber chose the
+# microphone's USB headphone jack over the speakers (13.11). Virtual nodes
+# (the Помощник's echo canceller) are skipped by the module itself. The second half is WirePlumber's: it remembers
+# the defaults chosen before (~/.local/state/wireplumber/default-nodes) and
+# falls back to them when a device goes — the latest chosen first, which
+# WirePlumber 0.5.13 gets wrong, as it does a headset's microphone behind
+# the Помощник's echo canceller: scripts/nova-wireplumber-fixes brings its
+# 0.5 branch's fixes.
+#
+# A Bluetooth headset's microphone is chosen too: while something records
+# from it, WirePlumber switches the headset to its headset profile (HFP,
+# 16 kHz), as macOS does, and back to A2DP when the recording ends.
+#
+# nova-session runs this before it starts the sound services. pipewire-pulse
+# and WirePlumber read their files only when they start, so a running one
+# that has not read them yet is restarted once, here, at the start of the
+# session — before the desktop's programs connect. The files stay yours
+# once you change their first line.
+set -u
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}"
+FILE="$CONF/pipewire/pipewire-pulse.conf.d/90-novaos-switch-on-connect.conf"
+MARK='# NovaOS writes this file at every start (scripts/nova-sound-policy); change this line to keep your own.'
+
+# The module's blocklist is a POSIX extended regex over node.name, with no
+# «not»: it lists every name that does not start with «bluez_».
+BLUETOOTH_ONLY='^([^b]|b[^l]|bl[^u]|blu[^e]|blue[^z]|bluez[^_])'
+want=$(printf '%s\n' "$MARK" \
+    '# Bluetooth headphones that connect become the output and the microphone (scripts/nova-sound-policy).' \
+    'pulse.cmd = [' \
+    "    { cmd = \"load-module\" args = \"module-switch-on-connect blocklist=$BLUETOOTH_ONLY\" flags = [ \"nofail\" ] }" \
+    ']')
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+restart=
+[ "${1:-}" != --no-restart ] || restart=no
+
+# Restart a running user service that has not read its new files yet.
+reread() {
+    [ -z "$restart" ] || return 0
+    if systemctl --user is-active --quiet "$1" 2>/dev/null; then
+        systemctl --user try-restart "$1" || echo "NovaOS: $1 did not restart; $2 from the next login" >&2
+    fi
+}
+
+if [ ! -e "$FILE" ] || { [ "$(head -n 1 "$FILE")" = "$MARK" ] && [ "$(cat "$FILE")" != "$want" ]; }; then
+    mkdir -p "$(dirname "$FILE")"
+    printf '%s\n' "$want" >"$FILE.new" && mv "$FILE.new" "$FILE"
+    reread pipewire-pulse.service "new sound devices are chosen"
+fi
+if command -v python3 >/dev/null 2>&1 && "$ROOT/scripts/nova-wireplumber-fixes" | grep -qx changed; then
+    reread wireplumber.service "WirePlumber's fixes work"
+fi

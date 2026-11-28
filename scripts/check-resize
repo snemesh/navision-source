@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that windows are resized from their edges, under a resize arrow,
+against a headless NovaOS.
+
+A window that draws its own frame (Chromium, Electron, GTK) is resized
+from a margin of its own shadow, as Claude Desktop is: it names the edge's
+cursor (wp_cursor_shape_v1) and asks to be resized on a press
+(`xdg_toplevel.resize`). The test client of
+`crates/nova-comp/examples/pointer_client.rs` does that with
+`--resize-border`. NovaOS must draw the named cursor as a resize arrow,
+resize the window while the button is held, and leave that margin to the
+client even over the title bar of a window below. A window with NovaOS's
+frame (`--server-frame`) is resized from NovaOS's resize band, under the
+same arrow.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example pointer_client
+    scripts/check-resize [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL and POINTER_CLIENT name them. Needs a GPU render node.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_png import Png  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+CLIENT = os.environ.get("POINTER_CLIENT") or os.path.join(TARGET, "release", "examples", "pointer_client")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-resize-")
+os.makedirs(OUT, exist_ok=True)
+SIZE = (1920, 1080)
+SCALE = 2
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Desktop:
+    """A headless NovaOS of its own (the desktop on the monitor is never touched)."""
+
+    def __init__(self):
+        self.socket = "wayland-resizecheck-%d" % os.getpid()
+        conf = tempfile.mkdtemp(prefix="check-resize-conf-")
+        os.makedirs(os.path.join(conf, "config", "nova"))
+        os.makedirs(os.path.join(conf, "state"))
+        with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+            f.write('{"theme": "light"}')
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(name, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+        self.log = open(os.path.join(OUT, "nova-comp.log"), "w")
+        args = [COMP, "--backend", "headless", "--size", "%dx%d" % SIZE, "--scale", str(SCALE)]
+        self.comp = subprocess.Popen(args, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RUNTIME, self.socket)
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        self.clients = []
+
+    def client(self, name, *args):
+        out = open(os.path.join(OUT, name + ".out"), "w+")
+        p = subprocess.Popen([CLIENT, "--title", name, *args], env=self.env, stdout=out, stderr=subprocess.STDOUT)
+        self.clients.append(p)
+        return out
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *map(str, args)], env=self.env, capture_output=True, text=True)
+
+    def window(self, title):
+        # Right after start the Wayland socket is there before the control
+        # socket answers: no answer yet is no window yet.
+        try:
+            windows = json.loads(self.ctl("windows", "--json").stdout)
+        except json.JSONDecodeError:
+            return None
+        for w in windows:
+            if w["title"] == title:
+                return w
+        return None
+
+    def frame(self, title):
+        f = self.window(title)["frame"]
+        return tuple(round(f[k]) for k in ("x", "y", "w", "h"))
+
+    def wait_window(self, title):
+        until = time.time() + 10
+        while time.time() < until:
+            w = self.window(title)
+            if w:
+                return w
+            time.sleep(0.1)
+        raise SystemExit("%s never showed a window" % title)
+
+    def place(self, title, x, y, w, h):
+        self.ctl("move", self.window(title)["id"], x, y, w, h)
+        time.sleep(0.6)
+
+    def point(self, x, y, *button):
+        self.ctl("pointer", x, y, *button)
+
+    def drag(self, start, end, steps=4):
+        """Press at `start`, move to `end` with the button held, let go."""
+        self.point(*start)
+        time.sleep(0.3)
+        self.point(*start, "--press")
+        # The client hears the press and asks to be resized.
+        time.sleep(0.4)
+        for i in range(1, steps + 1):
+            self.point(start[0] + (end[0] - start[0]) * i / steps, start[1] + (end[1] - start[1]) * i / steps)
+            time.sleep(0.12)
+        self.point(*end, "--release")
+        time.sleep(0.6)
+
+    def resize_arrow_at(self, x, y, name):
+        """Whether the pointer resting at (x, y) is drawn as a resize arrow:
+        the arrow points from its hotspot down and right, every resize
+        arrow also reaches up and left of it."""
+        region = "%d,%d,24,24" % (x - 12, y - 12)
+        bare, drawn = os.path.join(OUT, name + ".png"), os.path.join(OUT, name + "-cursor.png")
+        self.ctl("screenshot", bare, "--region", region)
+        self.ctl("screenshot", drawn, "--region", region, "--cursor")
+        a, b = Png(bare), Png(drawn)
+        half = 12 * SCALE - 2 * SCALE
+        changed = sum(1 for y in range(half) for x in range(half) if max(abs(p - q) for p, q in zip(a.rgba(x, y), b.rgba(x, y))) > 24)
+        return changed > 10
+
+    def close(self):
+        for p in self.clients:
+            p.terminate()
+        self.comp.terminate()
+        self.comp.wait()
+
+
+def lines(out, kind):
+    """The client's lines of a kind so far, their words after it."""
+    out.flush()
+    with open(out.name) as f:
+        return [l.split()[1:] for l in f.read().splitlines() if l.split()[:1] == [kind]]
+
+
+def cursor(out):
+    named = lines(out, "cursor")
+    return named[-1][0] if named else None
+
+
+def main():
+    d = Desktop()
+    try:
+        print("a window that draws its own frame and is resized from 10 px of its 16 px shadow")
+        own = d.client("own", "--shadow", "16", "--resize-border", "10")
+        d.wait_window("own")
+        d.place("own", 400, 200, 600, 400)
+        d.point(700, 400)
+        time.sleep(0.4)
+        check(cursor(own) == "default", "inside it names the plain cursor: %s" % cursor(own))
+        check(not d.resize_arrow_at(700, 400, "own-inside"), "and NovaOS draws the arrow")
+        d.point(1005, 605)
+        time.sleep(0.4)
+        check(cursor(own) == "se_resize", "past its bottom right corner it names se_resize: %s" % cursor(own))
+        check(d.resize_arrow_at(1005, 605, "own-corner"), "and NovaOS draws a resize arrow")
+        d.drag((1005, 605), (1105, 665))
+        check(lines(own, "resize")[-1:] == [["BottomRight"]], "a press there asks to be resized: %s" % lines(own, "resize")[-1:])
+        check(d.frame("own") == (400, 200, 700, 460), "dragging it grows the window: %s" % (d.frame("own"),))
+        d.drag((395, 400), (345, 400))
+        check(d.frame("own") == (350, 200, 750, 460), "its left edge moves, the right one stays: %s" % (d.frame("own"),))
+
+        print("its bottom edge over the title bar of a window with NovaOS's frame")
+        framed = d.client("framed", "--server-frame", "--size", "600x260")
+        d.wait_window("framed")
+        d.place("framed", 400, 662, 600, 300)
+        d.ctl("focus", d.window("own")["id"])
+        time.sleep(0.5)
+        d.point(700, 650)
+        time.sleep(0.3)
+        d.point(700, 665)
+        time.sleep(0.4)
+        check(cursor(own) == "s_resize", "the edge is the top window's: %s" % cursor(own))
+        check(d.resize_arrow_at(700, 665, "own-over-title"), "under a resize arrow")
+        d.drag((700, 665), (700, 705))
+        check(d.frame("own") == (350, 200, 750, 500), "dragging it resizes the top window: %s" % (d.frame("own"),))
+        check(d.frame("framed") == (400, 662, 600, 300), "the one below stays put: %s" % (d.frame("framed"),))
+
+        print("a window with NovaOS's frame, from NovaOS's resize band")
+        d.ctl("focus", d.window("framed")["id"])
+        time.sleep(0.5)
+        d.point(1003, 965)
+        time.sleep(0.4)
+        check(d.resize_arrow_at(1003, 965, "framed-corner"), "its corner shows a resize arrow")
+        d.drag((1003, 965), (1053, 975))
+        check(d.frame("framed") == (400, 662, 650, 310), "dragging it grows the window: %s" % (d.frame("framed"),))
+        d.point(700, 800)
+        time.sleep(0.4)
+        check(not d.resize_arrow_at(700, 800, "framed-inside"), "inside it the arrow is back")
+
+        print("a window that cannot be drawn under 500×300 (xdg_toplevel.set_min_size)")
+        small = d.client("small", "--shadow", "16", "--resize-border", "10", "--min-size", "500x300")
+        d.wait_window("small")
+        d.place("small", 1100, 200, 600, 400)
+        check(d.frame("small") == (1100, 200, 600, 400), "it takes a frame above its minimum: %s" % (d.frame("small"),))
+        d.drag((1705, 605), (1505, 455))
+        check(d.frame("small") == (1100, 200, 500, 300), "dragging its corner in stops at the minimum: %s" % (d.frame("small"),))
+        d.place("small", 1500, 200, 300, 200)
+        check(d.frame("small") == (1408, 200, 500, 300), "a frame set smaller (nova-ctl move) is its minimum, inside the work area: %s" % (d.frame("small"),))
+        check(lines(small, "configure")[-1:] == [["500", "300"]], "and the client is told so: %s" % lines(small, "configure")[-1:])
+    finally:
+        d.close()
+    print("client output, pictures and the log in %s" % OUT)
+    if failures:
+        print("%d check(s) failed" % len(failures))
+        sys.exit(1)
+    print("all checks passed")
+
+
+main()

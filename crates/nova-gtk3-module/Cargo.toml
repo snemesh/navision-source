@@ -1,0 +1,15 @@
+[package]
+name = "nova-gtk3-module"
+description = "A GTK 3 module that lays GTK's message dialogs and the keyring's password prompt out as NovaOS's own"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

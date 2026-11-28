@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that what the user says while the agent thinks or writes shows in
+the composer's talk line at once and reaches the chat once, after the
+agent's words (#1699), on a headless NovaOS of the check's own: the real
+compositor, voice path, Помощник window and agent service, with nothing
+real behind them — `nova-voxd --fake` (a silent voice, a microphone that
+says the lines this check writes, `NOVA_FAKE_SAY`, `interim:` for words
+still being heard) and `scripts/fake-codex-slow` (each turn thinks, then
+writes, for seconds). No network, no microphone, no subscription.
+
+- the user's first phrase starts a turn; while the agent thinks, words
+  being heard show in the line (the window's log), and the screen is taken;
+- the phrase said then shows in the line as accepted while it waits in
+  the secretary's queue (screen);
+- a second phrase near the turn's end, while the agent writes, the same;
+- each follow-up starts a turn after the preceding answer, in order, and
+  the line lets each go when it lands. Each reaches the stand-in once.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-voxd -p nova-brain-app -p nova-mcp -p nova-agentd
+    scripts/check-talk-heard [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/). Needs a GPU render
+node. Exit 0 passed, 1 failed.
+"""
+
+import json
+import os
+import re
+import shutil
+import socket
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from check_agent_env import agent_env, fixture_path  # noqa: E402
+from headless_desk import RELEASE, Checks, Desk, need, own_session_bus, wait_for  # noqa: E402
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+VOXD = os.path.join(RELEASE, "nova-voxd")
+AGENTD = os.path.join(RELEASE, "nova-agentd")
+BRAIN = os.path.join(RELEASE, "nova-brain")
+# Each turn of the stand-in thinks this long, then writes this long (s):
+# room to say two phrases into it and look at the screen between.
+THINK, WRITE = "30", "20"
+# The second follow-up waits for the remains of the first turn and all of the next.
+QUEUE_WAIT = 2 * (float(THINK) + float(WRITE))
+# ⌘⇧R pressed while the window still opens its chat does nothing: again
+# after this long without the microphone, this many times at most.
+TALK_WAIT = 10
+TALK_TRIES = 3
+
+c = Checks()
+
+
+def ask(path, req):
+    """One request on a connection of its own: its first answer."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(30)
+    s.connect(path)
+    s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode())
+    buf = b""
+    while b"\n" not in buf:
+        chunk = s.recv(1 << 16)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    return json.loads(buf.split(b"\n", 1)[0] or b"{}")
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-talk-heard-")
+    for path, what in ((VOXD, "nova-voxd"), (AGENTD, "nova-agentd"), (BRAIN, "nova-brain")):
+        need(path, what)
+    own_session_bus()
+    work = tempfile.mkdtemp(prefix="talk-heard-")
+    fake = os.path.join(work, "nova-voxd")
+    with open(fake, "w") as f:
+        f.write("#!/bin/sh\nexec %s --fake \"$@\"\n" % VOXD)
+    os.chmod(fake, 0o755)
+    bin_dir = os.path.join(work, "bin")
+    os.makedirs(bin_dir)
+    shutil.copy(os.path.join(SCRIPTS, "fake-codex-slow"), os.path.join(bin_dir, "codex"))
+    said = os.path.join(work, "said.txt")
+    open(said, "w").close()
+    os.makedirs(out, exist_ok=True)
+    codex_log = os.path.join(out, "fake-codex.log")
+    open(codex_log, "w").close()
+
+    def say(line):
+        with open(said, "a") as f:
+            f.write(line + "\n")
+
+    settings = {"theme": "light", "dust": False, "motion": False, "speech": {"engine": "soniox", "voice": "Kirill", "agents": False}}
+    # The dispatcher is shown, but the microphone talks to its secretary.
+    settings["role_models"] = {"agents": {"voice": {"agent": {"provider": "codex"}}}, "queue_follow": True}
+    env = {"PATH": fixture_path(bin_dir), "NOVA_VOXD": fake, "NOVA_FAKE_KEYS": "soniox", "NOVA_FAKE_SAY": said}
+    with Desk("talkheard", out, settings=settings, env=env) as d:
+        control = os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket)
+        sock = os.path.join(d.runtime, "nova", "agent.sock")
+        with open(os.path.join(d.config, "nova", "agents.json"), "w") as f:
+            json.dump({"github": "off", "agents": []}, f)
+        # Talk used before: no first-use hint over the line looked at.
+        with open(os.path.join(d.config, "nova", "talk.json"), "w") as f:
+            json.dump({"hint_seen": True}, f)
+        agentd = d.spawn([AGENTD, "--socket", sock, "--state", os.path.join(d.home, "state", "agents")], log="agentd.log", env=agent_env({
+            "NOVA_AGENT_CAGE": "0", "FAKE_CODEX_LOG": codex_log,
+            "FAKE_CODEX_THINK": THINK, "FAKE_CODEX_WRITE": WRITE}, d.home, bin_dir))
+        c.check(wait_for(lambda: os.path.exists(sock), alive=lambda: agentd.poll() is None), "the agent service of the check listens")
+        made = ask(sock, {"op": "dispatcher", "provider": "codex", "autonomy": "auto"})
+        did = made.get("id")
+        c.check(did is not None, "a dispatcher on the slow stand-in Codex (%s)" % made)
+        d.spawn([BRAIN, "--session", str(did)], log="nova-brain.log", env={"NOVA_AGENT_SOCKET": sock})
+
+        voice = ask(sock, {"op": "companion", "of": did}).get("id")
+        c.check(voice is not None, "the dispatcher has a voice on the stand-in Codex")
+
+        def journal():
+            reader = socket.socket(socket.AF_UNIX)
+            reader.settimeout(30)
+            reader.connect(sock)
+            reader.sendall(json.dumps({"op": "attach", "id": voice, "after": 0}).encode() + b"\n")
+            items, buf = [], b""
+            while True:
+                while b"\n" not in buf:
+                    chunk = reader.recv(1 << 20)
+                    if not chunk:
+                        return items
+                    buf += chunk
+                for line in buf.split(b"\n")[:-1]:
+                    m = json.loads(line)
+                    if m.get("kind") not in ("entry", "replay"):
+                        reader.close()
+                        return items
+                    items.extend(e["item"] for e in ([m["entry"]] if "entry" in m else m.get("entries", [])))
+                buf = buf.rsplit(b"\n", 1)[1]
+
+        def kinds():
+            """The journal as its kinds of entry in order, the user's with their words."""
+            seq = []
+            for i in journal():
+                kind = i.get("type") == "user" and "user:" + i.get("text", "") or (i.get("event") or {}).get("type") or i.get("type")
+                if not seq or seq[-1] != kind or kind.startswith("user:"):
+                    seq.append(kind)
+            return seq
+
+        def status():
+            return ask(control, {"op": "speech_status"})
+
+        def log():
+            with open(os.path.join(out, "nova-brain.log")) as f:
+                return re.sub(r"\x1b\[[0-9;]*m", "", f.read())
+
+        def queued():
+            sessions = ask(sock, {"op": "list"}).get("sessions", [])
+            return [message["text"] for session in sessions if session["id"] == voice for message in session.get("queued", [])]
+
+        def delivered(text):
+            with open(codex_log) as f:
+                return sum(text in json.dumps(json.loads(line)["params"]["input"], ensure_ascii=False)
+                           for line in f if '"turn/start"' in line)
+
+        def brain():
+            return d.window(lambda w: "nova-brain" in json.dumps(w))
+
+        c.check(wait_for(lambda: "nova-brain" in json.dumps(d.windows()), alive=d.alive), "the Помощник window opens")
+        c.check(wait_for(lambda: d.window(lambda w: "nova-brain" in json.dumps(w) and w.get("focused")), alive=d.alive), "the window has the keyboard")
+        for _ in range(TALK_TRIES):
+            d.keys("super+shift+r")
+            if wait_for(lambda: status().get("listening") in ("on", "starting"), TALK_WAIT, alive=d.alive):
+                break
+        c.check(wait_for(lambda: status().get("listening") == "on", alive=d.alive), "⌘⇧R: talk is on, the microphone listens")
+
+        # 1. The first phrase starts a turn; the agent thinks.
+        say("Проверь, почему падает сборка.")
+        c.check(wait_for(lambda: "thinking" in kinds(), alive=d.alive), "the agent thinks (%s)" % kinds())
+        # 2. Words heard while it thinks show in the line at once.
+        say("interim:а если там тот же тест| что вчера")
+        c.check(wait_for(lambda: "talk: the line shows words heard" in log(), alive=d.alive), "the words being heard show in the line")
+        d.settle()
+        c.check(d.shot("1-hearing", "--window", str(brain()["id"])) is not None, "the screen while hearing")
+        # 3. The phrase said is accepted in the line and waits in the queue.
+        first = "А если там тот же тест, что вчера падал?"
+        say(first)
+        c.check(wait_for(lambda: "the line shows a phrase said until the chat has it" in log(), alive=d.alive), "the phrase said shows as accepted")
+        c.check("user:" + first not in kinds(), "the chat does not have it yet: the agent still thinks (%s)" % kinds())
+        c.check(wait_for(lambda: queued() == [first], alive=d.alive), "the first follow-up waits in the queue")
+        d.settle()
+        c.check(d.shot("2-accepted", "--window", str(brain()["id"])) is not None, "the screen with the phrase accepted")
+        # 4. A second phrase while the agent writes, near its turn's end.
+        c.check(wait_for(lambda: "text" in kinds(), 60, alive=d.alive), "the agent writes its answer")
+        second = "И посмотри заодно поезд."
+        say(second)
+        c.check(wait_for(lambda: queued() == [first, second], alive=d.alive), "the second follow-up waits behind the first")
+        c.check("user:" + second not in kinds(), "the chat does not have it yet: the agent still writes (%s)" % kinds())
+        d.settle()
+        c.check(d.shot("3-second", "--window", str(brain()["id"])) is not None, "the screen with the second phrase")
+        # 5. The words end: both land after them, in order, each once; the line lets them go.
+        c.check(wait_for(lambda: "user:" + second in kinds(), QUEUE_WAIT, alive=d.alive), "the phrases are in the chat after the answer")
+        k = kinds()
+        users = [x for x in k if x.startswith("user:")]
+        c.check(users == ["user:Проверь, почему падает сборка.", "user:" + first, "user:" + second], "each phrase once, in order (%s)" % users)
+        # Each starts its own turn after the previous answer has completed.
+        for previous, phrase in zip(users, users[1:]):
+            between = k[k.index(previous):k.index(phrase)]
+            c.check(between.count("thinking") == between.count("text") == between.count("turn_finished") == 1,
+                    "one complete answer before %s (%s)" % (phrase, between))
+        # Queued while the agent works (`queue_follow`), a phrase leaves the line once the chat's queue shows it (#1721).
+        let_go = lambda: log().count("talk: a phrase said is in the chat now") + log().count("talk: a phrase said is in the chat's queue now")
+        c.check(wait_for(lambda: let_go() == 3, alive=d.alive), "the line let each of the three go when the chat showed it, once (%d)" % let_go())
+        d.settle()
+        c.check(d.shot("4-landed", "--window", str(brain()["id"])) is not None, "the screen after: the phrases in the chat, the line as before")
+        c.check(wait_for(lambda: delivered(first) == delivered(second) == 1, alive=d.alive), "each follow-up reached Codex once")
+    shutil.rmtree(work, ignore_errors=True)
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""«Мониторинг»'s widgets on the desktop (`nova-monitor --widgets`, docs/MONITOR.md).
+
+On a headless NovaOS of its own (1920×1080, light) with two widgets saved
+in monitor-widgets.json:
+- they show on the desktop, and NovaOS's wallpaper is still drawn around
+  them: a layer surface over the whole output that takes the pointer only
+  on its widgets is no wallpaper (`nova-comp` `frame/layer_cover.rs`);
+- the gallery (`--gallery`, as «Виджеты» of the window opens it) adds a
+  widget and its × takes one away, both written to monitor-widgets.json;
+  «Готово» closes it;
+- they read while shown, and under a window that covers them (its title
+  bar too) the process does nothing at all: no frame callbacks, no reads;
+- with none saved, `nova-monitor --widgets` ends at once.
+Snapshots go to OUT_DIR.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-monitor-app
+    scripts/check-widgets [OUT_DIR]
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1); never touches the
+desktop on the monitor.
+"""
+
+import json
+import os
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, UI_WAIT, Checks, Desk, need, proc_cpu_ticks, wait_for  # noqa: E402
+
+APP = os.path.join(RELEASE, "nova-monitor")
+SIZE = (1920, 1080)
+SETTINGS = {"theme": "light", "dust": False, "motion": False}
+# Where the widgets go (cells.rs: nine cells of 180 and gaps of 16 centred
+# across 1920, from 86; rows from TOP 72). Saved a little off the grid, as
+# before it: they are put on it.
+GRID_X = 86
+SAVED = {"widgets": [{"kind": "cpu", "size": "S", "x": 80, "y": 72}, {"kind": "journal", "size": "M", "x": 96, "y": 264}]}
+CPU_RING = (GRID_X + 90, 162)
+# The gallery (panels.rs): two columns of 308 at the right edge (662 wide
+# in all on 1920), its rows 62 apart from about 104 below its top; Графика
+# is the second of the first column; «Готово» at its top right.
+GALLERY_ROW = lambda k: (1398, 72 + 104 + 27 + k * 62)  # noqa: E731
+DONE = (1830, 105)
+# Its glass at the grip on top (1226 + 331, 72 + 9), dragged to the left edge
+# (kept on the output: its left at SIDE 32), and «Готово» moved with it.
+GRIP = (1557, 81)
+SLID = 32
+DONE_SLID = (DONE[0] - (1226 - SLID), DONE[1])
+# Then nudged right so its left edge (95) falls between «Журнал»'s left (86)
+# and its × (78…102).
+NUDGE = 63
+# Where the wallpaper shows and no widget is.
+BARE = (1300, 600)
+# How long the process is watched, s: several of its once-a-second reads.
+WATCH = 6.0
+# How long the widgets get to go quiet under the window, s.
+SETTLE = 5.0
+# Ticks (10 ms) of a process that does nothing: a stray event's. Drawing
+# once a second costs ~50 in WATCH on llvmpipe; reading once a second with
+# nothing new to draw (what nova-app did before frames that change nothing
+# waited for the callback too) 2-3.
+IDLE_TICKS = 1
+
+
+def layout(d):
+    try:
+        with open(os.path.join(d.config, "nova", "monitor-widgets.json")) as f:
+            return [w["kind"] for w in json.load(f).get("widgets", [])]
+    except (OSError, ValueError):
+        return None
+
+
+def saved(d):
+    try:
+        with open(os.path.join(d.config, "nova", "monitor-widgets.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def pixel(png, at):
+    return png.rgba(*at)[:3] if png else (0, 0, 0)
+
+
+def differs(a, b):
+    return sum(abs(x - y) for x, y in zip(a, b)) > 30
+
+
+def ticks(pid, secs):
+    first = proc_cpu_ticks(pid)
+    time.sleep(secs)
+    return proc_cpu_ticks(pid) - first
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="widgets-")
+    need(APP, "nova-monitor")
+    checks = Checks()
+    with Desk("wid", out, size=SIZE, settings=dict(SETTINGS)) as d:
+        os.makedirs(os.path.join(d.config, "nova"), exist_ok=True)
+        with open(os.path.join(d.config, "nova", "monitor-widgets.json"), "w") as f:
+            json.dump(SAVED, f)
+        d.settle()
+        before = d.shot("before")
+        widgets = d.spawn([APP, "--widgets"], log="widgets.log")
+        shown = wait_for(lambda: differs(pixel(d.shot("shown"), CPU_RING), pixel(before, CPU_RING)) or None, limit=UI_WAIT)
+        checks.check(shown is not None, "the widgets show on the desktop")
+        png = d.shot("shown")
+        bare = pixel(png, BARE)
+        checks.check(sum(bare) > 3 * 90 and not differs(bare, pixel(before, BARE)), "the wallpaper is drawn around them (%s)" % (bare,))
+        checks.check(ticks(widgets.pid, WATCH) > 0, "shown, they read")
+
+        d.spawn([APP, "--widgets", "--gallery"], log="gallery.log")
+        time.sleep(2)
+        d.settle()
+        d.shot("gallery")
+        d.click(*GALLERY_ROW(1))
+        checks.check(wait_for(lambda: "gpu" in (layout(d) or []) or None) is not None, "the gallery adds Графика")
+        checks.check([(w["x"], w["y"]) for w in saved(d).get("widgets", [])][:2] == [(GRID_X, 72), (GRID_X, 268)], "a layout off the grid is put on it (%s)" % saved(d).get("widgets"))
+        d.click(GRID_X + 4, 72 + 4)
+        checks.check(wait_for(lambda: "cpu" not in (layout(d) or ["cpu"]) or None) is not None, "the × takes Процессор away")
+        # Out of the way: dragged by its glass to the left, the gallery
+        # stays there, and what it adds lands clear of it.
+        d.ctl("pointer", *GRIP, "--press")
+        for x in range(GRIP[0], GRIP[0] - 1400, -100):
+            d.ctl("pointer", x, GRIP[1])
+            time.sleep(0.05)
+        d.ctl("pointer", GRIP[0] - 1400, GRIP[1], "--release")
+        moved = wait_for(lambda: (saved(d).get("gallery_x") == SLID) or None)
+        checks.check(moved is not None, "the gallery drags to the left edge and stays (gallery_x %s)" % saved(d).get("gallery_x"))
+        time.sleep(0.5)
+        d.settle()
+        d.shot("gallery-left")
+        d.click(SLID + (GALLERY_ROW(3)[0] - 1226), GALLERY_ROW(3)[1])
+        added = wait_for(lambda: next((w for w in saved(d).get("widgets", []) if w["kind"] == "memory"), None))
+        clear = added is not None and added["x"] >= SLID + 662 + 16
+        checks.check(clear, "what it adds there lands clear of it (%s)" % (added,))
+        # A little right again, its edge between «Журнал»'s corner and its
+        # ×: the × does not show past the gallery's edge, nor take a click.
+        left = (GRIP[0] - (1226 - SLID), GRIP[1])
+        d.ctl("pointer", *left, "--press")
+        d.ctl("pointer", left[0] + 30, left[1])
+        d.ctl("pointer", left[0] + NUDGE, left[1], "--release")
+        checks.check(wait_for(lambda: (saved(d).get("gallery_x") == SLID + NUDGE) or None) is not None, "the gallery nudged to %s" % (SLID + NUDGE))
+        d.click(GRID_X - 2, 268 + 4)
+        time.sleep(0.5)
+        checks.check("journal" in (layout(d) or []), "a widget under the gallery keeps its × hidden (%s)" % layout(d))
+        d.click(DONE_SLID[0] + NUDGE, DONE_SLID[1])
+        time.sleep(1)
+        d.settle()
+        d.shot("arranged")
+
+        d.spawn([APP], log="monitor.log")
+        checks.check(d.wait_window(lambda w: w.get("app_id") == "nova-monitor") is not None, "«Мониторинг» opens over them")
+        # The window's first frames, and the widgets' last events: the
+        # pointer leaving, their last timer (it is not set again after a
+        # second without a frame).
+        time.sleep(SETTLE)
+        d.settle()
+        d.shot("covered")
+        under = ticks(widgets.pid, WATCH)
+        checks.check(under <= IDLE_TICKS, "covered by a window, they do nothing (%d ticks in %.0f s)" % (under, WATCH))
+        checks.check(widgets.poll() is None, "and keep running")
+
+    # Its own folder: the logs of the first one stay.
+    with Desk("wie", os.path.join(out, "none"), size=SIZE, settings=dict(SETTINGS)) as d:
+        p = d.spawn([APP, "--widgets"], log="empty.log")
+        ended = wait_for(lambda: p.poll() is not None or None, limit=UI_WAIT)
+        checks.check(ended is not None and p.returncode == 0, "none saved: the process ends at once")
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

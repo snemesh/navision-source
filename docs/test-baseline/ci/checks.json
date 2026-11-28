@@ -1,0 +1,820 @@
+{
+ "checks": {
+  "check-a11y": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-accounts": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-accounts-brain": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-aec": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agent-desk": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agent-events": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agent-input": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agent-notices": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agent-skills": {
+   "status": "skip",
+   "why": "SKIP: claude and codex not on PATH; this check runs the real CLIs only, no simulated pass"
+  },
+  "check-agent-ssh": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agentd-autopilot": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agentd-board": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agentd-decisions": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agentd-drain": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agentd-drain-job": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agentd-limit": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agentd-manager": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agentd-pop": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agentd-promises": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agentd-release": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agentd-remote-settings": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agentd-stall": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agentd-stuck-cli": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agentd-voiced": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-agents-update": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-aim-focus": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-allow-bus": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-app-layouts": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-app-look": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-app-resize-redraw": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-app-scale": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-appearance": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-apply": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-apps": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-auto-install": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-autolayout": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-barge-live": {
+   "status": "skip",
+   "why": "skip: no Soniox key in the keyring (a check of the real voice)"
+  },
+  "check-base": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-bluetooth": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-brain-acp": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-brain-clipboard": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-brain-folder": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-brain-forge": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-brain-layout": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-brain-limit": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-brain-links": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-brain-list": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-brain-projects": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-brain-shots": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-brain-task-card": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-brain-tasks": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-brain-terminal": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-brain-text-appearance": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-brain-work": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-bright-widgets": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-browser-window": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-capture": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-claude-account-models": {
+   "status": "skip",
+   "why": "SKIP: Claude Code is not installed on the runner"
+  },
+  "check-codex-dropped": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-command-bar": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-content": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-control-frames": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-delete-chat": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-deps": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-desk-slide": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-dialogs": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-disks": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-dispatch-who": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-dispatcher-project-settings": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-dock": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-dock-icons": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-dock-magnify": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-dock-magnify-motion": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-drag": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-duck-kill": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-editor": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-editor-external-change": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-editor-recovery": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-explicit-sync": {
+   "status": "skip",
+   "why": "SKIP: vkcube is not installed (vulkan-tools)"
+  },
+  "check-files-large": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-foreign-launch": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-foreign-scroll": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-frame-latency": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-full-access-copy": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-gpu-notice": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-gpu-reset": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-gpu-wait": {
+   "status": "skip",
+   "why": "SKIP: two vkms cards with writeback wanted, found ['/dev/dri/card1']: sudo scripts/vkms-pair up"
+  },
+  "check-greetd": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-greeter-install": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-hygiene": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-idle": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-input-latency": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-install": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-ipc-surface": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-keeper": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-key-access": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-key-repeat": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-keyring": {
+   "status": "skip",
+   "why": "SKIP: 0 s in the night of 2026-11-26, written as pass until #2623; the next baseline names what is missing"
+  },
+  "check-keyring-pam": {
+   "status": "skip",
+   "why": "SKIP: NOVA_LOGIN_PASSWORD is not set"
+  },
+  "check-kms": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-launch-card": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-lock": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-lock-grab": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-media": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-minimize": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-monitor-desk": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-motion": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-multi-gpu": {
+   "status": "skip",
+   "why": "SKIP: two vkms cards with writeback wanted, found ['/dev/dri/card1']: sudo scripts/vkms-pair up"
+  },
+  "check-open-blink": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-outputs": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-own-a11y": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-own-bus": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-phone-access": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-phone-activity-compat": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-phone-authority": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-phone-b2-research": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-phone-companion-compat": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-phone-cutoff": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-phone-d1": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-phone-install": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-phone-links-compat": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-phone-manage-compat": {
+   "status": "skip",
+   "why": "SKIP: contract revision 764ef70059b47f1f888d36af0f8186f3da4f6a5a is not in this clone"
+  },
+  "check-phone-media-compat": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-phone-pair-client": {
+   "status": "skip",
+   "why": "SKIP: no iOS repository here (NOVA_PHONE_IOS_REPO)"
+  },
+  "check-phone-relay": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-phone-settings": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-phone-stand": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-phone-store": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-phone-text": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-phone-tls": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-phone-voices-compat": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-picker": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-pointer": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-portals": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-programs-launch": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-project-dispatchers": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-public": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-promote": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-quality": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-reclaim": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-reconnect": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-record": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-releases": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-reload": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-remote": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-remote-app": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-remote-pace": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-reopen": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-resize": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-resize-response": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-restart-later": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-root-refresh": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-root-retire": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-scale-frames": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-scroll": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-segments": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-session-restore": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-session-spare": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-settings-app": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-settings-blink": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-settings-inventory": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-settings-nav": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-settings-socket": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-shell-protocols": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-shot-hover": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-sound-policy": {
+   "status": "skip",
+   "why": "SKIP: 0 s in the night of 2026-11-26, written as pass until #2623; the next baseline names what is missing"
+  },
+  "check-sound-programs": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-sounds": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-speech": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-stand": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-stt-adapter": {
+   "status": "skip",
+   "why": "SKIP: nova-voxd has no scripted recognition engine (NOVA_STT_SCRIPT); NOVA_STT_* names in it: none"
+  },
+  "check-system": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-talk-again": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-talk-aside": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-talk-heard": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-talk-restart": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-talk-service-restart": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-talk-task-words": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-talk-voiced": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-term-links": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-term-size": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-terminal-tabs": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-test-summary": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-test-user": {
+   "status": "skip",
+   "why": "SKIP: no account 'novamac' for the test desktop (NOVA_TEST_USER)"
+  },
+  "check-test-user-inputs": {
+   "status": "skip",
+   "why": "SKIP: run as root with the owner's uid: sudo scripts/check-test-user-inputs OWNER_UID"
+  },
+  "check-testing-routing": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-theme-reveal": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-tiling-layouts": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-tray": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-user-desk": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-user-desk-lease": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-voice-card": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-voice-down": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-voice-settings": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-wallpaper": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-watcher": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-widgets": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-wifi": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-window-motion": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-wireplumber-fixes": {
+   "status": "skip",
+   "why": "SKIP: 0 s in the night of 2026-11-26, written as pass until #2623; the next baseline names what is missing"
+  },
+  "check-x11-active": {
+   "status": "pass",
+   "why": ""
+  },
+  "check-x11-withdraw": {
+   "status": "pass",
+   "why": ""
+  }
+ },
+ "meta": {
+  "commit": "98ec13c8",
+  "date": "2026-11-23 19:32",
+  "jobs": 1,
+  "part": "all",
+  "secs": 7051,
+  "set": "full"
+ }
+}

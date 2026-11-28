@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Make a big folder for the Files checks (`check-files-large`, copy and
+watcher tests): N entries side by side — about one in ten a folder, the
+rest files of varied sizes and dates — with names a real disk has:
+Cyrillic, CJK, accents, emoji, spaces, several extensions.
+
+    scripts/gen-big-tree [DIR] --entries N [--depth D] [--files-mb M] [--big GB [--dense]]
+
+Entry i is named `%07d-<word><ext>`, so every sane collation orders the
+names by i; entry N/2 has `needle` in its name (one match for a search),
+and its mtime is i seconds after a fixed day, so date order is index order
+too. `--depth D` puts D levels of folders, three files each, under every
+folder entry. `--files-mb M` spreads M MB over the files (else each has a
+few KB at most). `--big GB` adds `big.bin` of that size: sparse (a hole,
+instant, no disk used) unless `--dense`, which writes real bytes, as copy
+tests need.
+
+DIR defaults to /srv/scratch/claude-tmp/nova-big-tree/<entries> when the SSD
+scratch exists (/tmp is a tmpfs with a quota), else a folder in the temp
+directory. Idempotent: a stamp file holds the parameters and is written
+last, so a run with the same ones finds the folder done and returns at
+once; other ones (or a run cut short) make it again. The folder's path is
+the last line printed.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+STAMP = ".gen-big-tree.json"
+SSD = "/srv/scratch/claude-tmp"
+# Words of the names: what file names on a real disk are made of.
+WORDS = ["отчёт", "план работ", "日本語", "café", "naïve résumé", "Ελληνικά", "emoji 🎉", "UPPER", "mixed.Case",
+         "space  twice", "עברית", "한국어", "smörgåsbord", "data", "photo", "Проект", "x"]
+EXTS = [".txt", ".md", ".png", ".rs", ".json", ".tar.gz", "", ".jpeg", ".pdf", ".log"]
+# Every tenth entry (from the third) is a folder.
+DIR_EVERY, DIR_AT = 10, 3
+# Dates: entry i is DAY + i seconds, so date order is index order.
+DAY = 1_700_000_000
+# Files per folder level under --depth.
+PER_LEVEL = 3
+# A dense big file is written in pieces of this size: big enough for few
+# syscalls, small enough not to matter for memory.
+CHUNK = 1 << 20
+
+
+def name(i, n):
+    word = "needle" if i == n // 2 else WORDS[i % len(WORDS)]
+    if i % DIR_EVERY == DIR_AT:
+        return "%07d-%s" % (i, word)
+    return "%07d-%s%s" % (i, word, EXTS[i % len(EXTS)])
+
+
+def sizes(n, files_mb):
+    """Size of file entry i: a few KB, or a share of `files_mb` MB weighted
+    so some files are 0 bytes and some many times the mean."""
+    files = [i for i in range(n) if i % DIR_EVERY != DIR_AT]
+    if not files_mb:
+        return {i: (i * 7919) % 4096 for i in files}
+    weights = {i: (i * 2654435761) % 97 for i in files}
+    total = sum(weights.values()) or 1
+    return {i: files_mb * (1 << 20) * w // total for i, w in weights.items()}
+
+
+def write(dir_fd, fname, size, data):
+    fd = os.open(fname, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644, dir_fd=dir_fd)
+    try:
+        left = size
+        while left > 0:
+            left -= os.write(fd, data[:min(left, len(data))])
+    finally:
+        os.close(fd)
+
+
+def tree(path, depth, data):
+    """`depth` levels of folders under `path`, PER_LEVEL small files each."""
+    for d in range(depth):
+        path = os.path.join(path, "level-%d" % d)
+        os.mkdir(path)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for k in range(PER_LEVEL):
+                write(fd, "file-%d.txt" % k, 100 * (k + 1), data)
+        finally:
+            os.close(fd)
+
+
+def big(path, gb, dense):
+    size = int(gb * (1 << 30))
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        if not dense:
+            os.ftruncate(fd, size)
+            return
+        block = bytearray(os.urandom(CHUNK))
+        done = 0
+        while done < size:
+            # Each piece differs, so nothing below dedups or compresses it away.
+            block[:8] = done.to_bytes(8, "little")
+            done += os.write(fd, block[:min(CHUNK, size - done)])
+    finally:
+        os.close(fd)
+
+
+def make(root, n, depth, files_mb, big_gb, dense):
+    if os.path.exists(root):
+        shutil.rmtree(root)
+    os.makedirs(root)
+    data = os.urandom(max(1 << 16, 1))
+    size_of = sizes(n, files_mb)
+    if files_mb:
+        data = data * (max(size_of.values(), default=0) // len(data) + 1)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    started = time.time()
+    try:
+        for i in range(n):
+            fname = name(i, n)
+            if i in size_of:
+                write(fd, fname, size_of[i], data)
+            else:
+                os.mkdir(fname, dir_fd=fd)
+                if depth:
+                    tree(os.path.join(root, fname), depth, data)
+            os.utime(fname, (DAY + i, DAY + i), dir_fd=fd)
+            if i and i % 100_000 == 0:
+                print("  %d of %d entries (%.0f s)" % (i, n, time.time() - started), flush=True)
+    finally:
+        os.close(fd)
+    if big_gb:
+        big(os.path.join(root, "big.bin"), big_gb, dense)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("dir", nargs="?")
+    ap.add_argument("--entries", type=int, required=True)
+    ap.add_argument("--depth", type=int, default=0)
+    ap.add_argument("--files-mb", type=int, default=0)
+    ap.add_argument("--big", type=float, default=0, metavar="GB")
+    ap.add_argument("--dense", action="store_true")
+    a = ap.parse_args()
+    root = a.dir
+    if not root:
+        base = os.path.join(SSD, "nova-big-tree") if os.path.isdir(SSD) else os.path.join(tempfile.gettempdir(), "nova-big-tree")
+        root = os.path.join(base, str(a.entries))
+    root = os.path.abspath(root)
+    params = {"entries": a.entries, "depth": a.depth, "files_mb": a.files_mb, "big": a.big, "dense": a.dense, "version": 1}
+    try:
+        with open(os.path.join(root, STAMP)) as f:
+            if json.load(f) == params:
+                print("up to date")
+                print(root)
+                return
+    except (OSError, ValueError):
+        pass
+    t0 = time.time()
+    make(root, a.entries, a.depth, a.files_mb, a.big, a.dense)
+    # Written last: a run cut short leaves no stamp and is made again.
+    with open(os.path.join(root, STAMP), "w") as f:
+        json.dump(params, f)
+    print("made %d entries in %.1f s" % (a.entries, time.time() - t0))
+    print(root)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

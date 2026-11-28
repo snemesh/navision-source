@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the alternate-account desktop in a private headless session.
+
+Requires sudo and an existing ordinary Linux account other than the owner.
+Never modifies that account or the live desktop. NOVA_TEST_USER names it;
+NOVA_COMP and NOVA_CTL may select the binaries under test. Without the
+account or sudo that asks no password (a CI runner has neither) it is
+skipped (exit 77), as `scripts/check-ci` counts a skip.
+"""
+import json
+import os
+from pathlib import Path
+import pwd
+import runpy
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+if not os.environ.get("NOVA_TEST_USER_OWN_BUS"):
+    os.environ["NOVA_TEST_USER_OWN_BUS"] = "1"
+    os.execv(str(ROOT / "scripts/own-bus"), [str(ROOT / "scripts/own-bus"), sys.executable, __file__])
+USER = os.environ.get("NOVA_TEST_USER", "novamac")
+try:
+    user = pwd.getpwnam(USER)
+except KeyError:
+    print("SKIP: no account %r for the test desktop (NOVA_TEST_USER)" % USER)
+    sys.exit(77)
+if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0:
+    print("SKIP: sudo asks a password here: the test desktop runs as %r through sudo" % USER)
+    sys.exit(77)
+assert user.pw_uid != os.getuid() and user.pw_uid >= 1000
+os.environ.setdefault("NOVA_COMP", str(ROOT / "target/release/nova-comp"))
+os.environ.setdefault("NOVA_CTL", str(ROOT / "target/release/nova-ctl"))
+module = runpy.run_path(str(ROOT / "scripts/check-agent-desk"))
+theme = os.environ.get("NOVA_TEST_THEME", "light")
+module["Outer"].__init__.__globals__["SETTINGS"] = json.dumps({"theme": theme})
+outer = module["Outer"]()
+def wire(path, value):
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(str(path))
+        connection.sendall(json.dumps(value).encode() + b"\n")
+        return json.loads(connection.makefile("rb").readline())
+
+
+control = Path(outer.runtime, "nova", "comp-" + outer.socket + ".sock")
+try:
+    # These are the same model and actions used by System Brain's controls.
+    wire(control, {"op": "settings_model", "section": "behavior", "watch": True})
+    until = time.monotonic() + 30
+    while True:
+        model = wire(control, {"op": "settings_model", "section": "behavior"})["model"]["model"]["testing"]
+        if USER in model["accounts"]:
+            break
+        assert time.monotonic() < until, model
+        time.sleep(0.1)
+    index = model["accounts"].index(USER)
+    for action in ({"TestingWorkspace": 7}, {"TestingAccount": index}):
+        reply = wire(control, {"op": "settings_action", "action": {"Assistant": action}})
+        assert reply["kind"] == "ok", reply
+    until = time.monotonic() + 10
+    while json.loads(Path(outer.settings).read_text()).get("testing", {}).get("user") != USER:
+        assert time.monotonic() < until, "account choice was not saved"
+        time.sleep(0.1)
+    print("ok: System Brain's account and desktop controls persist the selection")
+    result = outer.ctl("desk", "open", "1000x700", "--json", timeout=120)
+    assert result.returncode == 0, result.stderr
+    info = json.loads(result.stdout)
+    proxy = Path(info["socket"])
+    win = outer.wait_window("Стол агента")
+    assert win is not None and win["workspace"] == 7, win
+    shown = json.loads(outer.ctl("workspaces", "--json").stdout)
+    assert any(w["active"] and w["workspace"] == 1 for w in shown), shown
+    print("ok: the configured account launches on desktop 7 without switching the owner")
+    def request(value):
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.connect(str(proxy))
+            connection.sendall(json.dumps(value).encode() + b"\n")
+            return json.loads(connection.makefile("rb").readline())
+    processes = []
+    for folder in Path("/proc").iterdir():
+        if not folder.name.isdigit():
+            continue
+        try:
+            cmd = (folder / "cmdline").read_bytes()
+            if b"nova-test-user-" in cmd and b"/nova-comp\x00" in cmd:
+                processes.append(folder.stat().st_uid)
+        except (OSError, PermissionError):
+            pass
+    assert user.pw_uid in processes, processes
+    print("ok: nested compositor runs as", USER, user.pw_uid)
+    appearance = request({"op": "settings_model", "section": "appearance"})
+    assert appearance["model"]["model"]["theme"] == (1 if theme == "light" else 2), appearance
+    print("ok: NovaOS borrows the owner's appearance")
+    opened = request({"op": "open_settings", "section": "behavior"})
+    assert opened["kind"] == "ok", opened
+    until = time.monotonic() + 30
+    while True:
+        windows = request({"op": "windows"}).get("windows", [])
+        if any(w["app_id"] == "nova-settings" for w in windows):
+            break
+        assert time.monotonic() < until, windows
+        time.sleep(0.1)
+    settings_window = next(w for w in windows if w["app_id"] == "nova-settings")
+    request({"op": "wait_settled", "quiet_ms": 1000, "timeout_ms": 15000})
+    f = settings_window["frame"]
+    moved = outer.ctl("gesture", json.dumps({"kind": "scroll", "at": {
+        "x": f["x"] + f["w"] * 0.8, "y": f["y"] + f["h"] * 0.7}, "dy": 32}), "--pace", "fast", desk=str(proxy))
+    assert moved.returncode == 0, moved.stderr
+    request({"op": "wait_settled", "quiet_ms": 700, "timeout_ms": 15000})
+    print("ok: a real Settings application opens inside the alternate-account desktop")
+    output = Path(module["OUT"])
+    screenshot = output / "alternate-account.png"
+    shot = request({"op": "screenshot", "window": settings_window["id"], "frame": True, "path": str(screenshot), "max_size": 1000})
+    assert shot["kind"] == "screenshot", shot
+    assert screenshot.is_file() and screenshot.stat().st_uid == os.getuid(), shot
+    print("ok: screenshot saved as owner without changing home permissions")
+    # Keep the recording connection: recordings end when it disconnects.
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.connect(str(proxy))
+        reader = connection.makefile("rb")
+        dest = output / "alternate-video"
+        connection.sendall(json.dumps({"op": "record", "path": str(dest)}).encode() + b"\n")
+        started = json.loads(reader.readline())
+        assert started["kind"] == "recording", started
+        time.sleep(0.4)
+        connection.sendall(json.dumps({"op": "stop_recording", "id": started["id"]}).encode() + b"\n")
+        ended = json.loads(reader.readline())
+        assert ended["kind"] == "recorded" and ended["path"] == str(dest), ended
+        assert (dest / "frames.jsonl").is_file(), ended
+        assert all(p.stat().st_uid == os.getuid() for p in dest.iterdir())
+    print("ok: completed recording delivered as owner", output)
+finally:
+    outer.ctl("desk", "close")
+    outer.close()

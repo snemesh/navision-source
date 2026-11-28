@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""As root, verify that the test-account bridge cannot copy root-only inputs.
+
+    sudo scripts/check-test-user-inputs OWNER_UID
+
+Only temporary fixture files are used; no real protected files are read.
+Not as root (`scripts/check-ci` on a runner, which passes OUT_DIR, not
+OWNER_UID) it is skipped (exit 77).
+"""
+import os
+from pathlib import Path
+import pwd
+import runpy
+import shutil
+import sys
+import tempfile
+
+if os.geteuid() != 0 or len(sys.argv) < 2 or not sys.argv[1].isdigit():
+    print("SKIP: run as root with the owner's uid: sudo scripts/check-test-user-inputs OWNER_UID")
+    sys.exit(77)
+owner = pwd.getpwuid(int(sys.argv[1]))
+assert owner.pw_uid != 0
+source_script = Path(__file__).resolve().parent / "nova-test-user"
+base = Path(tempfile.mkdtemp(prefix="nova-test-inputs-", dir="/tmp"))
+try:
+    helper = base / "bridge.py"
+    shutil.copyfile(source_script, helper)
+    helper.chmod(0o644)
+    base.chmod(0o711)
+    module = runpy.run_path(str(helper))
+    source = base / "owner-inputs"
+    source.mkdir(mode=0o700)
+    os.chown(source, owner.pw_uid, owner.pw_gid)
+    allowed = source / "launcher"
+    allowed.write_text("#!/bin/sh\nexit 0\n")
+    allowed.chmod(0o755)
+    os.chown(allowed, owner.pw_uid, owner.pw_gid)
+    secret = base / "root-only"
+    secret.write_text("a synthetic root-only fixture, never a real secret")
+    secret.chmod(0o600)
+    (source / "secret-link").symlink_to(secret)
+    dest = base / "staging"
+    dest.mkdir(mode=0o700)
+    module["copy_inputs"](owner, helper, source, dest)
+    assert (dest / "launcher").read_text() == allowed.read_text()
+    assert os.access(dest / "launcher", os.X_OK), "launcher lost its executable mode"
+    assert not (dest / "secret-link").exists(), "an input symlink was copied"
+    try:
+        module["copy_input"](owner, helper, source / "secret-link", dest / "forbidden")
+    except (ValueError, RuntimeError):
+        pass
+    else:
+        raise AssertionError("a root-only input was disclosed")
+    assert not (dest / "forbidden").exists(), "protected input produced an output file"
+    print("ok: build inputs are read with the owner's permissions")
+    print("ok: root-only symlink input is refused; no protected bytes were copied")
+finally:
+    shutil.rmtree(base)

@@ -1,0 +1,603 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: FSL-1.1-ALv2 -->
+<!-- Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com> -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Navision</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<meta name="description" content="Navision, first public beta: Ubuntu run by AI. An assistant on your own Claude Code or Codex subscription. One-command install and Remote Navision for Mac. Source available under the Functional Source License.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 24 24%27%3E%3Cpath fill=%27%237C5CFF%27 d=%27M12 3c.6 4.6 3.4 7.4 8 8-4.6.6-7.4 3.4-8 8-.6-4.6-3.4-7.4-8-8 4.6-.6 7.4-3.4 8-8z%27/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: the page sits on Navision's own satin wallpaper. Real screenshots are the main
+   material: sharp and without a glass frame, the first one across the whole page width.
+   Glass the way the shell draws it (blurred body, lit rim, inner sheen, two-step shadow)
+   is kept for the nav, feature tiles, download cards and footer. Text comes in English,
+   Ukrainian and Slovak (the script at the end). Colors, radii and type: design/tokens.json. */
+:root{
+  --font-ui:"Inter",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --font-mono:"JetBrains Mono",ui-monospace,"SF Mono",Menlo,monospace;
+  --wall-img:url("shots/wall-light.webp");
+  --wall:#E4E3FA;
+  --text:#1B1D2E; --text2:#5D6178; --text3:#8B8FA8;
+  --glass:rgba(255,255,255,.42); --glass-2:rgba(255,255,255,.62);
+  --sheen:rgba(255,255,255,.55);
+  --rim:rgba(255,255,255,.95); --rim-low:rgba(255,255,255,.25);
+  --edge:rgba(40,40,110,.10);
+  --drop:rgba(36,30,96,.16); --drop-2:rgba(36,30,96,.10);
+  --line:rgba(27,29,46,.09);
+  --violet:#7C5CFF; --sky:#36C9F0; --btn-top:#7F97F8; --btn-base:#4B5DDF;
+  --term:rgba(26,28,48,.86); --term-text:#E6E8F7; --term-dim:#8E93B5;
+  --chip:rgba(27,29,46,.06);
+  --ink:#5B3FE0; --night:#17153B;
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
+  --wall-img:url("shots/wall-dark.webp"); --wall:#1A1740;
+  --text:#ECEEFA; --text2:#A3A8C3; --text3:#757A98;
+  --glass:rgba(22,24,44,.46); --glass-2:rgba(32,34,58,.72);
+  --sheen:rgba(255,255,255,.07);
+  --rim:rgba(255,255,255,.38); --rim-low:rgba(255,255,255,.05);
+  --edge:rgba(0,0,0,.35);
+  --drop:rgba(0,0,0,.45); --drop-2:rgba(0,0,0,.30);
+  --line:rgba(255,255,255,.09);
+  --term:rgba(10,11,22,.82); --term-text:#E6E8F7; --term-dim:#7C82A6;
+  --chip:rgba(255,255,255,.07);
+  --ink:#C3B4FF; --night:transparent;
+  color-scheme:dark;
+}}
+:root[data-theme="dark"]{
+  --wall-img:url("shots/wall-dark.webp"); --wall:#1A1740;
+  --text:#ECEEFA; --text2:#A3A8C3; --text3:#757A98;
+  --glass:rgba(22,24,44,.46); --glass-2:rgba(32,34,58,.72);
+  --sheen:rgba(255,255,255,.07);
+  --rim:rgba(255,255,255,.38); --rim-low:rgba(255,255,255,.05);
+  --edge:rgba(0,0,0,.35);
+  --drop:rgba(0,0,0,.45); --drop-2:rgba(0,0,0,.30);
+  --line:rgba(255,255,255,.09);
+  --term:rgba(10,11,22,.82); --term-text:#E6E8F7; --term-dim:#7C82A6;
+  --chip:rgba(255,255,255,.07);
+  --ink:#C3B4FF; --night:transparent;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:96px}
+body{margin:0;background:var(--wall);color:var(--text);font:16px/1.6 var(--font-ui);-webkit-font-smoothing:antialiased;overflow-x:hidden}
+@media (prefers-reduced-motion: reduce){html{scroll-behavior:auto}*,*::before,*::after{transition:none!important;animation:none!important}}
+img{max-width:100%;display:block}
+h1,h2,h3{margin:0;text-wrap:balance}
+p{margin:0}
+a{color:inherit}
+:focus-visible{outline:2px solid var(--violet);outline-offset:3px;border-radius:8px}
+.wrap{max-width:1160px;margin:0 auto;padding-left:max(20px,env(safe-area-inset-left,0px));padding-right:max(20px,env(safe-area-inset-right,0px))}
+
+/* Wallpaper: Navision's satin, fixed behind everything. */
+.wall{position:fixed;inset:0;z-index:-1;background:var(--wall-img) center/cover no-repeat,var(--wall)}
+.wall::after{content:"";position:absolute;inset:0;opacity:.06;mix-blend-mode:overlay;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E")}
+
+/* Glass: blurred body, rim lit from the top left, sheen on top, soft two-step shadow. */
+.glass{position:relative;isolation:isolate;background:linear-gradient(180deg,var(--sheen),transparent 38%),var(--glass);
+  backdrop-filter:blur(36px) saturate(190%);-webkit-backdrop-filter:blur(36px) saturate(190%);
+  box-shadow:0 1px 2px var(--drop-2),0 24px 64px var(--drop),inset 0 0 0 1px var(--edge)}
+.glass::before{content:"";position:absolute;inset:0;border-radius:inherit;padding:1px;pointer-events:none;z-index:1;
+  background:linear-gradient(155deg,var(--rim),var(--rim-low) 40%,var(--rim-low) 75%,var(--rim));
+  -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude}
+
+/* Nav: a capsule like the shell's top bar. */
+body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset-top,0px);z-index:11;background:var(--wall)}
+.nav{position:sticky;top:calc(env(safe-area-inset-top,0px) + 14px);z-index:10;display:flex;justify-content:center;padding-left:max(12px,env(safe-area-inset-left,0px));padding-right:max(12px,env(safe-area-inset-right,0px))}
+.nav .bar{display:flex;align-items:center;gap:6px;height:48px;padding:0 6px 0 16px;border-radius:999px;max-width:100%}
+.mark{display:flex;align-items:center;gap:9px;font-weight:600;font-size:15px;text-decoration:none;white-space:nowrap}
+.mark i{width:24px;height:24px;border-radius:7px;display:grid;place-items:center;background:linear-gradient(140deg,#A68AF7,#5B5BF0 55%,#36C9F0);box-shadow:inset 0 1px 0 rgba(255,255,255,.45)}
+.mark i svg{width:13px;height:13px;color:#fff}
+.nav .links{display:flex;gap:2px;margin:0 6px 0 18px}
+.nav .links a{font-size:14px;color:var(--text2);text-decoration:none;padding:6px 12px;border-radius:999px;white-space:nowrap}
+.nav .links a:hover{color:var(--text);background:var(--chip)}
+@media (max-width:760px){.nav .links{display:none}.nav .bar{gap:14px}}
+
+/* Buttons: liquid glass; the main one in the accent. */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:48px;padding:0 24px;border-radius:999px;font:600 15px/1 var(--font-ui);text-decoration:none;white-space:nowrap;
+  transition:transform .25s cubic-bezier(.22,1,.36,1),box-shadow .25s}
+.btn svg{width:18px;height:18px}
+.btn:hover{transform:translateY(-1px)}
+.btn:active{transform:scale(.97)}
+.btn.pri{color:#fff;background:linear-gradient(180deg,var(--btn-top),var(--btn-base));box-shadow:inset 0 1px 0 rgba(255,255,255,.45),inset 0 -1px 0 rgba(0,0,0,.12),0 10px 28px rgba(75,93,223,.38)}
+.btn.pri:hover{box-shadow:inset 0 1px 0 rgba(255,255,255,.45),inset 0 -1px 0 rgba(0,0,0,.12),0 14px 36px rgba(75,93,223,.5)}
+.btn.sm{height:38px;padding:0 16px;font-size:14px}
+.btn.ghost{color:var(--text);background:var(--glass-2);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);box-shadow:inset 0 1px 0 var(--rim),inset 0 0 0 1px var(--edge),0 8px 22px var(--drop-2)}
+
+/* Type */
+.eyebrow{font:500 12px/16px var(--font-mono);letter-spacing:.16em;text-transform:uppercase;color:var(--text2)}
+h2{font-size:clamp(34px,4.6vw,56px);line-height:1.04;font-weight:700;letter-spacing:-.035em}
+.lede{font-size:clamp(17px,1.5vw,19px);line-height:1.6;color:var(--text2)}
+
+/* Hero */
+.hero{text-align:center;padding-block:96px 0}
+.hero h1{font-size:clamp(64px,11vw,136px);line-height:.92;font-weight:700;letter-spacing:-.055em;margin-top:22px}
+.hero .tag{font-size:clamp(22px,2.8vw,32px);line-height:1.25;font-weight:600;letter-spacing:-.025em;margin:22px auto 0;max-width:22em}
+.hero .tag span{color:var(--text2)}
+.hero .lede{max-width:36em;margin:18px auto 0}
+.cta{display:flex;flex-wrap:wrap;justify-content:center;gap:12px;margin-top:36px}
+.stage{margin:64px auto 0;max-width:1920px;perspective:1600px}
+.stage picture{display:block;transform-origin:50% 0}
+.stage img{width:100%;height:auto}
+@supports (animation-timeline: view()){
+  .stage picture{animation:settle linear both;animation-timeline:view();animation-range:entry 0% cover 45%}
+  @keyframes settle{from{transform:scale(.9)}to{transform:none}}
+}
+
+/* Sections */
+section{padding-block:144px 0}
+.center{text-align:center;max-width:780px;margin:0 auto;display:grid;gap:18px;justify-items:center}
+.duo{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:clamp(32px,5vw,64px);align-items:center}
+.duo.flip{grid-template-columns:minmax(0,7fr) minmax(0,5fr)}
+.duo.flip .copy{order:2}
+@media (max-width:920px){.duo,.duo.flip{grid-template-columns:minmax(0,1fr)}.duo.flip .copy{order:0}}
+.copy{display:grid;gap:20px;min-width:0;align-content:center}
+.pic{margin:0;min-width:0}
+.pic img{width:100%;height:auto}
+.facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px 28px;margin-top:8px}
+@media (max-width:520px){.facts{grid-template-columns:minmax(0,1fr)}}
+.fact{display:grid;gap:4px}
+.fact b{font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px}
+.fact b svg{width:16px;height:16px;color:var(--violet);flex:none}
+.fact span{font-size:14px;line-height:1.55;color:var(--text2)}
+
+/* Feature tiles with the Settings squircles */
+.tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;margin-top:28px}
+@media (max-width:920px){.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:560px){.tiles{grid-template-columns:minmax(0,1fr)}}
+.tile{border-radius:24px;padding:28px;display:grid;gap:12px;align-content:start}
+.sq{width:44px;height:44px;border-radius:12px;display:grid;place-items:center;color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 6px 16px rgba(30,30,80,.2)}
+.sq svg{width:22px;height:22px}
+.tile h3{font-size:18px;font-weight:600;letter-spacing:-.01em;margin-top:6px}
+.tile p{font-size:14.5px;line-height:1.6;color:var(--text2)}
+.g-sky{background:linear-gradient(180deg,#86CDF5,#3B95D6)} .g-mint{background:linear-gradient(180deg,#7FDDB3,#2FA57C)}
+.g-slate{background:linear-gradient(180deg,#B9BED3,#7D839F)} .g-violet{background:linear-gradient(180deg,#A68AF7,#7A4AE6)}
+.g-emerald{background:linear-gradient(180deg,#3FD0A4,#02A37D)} .g-rose{background:linear-gradient(180deg,#F4A3C4,#D6588E)}
+.g-indigo{background:linear-gradient(180deg,#7F97F8,#4B5DDF)} .g-peach{background:linear-gradient(180deg,#F2B8A0,#D9805F)}
+.wide{margin:56px 0 0}
+.wide img{width:100%;height:auto}
+
+/* Screenshots: sharp, with no glass frame and no fade. The first one spans the whole page
+   width like a screen; the rest are the windows themselves, with the shell's corner radius
+   and shadow. */
+.shot img{border-radius:14px;box-shadow:0 0 0 1px var(--edge),0 2px 6px var(--drop-2),0 34px 80px var(--drop)}
+.stage .shot img{border-radius:0;box-shadow:0 30px 90px var(--drop)}
+.trio{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin-top:48px;border-top:1px solid var(--line)}
+@media (max-width:760px){.trio{grid-template-columns:minmax(0,1fr)}}
+.trio div{padding:24px 24px 0 0;display:grid;gap:6px}
+.trio div + div{padding-left:24px;border-left:1px solid var(--line)}
+@media (max-width:760px){.trio div + div{padding-left:0;border-left:0;border-top:1px solid var(--line)}.trio div{padding:20px 0}}
+.trio b{font-size:15px;font-weight:600}
+.trio span{font-size:14px;line-height:1.55;color:var(--text2)}
+.pill{display:inline-flex;align-items:center;gap:8px;height:28px;padding:0 12px;border-radius:999px;font:500 12px/1 var(--font-mono);letter-spacing:.06em;color:var(--text2);background:var(--chip);box-shadow:inset 0 0 0 1px var(--line)}
+.pill i{width:7px;height:7px;border-radius:50%;background:#E8A33D;box-shadow:0 0 0 3px rgba(232,163,61,.22)}
+
+.pill.beta{height:32px;padding:0 15px;font-size:12.5px;color:var(--ink);background:rgba(124,92,255,.12);box-shadow:inset 0 0 0 1px rgba(124,92,255,.30)}
+.pill.beta i{background:var(--violet);box-shadow:0 0 0 3px rgba(124,92,255,.25)}
+
+/* Night band: on the light page the dark screenshots sit in a band of the dark wallpaper
+   that fades in and out. In the dark theme it is invisible. */
+.night{position:relative;isolation:isolate;color:var(--text);padding-bottom:320px;margin-top:40px;
+  --text:#ECEEFA; --text2:#A3A8C3; --text3:#757A98;
+  --glass:rgba(22,24,44,.46); --glass-2:rgba(32,34,58,.72); --sheen:rgba(255,255,255,.07);
+  --rim:rgba(255,255,255,.38); --rim-low:rgba(255,255,255,.05); --edge:rgba(0,0,0,.35);
+  --drop:rgba(0,0,0,.45); --drop-2:rgba(0,0,0,.30); --line:rgba(255,255,255,.09);
+  --chip:rgba(255,255,255,.07); --ink:#C3B4FF}
+.night::before{content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;
+  background:radial-gradient(ellipse 55% 30% at 15% 22%,rgba(76,92,240,.34),transparent 70%),
+    radial-gradient(ellipse 50% 28% at 88% 58%,rgba(160,90,240,.28),transparent 70%),
+    radial-gradient(ellipse 60% 25% at 30% 86%,rgba(60,120,240,.22),transparent 70%),var(--night);
+  -webkit-mask-image:linear-gradient(180deg,transparent,#000 280px,#000 calc(100% - 280px),transparent);
+  mask-image:linear-gradient(180deg,transparent,#000 280px,#000 calc(100% - 280px),transparent)}
+.night > section:first-child{padding-top:300px}
+.night + section{padding-top:24px}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]) .night::before{background:none}}
+:root[data-theme="dark"] .night::before{background:none}
+.betanote{margin-top:18px;font-size:14px;color:var(--text2)}
+.betanote a{color:var(--ink);text-decoration:none;font-weight:500}
+.betanote a:hover{text-decoration:underline}
+
+/* Language switch in the nav capsule */
+.langs{display:flex;gap:2px;padding:3px;border-radius:999px;background:var(--chip);margin-right:4px}
+.langs button{border:0;background:none;cursor:pointer;font:600 12px/1 var(--font-ui);letter-spacing:.04em;color:var(--text2);height:30px;min-width:34px;padding:0 8px;border-radius:999px}
+.langs button:hover{color:var(--text)}
+.langs button[aria-pressed="true"]{color:var(--text);background:var(--glass-2);box-shadow:inset 0 1px 0 var(--rim),0 2px 6px var(--drop-2)}
+@media (max-width:400px){.mark span{display:none}}
+
+/* Download */
+.cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px;margin-top:64px;text-align:left}
+@media (max-width:920px){.cards{grid-template-columns:minmax(0,1fr)}}
+.card{border-radius:30px;padding:clamp(24px,3.6vw,40px);display:grid;gap:22px;align-content:start}
+.card .head{display:flex;align-items:center;gap:16px}
+.card .sq{width:56px;height:56px;border-radius:15px}
+.card .sq svg{width:28px;height:28px}
+.card h3{font-size:24px;font-weight:700;letter-spacing:-.02em}
+.card .meta{font:500 12px/16px var(--font-mono);letter-spacing:.08em;color:var(--text3);margin-top:2px}
+.card > p{font-size:15px;line-height:1.6;color:var(--text2)}
+.term{border-radius:14px;overflow:hidden;background:var(--term);box-shadow:inset 0 0 0 1px rgba(255,255,255,.08),0 16px 40px var(--drop-2);min-width:0}
+.term .tbar{height:34px;display:flex;align-items:center;gap:10px;padding:0 6px 0 14px;border-bottom:1px solid rgba(255,255,255,.06)}
+.term .tab{font-size:12px;color:var(--term-text);background:rgba(255,255,255,.08);padding:4px 14px;border-radius:999px}
+.copybtn{margin-left:auto;height:26px;padding:0 12px;border:0;border-radius:999px;cursor:pointer;font:500 12px/1 var(--font-ui);color:var(--term-text);background:rgba(255,255,255,.10)}
+.copybtn:hover{background:rgba(255,255,255,.18)}
+.term pre{margin:0;padding:16px;overflow-x:auto;font:13.5px/22px var(--font-mono);color:var(--term-text)}
+.term pre i{font-style:normal;color:#7FDDB3;user-select:none}
+.notes{list-style:none;margin:0;padding:18px 0 0;border-top:1px solid var(--line);display:grid;gap:10px;font-size:14px;line-height:1.55;color:var(--text2)}
+.notes code{font:12.5px var(--font-mono);color:var(--text);background:var(--chip);padding:2px 7px;border-radius:6px;overflow-wrap:anywhere}
+.notes a,.doc a{color:var(--ink);text-decoration:none;font-weight:500}
+.notes a:hover,.doc a:hover{text-decoration:underline}
+.doc{font-size:13.5px;color:var(--text3)}
+
+/* Footer: a glass sheet with the brand, columns of links and a closing line. */
+footer{padding-block:144px calc(32px + env(safe-area-inset-bottom,0px))}
+.foot{border-radius:32px;padding:clamp(28px,4.5vw,56px) clamp(24px,4.5vw,56px) 28px;display:grid;gap:40px}
+.foot .top{display:grid;grid-template-columns:minmax(0,1.4fr) repeat(3,minmax(0,1fr));gap:32px}
+@media (max-width:860px){.foot .top{grid-template-columns:repeat(2,minmax(0,1fr))}.foot .brand{grid-column:1/-1}}
+.foot .brand{display:grid;gap:16px;align-content:start}
+.foot .brand .mark{font-size:20px}
+.foot .brand .mark i{width:32px;height:32px;border-radius:9px}
+.foot .brand .mark i svg{width:17px;height:17px}
+.foot .brand p{font-size:14.5px;line-height:1.6;color:var(--text2);max-width:24em}
+.foot .brand .row{display:flex;flex-wrap:wrap;gap:10px;margin-top:4px}
+.col{display:grid;gap:10px;align-content:start}
+.col h4{margin:0 0 4px;font:500 11px/14px var(--font-mono);letter-spacing:.16em;text-transform:uppercase;color:var(--text3)}
+.col a{font-size:14.5px;color:var(--text2);text-decoration:none;width:fit-content}
+.col a:hover{color:var(--text)}
+.foot .legal{font-size:13px;line-height:1.6;color:var(--text2);max-width:62em}
+.foot .legal a{color:var(--ink);text-decoration:none;font-weight:500}
+.foot .legal a:hover{text-decoration:underline}
+.foot .bottom{display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px;padding-top:24px;border-top:1px solid var(--line);font-size:13px;color:var(--text3)}
+</style>
+<body>
+<div class="wall" aria-hidden="true"></div>
+
+<header class="nav">
+  <div class="bar glass">
+    <a class="mark" href="#top"><i><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 3c.6 4.6 3.4 7.4 8 8-4.6.6-7.4 3.4-8 8-.6-4.6-3.4-7.4-8-8 4.6-.6 7.4-3.4 8-8z"/></svg></i><span>Navision</span></a>
+    <nav class="links" aria-label="Sections" data-tl="n_sections">
+      <a href="#assistant" data-t="n_assist">Assistant</a>
+      <a href="#features" data-t="n_feat">Features</a>
+      <a href="#remote">Remote Navision</a>
+      <a href="https://github.com/snemesh/navision">GitHub</a>
+    </nav>
+    <div class="langs" role="group" aria-label="Language">
+      <button type="button" data-l="en" lang="en" aria-pressed="true" title="English">EN</button>
+      <button type="button" data-l="uk" lang="uk" aria-pressed="false" title="Українська">UA</button>
+      <button type="button" data-l="sk" lang="sk" aria-pressed="false" title="Slovenčina">SK</button>
+    </div>
+    <a class="btn pri sm" href="#download" data-t="n_dl">Download</a>
+  </div>
+</header>
+
+<main id="top">
+  <div class="hero">
+    <div class="wrap">
+      <span class="pill beta"><i></i><span data-t="beta">Beta 1 · first public beta</span></span>
+      <h1>Navision</h1>
+      <p class="tag" data-t="tag">Ubuntu, run by AI. <span>Your agent sees and does what you do.</span></p>
+      <p class="lede" data-t="lede">An assistant on your own Claude Code or Codex subscription writes code and runs the system. Its own Wayland compositor in Rust, frosted glass and nothing wasted in the background.</p>
+      <div class="cta">
+        <a class="btn pri" href="#download"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0-4-4m4 4 4-4M5 20h14"/></svg><span data-t="cta1">Install on Ubuntu</span></a>
+        <a class="btn ghost" href="#remote" data-t="cta2">Remote Navision for Mac</a>
+      </div>
+      <p class="betanote" data-t="betanote">This is the first beta: some things may not work yet. <a href="https://github.com/snemesh/navision/issues">Tell us what broke</a></p>
+    </div>
+    <div class="stage">
+      <picture class="shot">
+        <source srcset="shots/desk-dark.webp" media="(prefers-color-scheme: dark)">
+        <img src="shots/desk-light.webp" width="1600" height="900" alt="The Navision desktop: top bar, Settings with the first-run welcome, and the Dock" data-ta="a_desk">
+      </picture>
+    </div>
+  </div>
+
+  <section id="assistant">
+    <div class="wrap duo">
+      <div class="copy">
+        <div class="eyebrow" data-t="as_eb">Assistant</div>
+        <h2 data-t="as_h">Claude Code in a window, not a terminal</h2>
+        <p class="lede" data-t="as_l">Chat with projects and history. The work is done by your agent's official CLI, so your subscription works as it is.</p>
+        <div class="facts">
+          <div class="fact"><b><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg><span data-t="f1">Any agent</span></b><span data-t="f1d">Claude Code, Codex, OpenCode, Gemini CLI. Several subscriptions at once.</span></div>
+          <div class="fact"><b><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg><span data-t="f2">Runs Ubuntu</span></b><span data-t="f2d">“Install Docker”, “what is loading the server”. The chat is the interface.</span></div>
+          <div class="fact"><b><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span data-t="f3">Dispatcher</span></b><span data-t="f3d">Hands tasks to agents and repeats jobs on a schedule.</span></div>
+          <div class="fact"><b><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg><span data-t="f4">Outlives the window</span></b><span data-t="f4d">Close the window and the agents keep working in the background.</span></div>
+        </div>
+      </div>
+      <figure class="pic shot"><img src="shots/brain-light.webp" width="1401" height="856" alt="The Assistant window: projects on the left, an answer with links to a screen recording" data-ta="a_brain" loading="lazy"></figure>
+    </div>
+  </section>
+
+  <div class="night">
+  <section>
+    <div class="wrap duo flip">
+      <div class="copy">
+        <div class="eyebrow" data-t="ag_eb">Agents and root</div>
+        <h2 data-t="ag_h">An agent you can trust with the system</h2>
+        <p class="lede" data-t="ag_l">Every root command from an agent goes through a password window that shows it in full. polkit checks the password, and user processes never see it.</p>
+        <div class="facts">
+          <div class="fact"><b><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01"/></svg><span data-t="f5">Your own model</span></b><span data-t="f5d">A local LLM by address and key, through the Anthropic or OpenAI API.</span></div>
+          <div class="fact"><b><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/></svg><span data-t="f6">Sandbox</span></b><span data-t="f6d">The agent works in its own folder and reaches outside only through doors you open.</span></div>
+        </div>
+      </div>
+      <figure class="pic shot"><img src="shots/agents-dark.webp" width="1301" height="856" alt="Assistant, Agents and jobs: a Local agent server and a “Hunt for bugs” job" data-ta="a_agents" loading="lazy"></figure>
+    </div>
+  </section>
+
+  <section id="features">
+    <div class="wrap">
+      <div class="center">
+        <div class="eyebrow" data-t="fe_eb">Features</div>
+        <h2 data-t="fe_h">A whole system, not a theme</h2>
+        <p class="lede" data-t="fe_l">A Dock and Quick Look like macOS, window snapping like Windows. Every mouse action is a command an agent can call with the same result.</p>
+      </div>
+      <div class="wide shot"><img src="shots/monitor.webp" width="1600" height="900" alt="Navision Monitoring: CPU, memory, network, disks, the busiest programs and the log" data-ta="a_mon" loading="lazy"></div>
+      <div class="tiles">
+        <article class="tile glass"><div class="sq g-sky"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></div><h3 data-t="t1">Voice</h3><p data-t="t1d">Dictation into any field, answers read aloud and hands-free conversation with the assistant.</p></article>
+        <article class="tile glass"><div class="sq g-mint"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></div><h3 data-t="t2">Monitoring</h3><p data-t="t2d">CPU, memory, disks, network and the busiest programs on one screen and in desktop widgets.</p></article>
+        <article class="tile glass"><div class="sq g-slate"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 8 4 4-4 4M12 16h7"/></svg></div><h3 data-t="t3">Terminal</h3><p data-t="t3d">Tabs on ⌘T that drag between windows, with clickable links and paths.</p></article>
+        <article class="tile glass"><div class="sq g-violet"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3 4 14h7l-1 7 9-11h-7z"/></svg></div><h3 data-t="t4">Smooth and frugal</h3><p data-t="t4d">A frame is drawn only when something changes, and on vblank. An idle desktop sleeps.</p></article>
+        <article class="tile glass"><div class="sq g-emerald"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/></svg></div><h3 data-t="t5">A crash loses nothing</h3><p data-t="t5d">The compositor comes back by itself, and programs and terminals stay where they were.</p></article>
+        <article class="tile glass"><div class="sq g-rose"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="11" rx="5"/><path d="M7 11v3M5.5 12.5h3M16 12h.01M18 14h.01"/></svg></div><h3 data-t="t6">Apps and games</h3><p data-t="t6d">Chrome, Claude Desktop, Steam with game mode, Wine and X11 through Xwayland.</p></article>
+      </div>
+    </div>
+  </section>
+
+  <section id="remote">
+    <div class="wrap">
+      <div class="duo">
+        <div class="copy">
+          <span class="pill"><i></i><span data-t="re_pill">Preview</span></span>
+          <h2>Remote Navision</h2>
+          <p class="lede" data-t="re_l">Navision runs on an Ubuntu server without a graphics card, and your Mac draws the whole interface. The Dock, windows, menus and animations respond instantly, even over the network: the server sends only what changed.</p>
+          <div><a class="btn pri" href="#download"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0-4-4m4 4 4-4M5 20h14"/></svg><span data-t="re_btn">Download for Mac</span></a></div>
+        </div>
+        <figure class="pic shot"><img src="shots/desk-dark.webp" width="1600" height="900" alt="The Navision desktop drawn by Remote Navision on a Mac" data-ta="a_remote"></figure>
+      </div>
+      <div class="trio">
+        <div><b data-t="r1">No GPU on the server</b><span data-t="r1d">Programs, agents and services run on the server. It needs neither a GPU nor a monitor.</span></div>
+        <div><b data-t="r2">Your Mac draws it</b><span data-t="r2d">The client draws Navision exactly as it looks, with Metal, sound and a shared clipboard.</span></div>
+        <div><b data-t="r3">SSH key sign-in</b><span data-t="r3d">Like plain ssh: no passwords, any number of servers from one client.</span></div>
+      </div>
+    </div>
+  </section>
+
+  </div>
+
+  <section id="download">
+    <div class="wrap">
+      <div class="center">
+        <div class="eyebrow" data-t="dl_eb">Download · Beta 1</div>
+        <h2 data-t="dl_h">The first beta, rebuilt after every change</h2>
+        <p class="lede" data-t="dl_l">CI builds both downloads from changes that passed every check.</p>
+      </div>
+      <div class="cards">
+        <article class="card glass">
+          <div class="head"><div class="sq g-peach"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/><path d="M12 3v6.5M4.2 16.5l5.6-3.2M19.8 16.5l-5.6-3.2"/></svg></div>
+            <div><h3 data-t="c1">Navision for Ubuntu</h3><div class="meta">BETA 1 · UBUNTU 26.04 · X86_64</div></div></div>
+          <p data-t="c1d">One command in a terminal. The installer sets up packages, the NVIDIA driver if you need it, services and sign-in. All that is left is to sign in and enter your keys.</p>
+          <div class="term">
+            <div class="tbar"><span class="tab" data-t="term">Terminal</span><button class="copybtn" id="copy" type="button" data-t="copy">Copy</button></div>
+            <pre id="cmd"><i>$ </i>curl -fsSL https://github.com/snemesh/navision/releases/download/latest-main/install.sh | sh</pre>
+          </div>
+          <ul class="notes">
+            <li data-t="c1n1">Running the same command again updates the system.</li>
+            <li data-t="c1n2">Offline: <a href="https://github.com/snemesh/navision/releases/download/latest-main/novaos-x86_64.tar.gz">the archive<span data-size="latest-main/novaos-x86_64.tar.gz" data-sep=", "></span></a> and <a href="https://github.com/snemesh/navision/releases/download/latest-main/install.sh">install.sh</a>, then <code>sh install.sh --file novaos-x86_64.tar.gz</code></li>
+          </ul>
+          <p class="doc" data-t="c1doc">What the installer does and how to remove it: <a href="https://github.com/snemesh/navision#install-on-ubuntu">details</a></p>
+        </article>
+        <article class="card glass">
+          <div class="head"><div class="sq g-indigo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></div>
+            <div><h3>Remote Navision</h3><div class="meta"><span data-t="c2m">PREVIEW · MACOS · APPLE SILICON</span><span data-size="remote-navision-latest/RemoteNavision.dmg" data-sep=" · "></span></div></div></div>
+          <p data-t="c2d">Open the dmg and drag Remote Navision to Applications. The build is not notarized, so macOS refuses to open it the first time: press Open Anyway in System Settings → Privacy & Security, or run the command below.</p>
+          <div><a class="btn pri" href="https://github.com/snemesh/navision/releases/download/remote-navision-latest/RemoteNavision.dmg"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0-4-4m4 4 4-4M5 20h14"/></svg><span data-t="c2btn">Download RemoteNavision.dmg</span></a></div>
+          <ul class="notes">
+            <li data-t="c2n1">The server needs Navision with <code>nova-remote</code>, passwordless SSH key sign-in and UDP ports 60100–60199 open.</li>
+            <li><span data-t="c2n2">If macOS will not open it:</span> <code>xattr -dr com.apple.quarantine "/Applications/Remote Navision.app"</code></li>
+          </ul>
+          <p class="doc" data-t="c2doc">How to connect to a server: <a href="https://github.com/snemesh/navision#remote-navision-for-mac">details</a></p>
+        </article>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="foot glass">
+      <div class="top">
+        <div class="brand">
+          <a class="mark" href="#top"><i><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 3c.6 4.6 3.4 7.4 8 8-4.6.6-7.4 3.4-8 8-.6-4.6-3.4-7.4-8-8 4.6-.6 7.4-3.4 8-8z"/></svg></i>Navision</a>
+          <p data-t="fo_p">Ubuntu, run by AI. The first public beta, for Ubuntu and macOS.</p>
+          <div class="row"><a class="btn pri sm" href="#download" data-t="n_dl">Download</a><a class="btn ghost sm" href="https://github.com/snemesh/navision" data-t="fo_gh">Navision on GitHub</a></div>
+        </div>
+        <nav class="col" aria-label="Product" data-tl="fo_prod"><h4 data-t="fo_prod">Product</h4><a href="#assistant" data-t="n_assist">Assistant</a><a href="#features" data-t="n_feat">Features</a><a href="#remote">Remote Navision</a><a href="#download" data-t="n_dl">Download</a></nav>
+        <nav class="col" aria-label="Install" data-tl="fo_inst"><h4 data-t="fo_inst">Install</h4><a href="https://github.com/snemesh/navision#install-on-ubuntu">Ubuntu</a><a href="https://github.com/snemesh/navision#remote-navision-for-mac">Remote Navision</a><a href="https://github.com/snemesh/navision#offline" data-t="fo_off">Offline</a><a href="https://github.com/snemesh/navision#uninstall" data-t="fo_rm">Uninstall</a></nav>
+        <nav class="col" aria-label="Project" data-tl="fo_proj"><h4 data-t="fo_proj">Project</h4><a href="https://github.com/snemesh/navision">GitHub</a><a href="https://github.com/snemesh/navision-source" data-t="fo_src">Source code</a><a href="https://github.com/snemesh/navision/releases" data-t="fo_rel">All builds</a><a href="https://github.com/snemesh/navision/issues" data-t="fo_bug">Report a bug</a></nav>
+      </div>
+      <p class="legal" data-t="fo_lic"><a href="https://github.com/snemesh/navision-source">Source code</a> of Navision is public as Fair Source, not open source: under the <a href="https://github.com/snemesh/navision-source/blob/main/LICENSE">Functional Source License</a> (FSL-1.1-ALv2) you may use it, read it and change it for any purpose except a competing commercial product or service. Two years after we make a version available, it also comes under the Apache License 2.0. Third-party components keep their own licences.</p>
+      <div class="bottom"><span>Navision · Beta 1</span><span data-t="fo_made">Built together with Claude Code agents</span></div>
+    </div>
+  </div>
+</footer>
+
+<script>
+/* Languages: the page is written in English; Ukrainian and Slovak replace the marked texts.
+   The choice comes from ?lang=, then the last pick, then the browser's languages. */
+(function(){
+  var T={
+  uk:{
+    title:"Navision",
+    n_sections:"Розділи",n_assist:"Помічник",n_feat:"Можливості",n_dl:"Завантажити",
+    beta:"Beta 1 · перша публічна бета",
+    tag:"Ubuntu, якою керує AI. <span>Ваш агент бачить і робить те саме, що й ви.</span>",
+    lede:"Помічник на вашій підписці Claude Code або Codex пише код і керує системою. Власний компонувальник Wayland на Rust, матове скло й нічого зайвого у фоні.",
+    cta1:"Встановити на Ubuntu",cta2:"Remote Navision для Mac",
+    betanote:'Це перша бета: дещо може ще не працювати. <a href="https://github.com/snemesh/navision/issues">Розкажіть, що зламалося</a>',
+    a_desk:"Робочий стіл Navision: верхня панель, Налаштування з привітанням першого входу і Док",
+    as_eb:"Помічник",as_h:"Claude Code у вікні, а не в терміналі",
+    as_l:"Чат із проєктами та історією. Роботу виконує офіційний CLI вашого агента, тож підписка працює як є.",
+    f1:"Будь-який агент",f1d:"Claude Code, Codex, OpenCode, Gemini CLI. Кілька підписок одночасно.",
+    f2:"Керує Ubuntu",f2d:"«Встанови Docker», «що навантажує сервер». Чат і є інтерфейс.",
+    f3:"Диспетчер",f3d:"Роздає завдання агентам і повторює справи за розкладом.",
+    f4:"Не залежить від вікна",f4d:"Закрили вікно, а агенти працюють далі у фоні.",
+    a_brain:"Вікно «Помічник»: проєкти ліворуч, відповідь із посиланнями на запис екрана",
+    ag_eb:"Агенти і root",ag_h:"Систему можна довірити агенту",
+    ag_l:"Кожна команда агента від root проходить через вікно пароля, де її видно повністю. Пароль перевіряє polkit, а процеси користувача його не бачать.",
+    f5:"Своя модель",f5d:"Локальна LLM за адресою та ключем, через API Anthropic або OpenAI.",
+    f6:"Пісочниця",f6d:"Агент працює у своїй теці й виходить назовні лише через двері, які відчинили ви.",
+    a_agents:"Помічник, розділ «Агенти і справи»: свій сервер Local agent і справа «Шукати баги»",
+    fe_eb:"Можливості",fe_h:"Ціла система, а не тема оформлення",
+    fe_l:"Док і Quick Look як у macOS, розкладки вікон як у Windows. Кожна дія мишею — команда, яку агент викликає з тим самим результатом.",
+    a_mon:"Моніторинг Navision: процесор, пам'ять, мережа, диски, найзайнятіші програми та журнал",
+    t1:"Голос",t1d:"Диктування в будь-яке поле, читання відповідей уголос і розмова з помічником без рук.",
+    t2:"Моніторинг",t2d:"Процесор, пам'ять, диски, мережа й найзайнятіші програми на одному екрані та у віджетах на столі.",
+    t3:"Термінал",t3d:"Вкладки за ⌘T, які перетягуються між вікнами, і клікабельні посилання та шляхи.",
+    t4:"Плавно й економно",t4d:"Кадр малюється лише тоді, коли щось змінилося, і за vblank. Стіл без справ спить.",
+    t5:"Падіння не втрачає роботу",t5d:"Компонувальник піднімається сам, а програми й термінали лишаються на місці.",
+    t6:"Програми та ігри",t6d:"Chrome, Claude Desktop, Steam з ігровим режимом, Wine та X11 через Xwayland.",
+    re_pill:"Попередня версія",
+    re_l:"Navision працює на сервері Ubuntu без відеокарти, а весь інтерфейс малює ваш Mac. Док, вікна, меню й анімації відповідають одразу, навіть через мережу: із сервера приходить лише те, що змінилося.",
+    re_btn:"Завантажити для Mac",
+    a_remote:"Робочий стіл Navision, який малює Remote Navision на Mac",
+    r1:"Сервер без відеокарти",r1d:"Програми, агенти й служби працюють на сервері. Йому не потрібні ні GPU, ні монітор.",
+    r2:"Малює ваш Mac",r2d:"Клієнт малює Navision точно таким, яким він є, на Metal, зі звуком і спільним буфером обміну.",
+    r3:"Вхід за ключем SSH",r3d:"Як звичайний ssh: без паролів, до будь-якої кількості серверів з одного клієнта.",
+    dl_eb:"Завантажити · Beta 1",dl_h:"Перша бета, свіжа збірка після кожної зміни",
+    dl_l:"Обидві збірки робить CI зі змін, які пройшли всі перевірки.",
+    c1:"Navision для Ubuntu",
+    c1d:"Одна команда в терміналі. Інсталятор сам поставить пакети, драйвер NVIDIA, якщо він потрібен, служби та вхід. Вам лишиться увійти й ввести свої ключі.",
+    term:"Термінал",copy:"Копіювати",copied:"Скопійовано",picked:"Виділено",
+    c1n1:"Повторний запуск тієї ж команди оновлює систему.",
+    c1n2:'Без інтернету: <a href="https://github.com/snemesh/navision/releases/download/latest-main/novaos-x86_64.tar.gz">архів<span data-size="latest-main/novaos-x86_64.tar.gz" data-sep=", "></span></a> і <a href="https://github.com/snemesh/navision/releases/download/latest-main/install.sh">install.sh</a>, потім <code>sh install.sh --file novaos-x86_64.tar.gz</code>',
+    c1doc:'Що робить інсталятор і як його видалити: <a href="https://github.com/snemesh/navision#install-on-ubuntu">докладніше</a>',
+    c2m:"ПОПЕРЕДНЯ ВЕРСІЯ · MACOS · APPLE SILICON",
+    c2d:"Відкрийте dmg і перетягніть Remote Navision у «Програми». Збірка не нотаризована, тому вперше macOS її не відкриє: натисніть «Все одно відкрити» в Параметрах системи → Приватність і безпека або виконайте команду нижче.",
+    c2btn:"Завантажити RemoteNavision.dmg",
+    c2n1:"На сервері потрібна Navision з <code>nova-remote</code>, вхід за ключем SSH без пароля і відкриті порти UDP 60100–60199.",
+    c2n2:"Якщо macOS не відкриває:",
+    c2doc:'Як підключитися до сервера: <a href="https://github.com/snemesh/navision#remote-navision-for-mac">докладніше</a>',
+    fo_p:"Ubuntu, якою керує AI. Перша публічна бета для Ubuntu і macOS.",
+    fo_gh:"Navision на GitHub",fo_prod:"Продукт",fo_inst:"Встановлення",fo_off:"Без інтернету",fo_rm:"Видалення",
+    fo_proj:"Проєкт",fo_rel:"Усі збірки",fo_bug:"Повідомити про помилку",fo_made:"Створюється разом з агентами Claude Code",
+    fo_src:"Вихідний код",
+    fo_lic:'<a href="https://github.com/snemesh/navision-source">Вихідний код</a> Navision опубліковано як Fair Source, а не open source: за <a href="https://github.com/snemesh/navision-source/blob/main/LICENSE">Functional Source License</a> (FSL-1.1-ALv2) ним можна користуватися, читати і змінювати його з будь-якою метою, крім конкурентного комерційного продукту чи послуги. Через два роки після того, як ми випустили версію, вона стає доступною і за Apache License 2.0. Сторонні компоненти зберігають власні ліцензії.'
+  },
+  sk:{
+    title:"Navision",
+    n_sections:"Sekcie",n_assist:"Asistent",n_feat:"Funkcie",n_dl:"Stiahnuť",
+    beta:"Beta 1 · prvá verejná beta",
+    tag:"Ubuntu, ktoré riadi AI. <span>Váš agent vidí a robí to isté, čo vy.</span>",
+    lede:"Asistent na vašom predplatnom Claude Code alebo Codex píše kód a spravuje systém. Vlastný kompozitor Wayland v Ruste, matné sklo a nič zbytočné na pozadí.",
+    cta1:"Nainštalovať na Ubuntu",cta2:"Remote Navision pre Mac",
+    betanote:'Toto je prvá beta: niečo ešte nemusí fungovať. <a href="https://github.com/snemesh/navision/issues">Dajte nám vedieť, čo sa pokazilo</a>',
+    a_desk:"Pracovná plocha Navision: horný panel, Nastavenia s privítaním pri prvom prihlásení a Dock",
+    as_eb:"Asistent",as_h:"Claude Code v okne, nie v termináli",
+    as_l:"Chat s projektmi a históriou. Prácu robí oficiálne CLI vášho agenta, takže predplatné funguje tak, ako je.",
+    f1:"Akýkoľvek agent",f1d:"Claude Code, Codex, OpenCode, Gemini CLI. Viac predplatných naraz.",
+    f2:"Spravuje Ubuntu",f2d:"„Nainštaluj Docker“, „čo zaťažuje server“. Chat je rozhranie.",
+    f3:"Dispečer",f3d:"Rozdeľuje úlohy agentom a opakuje práce podľa plánu.",
+    f4:"Nezávisí od okna",f4d:"Zatvoríte okno a agenti pracujú ďalej na pozadí.",
+    a_brain:"Okno Asistent: projekty vľavo, odpoveď s odkazmi na záznam obrazovky",
+    ag_eb:"Agenti a root",ag_h:"Systém môžete zveriť agentovi",
+    ag_l:"Každý príkaz agenta pod rootom prechádza oknom hesla, kde je vidieť celý. Heslo overuje polkit a procesy používateľa ho nevidia.",
+    f5:"Vlastný model",f5d:"Lokálny LLM podľa adresy a kľúča, cez API Anthropic alebo OpenAI.",
+    f6:"Sandbox",f6d:"Agent pracuje vo vlastnom priečinku a von sa dostane len cez dvere, ktoré otvoríte vy.",
+    a_agents:"Asistent, sekcia Agenti a úlohy: vlastný server Local agent a úloha „Hľadať chyby“",
+    fe_eb:"Funkcie",fe_h:"Celý systém, nie téma vzhľadu",
+    fe_l:"Dock a Quick Look ako v macOS, rozloženie okien ako vo Windows. Každá akcia myšou je príkaz, ktorý agent zavolá s rovnakým výsledkom.",
+    a_mon:"Monitorovanie Navision: procesor, pamäť, sieť, disky, najvyťaženejšie programy a denník",
+    t1:"Hlas",t1d:"Diktovanie do akéhokoľvek poľa, čítanie odpovedí nahlas a rozhovor s asistentom bez rúk.",
+    t2:"Monitorovanie",t2d:"Procesor, pamäť, disky, sieť a najvyťaženejšie programy na jednej obrazovke aj vo widgetoch na ploche.",
+    t3:"Terminál",t3d:"Karty cez ⌘T, ktoré sa dajú presúvať medzi oknami, a klikateľné odkazy a cesty.",
+    t4:"Plynulo a úsporne",t4d:"Snímka sa kreslí len vtedy, keď sa niečo zmení, a podľa vblank. Nečinná plocha spí.",
+    t5:"Pád nestratí prácu",t5d:"Kompozitor sa obnoví sám a programy aj terminály zostanú na svojom mieste.",
+    t6:"Programy a hry",t6d:"Chrome, Claude Desktop, Steam s herným režimom, Wine a X11 cez Xwayland.",
+    re_pill:"Predbežná verzia",
+    re_l:"Navision beží na serveri Ubuntu bez grafickej karty a celé rozhranie kreslí váš Mac. Dock, okná, menu a animácie reagujú okamžite, aj cez sieť: zo servera prichádza len to, čo sa zmenilo.",
+    re_btn:"Stiahnuť pre Mac",
+    a_remote:"Pracovná plocha Navision, ktorú kreslí Remote Navision na Macu",
+    r1:"Server bez grafickej karty",r1d:"Programy, agenti a služby bežia na serveri. Nepotrebuje GPU ani monitor.",
+    r2:"Kreslí ho váš Mac",r2d:"Klient kreslí Navision presne tak, ako vyzerá, cez Metal, so zvukom a zdieľanou schránkou.",
+    r3:"Prihlásenie kľúčom SSH",r3d:"Ako bežné ssh: bez hesiel, k ľubovoľnému počtu serverov z jedného klienta.",
+    dl_eb:"Stiahnuť · Beta 1",dl_h:"Prvá beta, nové zostavenie po každej zmene",
+    dl_l:"Obe zostavenia vytvára CI zo zmien, ktoré prešli všetkými kontrolami.",
+    c1:"Navision pre Ubuntu",
+    c1d:"Jeden príkaz v termináli. Inštalátor sám nainštaluje balíky, ovládač NVIDIA, ak ho potrebujete, služby a prihlásenie. Zostane vám prihlásiť sa a zadať svoje kľúče.",
+    term:"Terminál",copy:"Kopírovať",copied:"Skopírované",picked:"Označené",
+    c1n1:"Opätovné spustenie toho istého príkazu systém aktualizuje.",
+    c1n2:'Bez internetu: <a href="https://github.com/snemesh/navision/releases/download/latest-main/novaos-x86_64.tar.gz">archív<span data-size="latest-main/novaos-x86_64.tar.gz" data-sep=", "></span></a> a <a href="https://github.com/snemesh/navision/releases/download/latest-main/install.sh">install.sh</a>, potom <code>sh install.sh --file novaos-x86_64.tar.gz</code>',
+    c1doc:'Čo robí inštalátor a ako ho odstrániť: <a href="https://github.com/snemesh/navision#install-on-ubuntu">podrobnosti</a>',
+    c2m:"PREDBEŽNÁ VERZIA · MACOS · APPLE SILICON",
+    c2d:"Otvorte dmg a presuňte Remote Navision do priečinka Aplikácie. Zostavenie nie je notarizované, preto ho macOS prvýkrát neotvorí: v Nastaveniach systému → Súkromie a bezpečnosť stlačte Napriek tomu otvoriť alebo spustite príkaz nižšie.",
+    c2btn:"Stiahnuť RemoteNavision.dmg",
+    c2n1:"Server potrebuje Navision s <code>nova-remote</code>, prihlásenie kľúčom SSH bez hesla a otvorené porty UDP 60100–60199.",
+    c2n2:"Ak ho macOS neotvorí:",
+    c2doc:'Ako sa pripojiť k serveru: <a href="https://github.com/snemesh/navision#remote-navision-for-mac">podrobnosti</a>',
+    fo_p:"Ubuntu, ktoré riadi AI. Prvá verejná beta pre Ubuntu a macOS.",
+    fo_gh:"Navision na GitHube",fo_prod:"Produkt",fo_inst:"Inštalácia",fo_off:"Bez internetu",fo_rm:"Odinštalovanie",
+    fo_proj:"Projekt",fo_rel:"Všetky zostavenia",fo_bug:"Nahlásiť chybu",fo_made:"Vzniká spolu s agentmi Claude Code",
+    fo_src:"Zdrojový kód",
+    fo_lic:'<a href="https://github.com/snemesh/navision-source">Zdrojový kód</a> Navision je zverejnený ako Fair Source, nie open source: podľa <a href="https://github.com/snemesh/navision-source/blob/main/LICENSE">Functional Source License</a> (FSL-1.1-ALv2) ho môžete používať, čítať a upravovať na akýkoľvek účel okrem konkurenčného komerčného produktu alebo služby. Dva roky po tom, čo verziu sprístupníme, je dostupná aj pod Apache License 2.0. Komponenty tretích strán si ponechávajú vlastné licencie.'
+  }};
+  var en={title:document.title,copy:"Copy",copied:"Copied",picked:"Selected"},cur="en";
+  /* Sizes of the downloads are never written by hand (#2266): the builds are published apart
+     from the site, so a number here goes stale with the next build. The page asks the public
+     release for the size of the very file the link gives; without an answer it shows none. */
+  var REPO="snemesh/navision",MB={en:"MB",uk:"МБ",sk:"MB"},sizes={},asked={};
+  function size(b){var m=b/1048576;return m<10?String(Math.round(m*10)/10).replace(".",cur==="en"?".":","):String(Math.round(m))}
+  function fill(){
+    document.querySelectorAll("[data-size]").forEach(function(e){
+      var p=e.dataset.size.split("/"),t=p[0],n=p.slice(1).join("/"),b=sizes[t]&&sizes[t][n];
+      e.textContent=b?(e.dataset.sep||", ")+size(b)+" "+(MB[cur]||"MB"):"";
+      if(sizes[t]||asked[t])return;
+      asked[t]=1;
+      fetch("https://api.github.com/repos/"+REPO+"/releases/tags/"+t,{headers:{Accept:"application/vnd.github+json"}})
+        .then(function(r){return r.ok?r.json():null})
+        .then(function(d){if(!d||!d.assets)return;var m={};d.assets.forEach(function(a){m[a.name]=a.size});sizes[t]=m;fill()})
+        .catch(function(){});
+    });
+  }
+  var texts=document.querySelectorAll("[data-t]"),alts=document.querySelectorAll("[data-ta]"),labels=document.querySelectorAll("[data-tl]");
+  texts.forEach(function(e){en[e.dataset.t]=e.innerHTML});
+  alts.forEach(function(e){en[e.dataset.ta]=e.alt});
+  labels.forEach(function(e){en[e.dataset.tl]=e.getAttribute("aria-label")});
+  function word(k){return (T[cur]&&T[cur][k]!=null)?T[cur][k]:en[k]}
+  function apply(l){
+    cur=T[l]?l:"en";
+    document.documentElement.lang=cur;
+    document.title=word("title");
+    texts.forEach(function(e){var v=word(e.dataset.t);if(v!=null)e.innerHTML=v});
+    alts.forEach(function(e){var v=word(e.dataset.ta);if(v!=null)e.alt=v});
+    labels.forEach(function(e){var v=word(e.dataset.tl);if(v!=null)e.setAttribute("aria-label",v)});
+    document.querySelectorAll(".langs button").forEach(function(b){b.setAttribute("aria-pressed",b.dataset.l===cur?"true":"false")});
+    fill();
+  }
+  function pick(){
+    var q=(location.search.match(/[?&]lang=(\w+)/)||[])[1];
+    if(q)return q;
+    try{var s=localStorage.getItem("navision-lang");if(s)return s}catch(e){}
+    var ls=navigator.languages||[navigator.language||"en"];
+    for(var i=0;i<ls.length;i++){var c=String(ls[i]).slice(0,2).toLowerCase();
+      if(c==="uk")return "uk";if(c==="sk"||c==="cs")return "sk";if(c==="en")return "en"}
+    return "en";
+  }
+  document.querySelectorAll(".langs button").forEach(function(b){
+    b.addEventListener("click",function(){apply(b.dataset.l);try{localStorage.setItem("navision-lang",cur)}catch(e){}});
+  });
+  apply(pick());
+
+  var btn=document.getElementById("copy"),cmd=document.getElementById("cmd");
+  var text=cmd.textContent.replace(/^\$ /,"");
+  btn.addEventListener("click",function(){
+    function done(k){btn.textContent=word(k);setTimeout(function(){btn.textContent=word("copy")},1600)}
+    function sel(){var r=document.createRange();r.selectNodeContents(cmd);var s=getSelection();s.removeAllRanges();s.addRange(r);done("picked")}
+    if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).then(function(){done("copied")},sel)}else sel();
+  });
+})();
+</script>
+</body>
+</html>

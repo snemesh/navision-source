@@ -1,0 +1,224 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# The graphics card's part of NovaOS's installer (docs/INSTALL.md,
+# «Видеокарта»): what NovaOS needs of the driver, put right where it is
+# not. install-system runs it at every install; the compositor's check at
+# login (nova-report --gpu-check) runs it through nova-sudo when the
+# person presses «Починить». Each step looks first and changes only what
+# is missing, so running it again changes nothing.
+#
+#   install-gpu [--no-driver] [--dry-run]
+#
+#   NVIDIA:  the driver (ubuntu-drivers install), its module for this kernel
+#            (DKMS), a newer driver when the one there is older than
+#            560.35.03 and Ubuntu offers one, nvidia-drm.modeset=1, the EGL
+#            platform for Wayland (libnvidia-egl-wayland1), sleep that keeps
+#            video memory (nvidia-suspend/resume/hibernate,
+#            NVreg_PreserveVideoMemoryAllocations=1);
+#   Intel/AMD: Mesa's GL, EGL and GBM;
+#   any:     nomodeset out of the boot's command line (/etc/default/grub).
+#
+# Its last line is `reboot=yes` or `reboot=no`; lines with «!» say what did
+# not work and what to do by hand. It ends with 1 when a step failed.
+#   --no-driver  leave an NVIDIA card on the driver it has (no packages of NVIDIA)
+#   --dry-run    say what it would do, change nothing; with NOVA_DETECT_ROOT
+#                (tests only: a folder standing for /) it reads that machine
+set -eu
+
+SRC="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+dry=
+driver=1
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --dry-run) dry=1 ;;
+        --no-driver) driver= ;;
+        *) sed -n '11,26p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+    esac
+    shift
+done
+R="${NOVA_DETECT_ROOT:-}"
+# A made-up machine is only ever read: nothing of it reaches the real one.
+[ -z "$R" ] || [ -n "$dry" ] || { echo "install-gpu: NOVA_DETECT_ROOT is for --dry-run only" >&2; exit 2; }
+[ -n "$dry" ] || [ "$(id -u)" -eq 0 ] || { echo "install-gpu: нужны права root: sudo $0" >&2; exit 1; }
+KERNEL=${NOVA_DETECT_KERNEL:-$(uname -r)}
+UBUNTU_DRIVERS=${NOVA_UBUNTU_DRIVERS:-ubuntu-drivers}
+
+say() { printf '  %s\n' "$*"; }
+warn() { printf '  ! %s\n' "$*"; }
+failed=
+reboot=
+initramfs=
+fresh=
+
+# Do it, or in --dry-run say it (on the output as it was: commands' own output goes to /dev/null).
+exec 3>&1
+run() {
+    if [ -n "$dry" ]; then printf '  would: %s\n' "$*" >&3; return 0; fi
+    "$@"
+}
+# Write a file of /etc (under the made-up root in --dry-run).
+put() {
+    if [ -n "$dry" ]; then printf '  would write %s\n' "$1"; return 0; fi
+    printf '%s\n' "$2" >"$1"
+}
+# A package (or any of a pattern, `nvidia-driver-*`) is installed.
+installed() { "$SRC/scripts/deb-installed" --admindir "$R/var/lib/dpkg" "$1"; }
+any() { for f; do [ -e "$f" ] || [ -L "$f" ] && return 0; done; return 1; }
+export DEBIAN_FRONTEND=noninteractive
+apt_install() {
+    run apt-get install -y -q --no-install-recommends "$@" >/dev/null || { warn "apt-get install $* не удался: sudo apt install $*"; failed=1; return 1; }
+}
+
+gpus=
+first_driver=none
+nvidia_modeset=-
+nvidia_version=-
+nomodeset=no
+facts=$("$SRC/scripts/machine-detect")
+while IFS='=' read -r key value; do
+    case "$key" in
+        gpu) gpus="$gpus $value" ;;
+        gpu_driver) first_driver=$value ;;
+        nvidia_modeset) nvidia_modeset=$value ;;
+        nvidia_version) nvidia_version=$value ;;
+        nomodeset) nomodeset=$value ;;
+        secure_boot) secure_boot=$value ;;
+    esac
+done <<EOF
+$facts
+EOF
+
+# The NVIDIA card's own driver: the link of its device (the first card may be another).
+nvidia_driver=none
+for card in "$R"/sys/class/drm/card[0-9]*; do
+    case "${card##*/}" in *-*) continue ;; esac
+    [ "$(cat "$card/device/vendor" 2>/dev/null)" = 0x10de ] || continue
+    nvidia_driver=$(basename "$(readlink "$card/device/driver" 2>/dev/null || echo none)")
+done
+# A card lspci sees without a DRM device (no driver at all) is on the PCI bus only.
+for dev in "$R"/sys/bus/pci/devices/*; do
+    [ "$(cat "$dev/vendor" 2>/dev/null)" = 0x10de ] && [ "$(cut -c1-6 "$dev/class" 2>/dev/null)" = 0x0300 ] || continue
+    case " $gpus " in *" nvidia "*) ;; *) gpus="$gpus nvidia" ;; esac
+done
+module_built() { [ -n "$(find "$R/lib/modules/$KERNEL" -name 'nvidia.ko*' 2>/dev/null | head -n 1)" ]; }
+# A version `580.95.05` as one number to compare: 580095005.
+number() { echo "$1" | awk -F. '{ printf "%d%03d%03d\n", $1, $2, $3 }'; }
+
+case " $gpus " in
+    *" nvidia "*)
+        echo "== Видеокарта NVIDIA"
+        if [ "$nvidia_driver" != nvidia ] && [ -n "$driver" ]; then
+            installed ubuntu-drivers-common || apt_install ubuntu-drivers-common || true
+            say "Ставлю драйвер NVIDIA (ubuntu-drivers install), это может занять несколько минут…"
+            if run "$UBUNTU_DRIVERS" install >/dev/null; then
+                reboot=1
+                fresh=1
+            else
+                warn "ubuntu-drivers install не удался: поставьте драйвер сами (Программы и обновления → Дополнительные драйверы)"
+                failed=1
+            fi
+            # The package is there, the module not for this kernel: DKMS did not build it after an update.
+            if [ -z "$dry" ] && ! module_built && command -v dkms >/dev/null 2>&1; then
+                say "Собираю модуль NVIDIA для ядра $KERNEL (dkms autoinstall)…"
+                dkms autoinstall -k "$KERNEL" >/dev/null 2>&1 || { warn "dkms autoinstall не удался: sudo dkms status, журнал в /var/lib/dkms"; failed=1; }
+            fi
+            # Ubuntu's prebuilt modules (linux-modules-nvidia-*) are signed by
+            # Canonical and load under Secure Boot; only a DKMS build needs a MOK.
+            if [ "${secure_boot:-no}" = yes ] && ! installed "linux-modules-nvidia-*-$KERNEL"; then
+                warn "Secure Boot включён, а драйвер собран из исходников (DKMS): при перезагрузке подтвердите его ключ (MOK, синий экран «Enroll MOK»), иначе он не загрузится"
+            fi
+        elif [ "$nvidia_driver" != nvidia ]; then
+            warn "карта NVIDIA без драйвера NVIDIA (--no-driver): NovaOS может не запуститься"
+        fi
+        # Older than all NovaOS's path wants (GBM 495, explicit sync 555,
+        # fences in KMS 560.35.03): a newer one, when Ubuntu offers it.
+        if [ "$nvidia_version" != - ] && [ -n "$driver" ] && [ "$(number "$nvidia_version")" -lt "$(number 560.35.03)" ]; then
+            newest=$("$UBUNTU_DRIVERS" list 2>/dev/null | tr ', ' '\n\n' | sed -n 's/^nvidia-driver-\([0-9][0-9]*\)$/\1/p' | sort -n | tail -n 1)
+            major=${nvidia_version%%.*}
+            if [ -n "$newest" ] && [ "$newest" -gt "$major" ]; then
+                say "Драйвер NVIDIA $nvidia_version старше 560.35.03: ставлю nvidia-driver-$newest…"
+                if run "$UBUNTU_DRIVERS" install "nvidia:$newest" >/dev/null; then reboot=1; else warn "ubuntu-drivers install nvidia:$newest не удался"; failed=1; fi
+            else
+                warn "драйвер NVIDIA $nvidia_version старше 560.35.03, а новее Ubuntu не предлагает: для этой карты он может быть последним"
+            fi
+        fi
+        if [ "$nvidia_modeset" != Y ]; then
+            put "$R/etc/modprobe.d/nova-nvidia-drm.conf" '# NovaOS (scripts/install-gpu): the compositor drives the display itself (KMS).
+options nvidia-drm modeset=1 fbdev=1'
+            say "nvidia-drm.modeset=1: /etc/modprobe.d/nova-nvidia-drm.conf"
+            initramfs=1
+            reboot=1
+        fi
+        # What a driver installed (now or before) needs besides its module.
+        if [ -e "$R/proc/driver/nvidia/version" ] || [ -n "$fresh" ] || installed 'nvidia-driver-*'; then
+            if ! any "$R"/usr/share/egl/egl_external_platform.d/*nvidia_wayland*; then
+                say "Ставлю libnvidia-egl-wayland1: без неё программы под Wayland рисуют процессором"
+                apt_install libnvidia-egl-wayland1 || true
+            fi
+            units=
+            for pair in nvidia-suspend.service:systemd-suspend nvidia-resume.service:systemd-suspend nvidia-hibernate.service:systemd-hibernate; do
+                unit=${pair%%:*}
+                any "$R/etc/systemd/system/${pair#*:}.service.wants/$unit" || units="$units $unit"
+            done
+            if [ -n "$units" ]; then
+                if any "$R/lib/systemd/system/nvidia-suspend.service" "$R/usr/lib/systemd/system/nvidia-suspend.service"; then
+                    say "Включаю службы сна NVIDIA:$units"
+                    # shellcheck disable=SC2086 # one unit a word
+                    run systemctl enable $units >/dev/null 2>&1 || { warn "systemctl enable$units не удался"; failed=1; }
+                else
+                    warn "у этого драйвера нет служб сна (nvidia-suspend.service): после сна окна могут потерять изображение"
+                fi
+            fi
+            if ! grep -qs '^PreserveVideoMemoryAllocations: 1$' "$R/proc/driver/nvidia/params" \
+                && ! grep -qs '^[^#]*NVreg_PreserveVideoMemoryAllocations=1' "$R"/etc/modprobe.d/*.conf "$R"/lib/modprobe.d/*.conf "$R"/usr/lib/modprobe.d/*.conf; then
+                # /var, not /tmp: the copy of video memory is as big as the card's, and /tmp is often a small tmpfs.
+                put "$R/etc/modprobe.d/nova-nvidia-sleep.conf" '# NovaOS (scripts/install-gpu): keep video memory over sleep (NVIDIA README, «Power Management»).
+options nvidia NVreg_PreserveVideoMemoryAllocations=1 NVreg_TemporaryFilePath=/var'
+                say "видеопамять сохраняется во сне: /etc/modprobe.d/nova-nvidia-sleep.conf"
+                initramfs=1
+                reboot=1
+            fi
+        fi ;;
+esac
+
+# Intel and AMD: Mesa draws there; without its GL, EGL and GBM nothing starts.
+case " $gpus " in
+    *" amd "* | *" intel "*)
+        missing=
+        for p in libgl1-mesa-dri libegl-mesa0 libgbm1; do installed "$p" || missing="$missing $p"; done
+        if [ -n "$missing" ]; then
+            echo "== Mesa"
+            say "Ставлю:$missing"
+            # shellcheck disable=SC2086 # one package a word
+            apt_install $missing || true
+        fi ;;
+esac
+
+# nomodeset keeps every card's driver off the screen: only the firmware's
+# frame buffer is left, drawn by the processor.
+if [ "$nomodeset" = yes ]; then
+    echo "== Загрузка"
+    grub="$R/etc/default/grub"
+    if grep -qs '^GRUB_CMDLINE_LINUX[A-Z_]*=.*nomodeset' "$grub"; then
+        say "Убираю nomodeset из $grub"
+        if [ -z "$dry" ]; then
+            cp -p "$grub" "$grub.nova-backup"
+            # Twice: `nomodeset nomodeset` shares the space between them.
+            sed -i '/^GRUB_CMDLINE_LINUX/ { s/\([" ]\)nomodeset\([" ]\)/\1\2/g; s/\([" ]\)nomodeset\([" ]\)/\1\2/g; s/  */ /g; s/=" /="/; s/ "$/"/ }' "$grub"
+        else
+            say "would: sed nomodeset out of $grub (a copy: $grub.nova-backup)"
+        fi
+        run update-grub >/dev/null 2>&1 || { warn "update-grub не удался: sudo update-grub"; failed=1; }
+        reboot=1
+    else
+        warn "nomodeset задан не в /etc/default/grub (systemd-boot, kernelstub, grub.d): уберите его из параметров загрузки сами"
+        failed=1
+    fi
+fi
+
+if [ -n "$initramfs" ]; then
+    run update-initramfs -u >/dev/null 2>&1 || warn "update-initramfs не удался: sudo update-initramfs -u"
+fi
+echo "reboot=$( [ -n "$reboot" ] && echo yes || echo no)"
+[ -z "$failed" ]

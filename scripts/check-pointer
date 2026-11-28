@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that the pointer lands where it is drawn, against a headless NovaOS.
+
+A headless output has no mouse: its pointer rests in the middle of the
+screen. The test client of `crates/nova-comp/examples/pointer_client.rs`
+prints every pointer position it hears, in its own surface's coordinates.
+Moving its window under the resting pointer (`nova-ctl move`) must give it
+exactly the point it is drawn at, a transparent shadow around the window
+included (`xdg_surface.set_window_geometry`, as Chromium, Electron and GTK
+windows set it); a window that closes over it hands the pointer to the one
+below without the mouse moving. A pointer the client draws itself gets a
+frame callback for every picture, and a Wayland app's drag shows its icon
+under the pointer until the drop. Over a window whose pointer is its own,
+the screenshot picker (⇧⊞4) still shows its crosshair. A window that does
+not read its socket for a second under a 1000 Hz pointer (its frame took
+long) keeps its connection (#2095).
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example pointer_client
+    scripts/check-pointer [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL and POINTER_CLIENT name them. Needs a GPU render node.
+"""
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_png import Png  # noqa: E402
+from headless_wait import until  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+CLIENT = os.environ.get("POINTER_CLIENT") or os.path.join(TARGET, "release", "examples", "pointer_client")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-pointer-")
+os.makedirs(OUT, exist_ok=True)
+SIZE = (1920, 1080)
+POINTER = (SIZE[0] / 2, SIZE[1] / 2)
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Desktop:
+    """A headless NovaOS of its own (the desktop on the monitor is never touched)."""
+
+    def __init__(self):
+        self.socket = "wayland-pointercheck-%d" % os.getpid()
+        conf = tempfile.mkdtemp(prefix="check-pointer-conf-")
+        os.makedirs(os.path.join(conf, "config", "nova"))
+        os.makedirs(os.path.join(conf, "state"))
+        with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+            f.write('{"theme": "light"}')
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(name, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+        self.log = open(os.path.join(OUT, "nova-comp.log"), "w")
+        args = [COMP, "--backend", "headless", "--size", "%dx%d" % SIZE, "--scale", "2"]
+        self.comp = subprocess.Popen(args, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RUNTIME, self.socket)
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        self.clients = []
+
+    def client(self, name, *args):
+        out = open(os.path.join(OUT, name + ".out"), "w+")
+        p = subprocess.Popen([CLIENT, "--title", name, *args], env=self.env, stdout=out, stderr=subprocess.STDOUT)
+        self.clients.append(p)
+        return out
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *args], env=self.env, capture_output=True, text=True)
+
+    def window(self, title):
+        # Right after start the Wayland socket is there before the control
+        # socket answers: no answer yet is no window yet.
+        try:
+            windows = json.loads(self.ctl("windows", "--json").stdout)
+        except json.JSONDecodeError:
+            return None
+        for w in windows:
+            if w["title"] == title:
+                return w
+        return None
+
+    def wait_window(self, title):
+        until = time.time() + 10
+        while time.time() < until:
+            w = self.window(title)
+            if w:
+                return w
+            time.sleep(0.1)
+        raise SystemExit("%s never showed a window" % title)
+
+    def close(self):
+        for p in self.clients:
+            p.terminate()
+        self.comp.terminate()
+        self.comp.wait()
+
+
+def heard(out):
+    """The client's lines so far."""
+    out.flush()
+    with open(out.name) as f:
+        return [line.split() for line in f.read().splitlines()]
+
+
+def last(out, kinds):
+    lines = [l for l in heard(out) if l and l[0] in kinds]
+    return lines[-1] if lines else None
+
+
+def near(line, want):
+    return line is not None and len(line) == 3 and abs(float(line[1]) - want[0]) <= 1 and abs(float(line[2]) - want[1]) <= 1
+
+
+def magenta(path):
+    """How many pixels of a screenshot are the drag icon's magenta."""
+    png = Png(path)
+    return sum(1 for y in range(png.h) for x in range(png.w) if (lambda p: p[0] > 200 and p[1] < 60 and p[2] > 200)(png.rgba(x, y)))
+
+
+def own_cursor(path):
+    """How many pixels of a screenshot are the client's own pointer (blue or green)."""
+    png = Png(path)
+    own = lambda p: (p[0] < 60 and 70 < p[1] < 120 and p[2] > 220) or (p[0] < 60 and p[1] > 170 and 70 < p[2] < 120)
+    return sum(1 for y in range(png.h) for x in range(png.w) if own(png.rgba(x, y)))
+
+
+def dark(path):
+    """How many pixels of a screenshot are dark grey (the crosshair's outline on a light window)."""
+    png = Png(path)
+    return sum(1 for y in range(png.h) for x in range(png.w) if max(png.rgba(x, y)[:3]) < 140)
+
+
+def pointer_burst(d, x, y, moves):
+    """Move the pointer `moves` times back and forth over (x, y), 1000 a
+    second, on one control-socket connection, a request after the other's
+    answer: each move goes to the window under it on a pass of its own, as a
+    1000 Hz mouse's do. Returns the seconds it took."""
+    path = os.path.join(RUNTIME, "nova", "comp-%s.sock" % d.socket)
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    conn.connect(path)
+    reader = conn.makefile("r")
+    start = time.monotonic()
+    for i in range(moves):
+        # The pace of a 1000 Hz mouse, not faster: the compositor keeps 1 MiB
+        # for a client that does not read (programs/wire.rs), ~37 000 moves, and cuts
+        # it off beyond — a flood of 150 000 a second would be.
+        ahead = start + i / 1000 - time.monotonic()
+        if ahead > 0:
+            time.sleep(ahead)
+        req = {"op": "pointer", "x": x + i % 7, "y": y, "click": False}
+        conn.sendall((json.dumps(req) + "\n").encode())
+        reader.readline()
+    conn.close()
+    return time.monotonic() - start
+
+
+def place(d, title, x, y):
+    """Move a window's frame to (x, y); the pointer then rests on its local point."""
+    w = d.window(title)
+    d.ctl("move", str(w["id"]), str(x), str(y), "600", "400")
+    time.sleep(0.6)
+    f = d.window(title)["frame"]
+    return POINTER[0] - f["x"], POINTER[1] - f["y"]
+
+
+def main():
+    d = Desktop()
+    try:
+        print("a window with a 24 px shadow, moved under a pointer at rest")
+        shadowed = d.client("shadowed", "--shadow", "24")
+        d.wait_window("shadowed")
+        for x, y in ((500, 300), (700, 380)):
+            lx, ly = place(d, "shadowed", x, y)
+            line = last(shadowed, ("enter", "motion"))
+            want = (lx + 24, ly + 24)
+            check(near(line, want), "it hears the point it is drawn at, its shadow included: %s, want %.0f %.0f" % (line, *want))
+
+        print("a window without a shadow over it")
+        plain = d.client("plain")
+        d.wait_window("plain")
+        lx, ly = place(d, "plain", 500, 300)
+        line = last(plain, ("enter", "motion"))
+        check(near(line, (lx, ly)), "the top one hears the point it is drawn at: %s, want %.0f %.0f" % (line, lx, ly))
+        check(last(shadowed, ("enter", "motion", "leave")) == ["leave"], "the one below lost the pointer")
+
+        print("the top window closes under the pointer at rest")
+        d.ctl("close", str(d.window("plain")["id"]))
+        time.sleep(0.8)
+        f = d.window("shadowed")["frame"]
+        want = (POINTER[0] - f["x"] + 24, POINTER[1] - f["y"] + 24)
+        line = last(shadowed, ("enter", "motion", "leave"))
+        check(line is not None and line[0] == "enter" and near(line, want), "the window below gets it back at once: %s, want enter %.0f %.0f" % (line, *want))
+        d.ctl("close", str(d.window("shadowed")["id"]))
+        until(lambda: d.window("shadowed") is None, "the shadowed window to close", waiting_on=[d.comp])
+
+        print("a pointer the client draws itself, redrawn on every frame callback")
+        own = d.client("own-cursor", "--own-cursor")
+        d.wait_window("own-cursor")
+        place(d, "own-cursor", 660, 340)
+        time.sleep(1.0)
+        frames = [l for l in heard(own) if l[:2] == ["cursor", "frame"]]
+        check(len(frames) >= 10, "it is told to draw its next picture again and again: %d callbacks in a second" % len(frames))
+
+        print("the screenshot picker over it: its crosshair, not the window's pointer")
+        x, y = int(POINTER[0]), int(POINTER[1])
+        d.ctl("pointer", str(x), str(y))
+        time.sleep(0.4)
+        region = "%d,%d,40,40" % (x - 20, y - 20)
+        mine, picking = os.path.join(OUT, "own-cursor.png"), os.path.join(OUT, "picker-crosshair.png")
+        d.ctl("screenshot", mine, "--region", region, "--cursor")
+        check(own_cursor(mine) > 100, "the window's own pointer is drawn: %d pixels" % own_cursor(mine))
+        d.ctl("shot", "area")
+        time.sleep(0.5)
+        d.ctl("screenshot", picking, "--region", region, "--cursor")
+        check(own_cursor(picking) == 0 and dark(picking) > 20, "picking an area, the crosshair stands for it: %d of its pixels, %d of the crosshair's" % (own_cursor(picking), dark(picking)))
+        # The right button cancels the picker.
+        d.ctl("pointer", str(x), str(y), "--right-click")
+        time.sleep(0.3)
+
+        print("the picker opened while the window holds the pointer (a button down on it)")
+        d.ctl("pointer", str(x), str(y), "--press")
+        time.sleep(0.3)
+        d.ctl("shot", "area")
+        time.sleep(0.3)
+        # It names its pointer again as the pointer moves, as Chromium does.
+        d.ctl("pointer", str(x + 2), str(y))
+        time.sleep(0.4)
+        held = os.path.join(OUT, "picker-held.png")
+        d.ctl("screenshot", held, "--region", region, "--cursor")
+        check(own_cursor(held) == 0 and dark(held) > 20, "the window lets go, the crosshair stands: %d of its pixels, %d of the crosshair's" % (own_cursor(held), dark(held)))
+        d.ctl("pointer", str(x + 2), str(y), "--release")
+        d.ctl("pointer", str(x + 2), str(y), "--right-click")
+        time.sleep(0.3)
+        d.ctl("close", str(d.window("own-cursor")["id"]))
+        time.sleep(0.5)
+
+        print("a Wayland app's drag shows its icon under the pointer")
+        dragger = d.client("dragger", "--drag")
+        d.wait_window("dragger")
+        place(d, "dragger", 660, 340)
+        x, y = int(POINTER[0]), int(POINTER[1])
+        d.ctl("pointer", str(x), str(y))
+        time.sleep(0.3)
+        d.ctl("pointer", str(x), str(y), "--press")
+        time.sleep(0.5)
+        check(["drag", "started"] in heard(dragger), "a press starts its drag")
+        x, y = x + 100, y + 60
+        d.ctl("pointer", str(x), str(y))
+        time.sleep(0.5)
+        region = "%d,%d,60,60" % (x - 40, y - 40)
+        during, after = os.path.join(OUT, "drag.png"), os.path.join(OUT, "dropped.png")
+        d.ctl("screenshot", during, "--region", region, "--cursor")
+        lit = magenta(during)
+        check(lit > 1000, "its 40 px icon goes with the pointer, 20 px up and left of it: %d magenta pixels" % lit)
+        d.ctl("pointer", str(x), str(y), "--release")
+        time.sleep(0.5)
+        d.ctl("screenshot", after, "--region", region, "--cursor")
+        check(magenta(after) == 0, "and is gone after the drop")
+        d.ctl("close", str(d.window("dragger")["id"]))
+        until(lambda: d.window("dragger") is None, "the dragger's window to close", waiting_on=[d.comp])
+
+        print("a window that does not read for a second under a moving pointer keeps its connection (#2095)")
+        lagging = d.client("lagging")
+        d.wait_window("lagging")
+        place(d, "lagging", 660, 340)
+        x, y = int(POINTER[0]), int(POINTER[1])
+        proc = d.clients[-1]
+        motions = lambda: len([l for l in heard(lagging) if l and l[0] == "motion"])
+        before = motions()
+        # Stopped as a window whose frame takes a second: it reads nothing.
+        os.kill(proc.pid, signal.SIGSTOP)
+        # Each move is a motion and a frame, 28 bytes, written on its own pass:
+        # the socket takes ~278 such writes, and wayland-backend kept 4 KiB more.
+        moves = 1000
+        took = pointer_burst(d, x, y, moves)
+        os.kill(proc.pid, signal.SIGCONT)
+        print("  (%d moves over it in %.2f s while it read nothing)" % (moves, took))
+
+        def cut():
+            d.log.flush()
+            with open(d.log.name) as f:
+                return [l.strip() for l in f if "cut off a client" in l]
+
+        until(lambda: cut() or motions() - before >= moves, "it to hear the moves, or to be cut off", waiting_on=[d.comp, proc])
+        check(not cut(), "NovaOS cut off no client: %s" % (cut()[-1] if cut() else "none"))
+        check(motions() - before >= moves, "it heard every move once it read again: %d of %d" % (motions() - before, moves))
+        check(proc.poll() is None and d.window("lagging") is not None, "its window is still there, its program still runs")
+    finally:
+        d.close()
+    print("client output and the log in %s" % OUT)
+    if failures:
+        print("%d check(s) failed" % len(failures))
+        sys.exit(1)
+    print("all checks passed")
+
+
+main()

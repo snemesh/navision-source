@@ -1,0 +1,21 @@
+# Claude agents of NovaOS desktop %i that has its own Claude account.
+# Agents run here, not in the Claude Desktop window, so a restart of NovaOS
+# (which closes the windows) does not stop their work; the window, claude.ai/code
+# or the phone only shows the sessions. Desktop 1 uses claude-remote.service
+# with the main login. Set up with: scripts/nova-agents add %i
+[Unit]
+Description=Claude agents for NovaOS desktop %i (~/projects)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/projects
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=CLAUDE_CONFIG_DIR=%h/.claude-%i
+ExecStart=%h/.local/bin/claude remote-control --name %H-%i
+Restart=always
+RestartSec=15
+StandardOutput=null
+
+[Install]
+WantedBy=default.target

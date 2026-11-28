@@ -1,0 +1,102 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: FSL-1.1-ALv2 -->
+<!-- Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com> -->
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NovaOS · Плавное появление ответа</title>
+<style>
+*{box-sizing:border-box}body{margin:0;padding:32px;background:#dce0ed;color:#262636;font:14px/1.5 system-ui,sans-serif}
+h1,h2,p{margin:0}header{max-width:1540px;margin:0 auto 24px}h1{font-size:25px;letter-spacing:-.6px}
+header p{margin:7px 0 20px;color:#626477;max-width:900px}.controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+button,select{font:inherit;border:1px solid #c3c3d5;background:#f8f8ff;color:#39394e;border-radius:10px;padding:9px 13px;cursor:pointer}
+button:focus-visible,select:focus-visible{outline:3px solid #8773ed;outline-offset:2px}.primary{background:#725cdf;color:#fff;border-color:#725cdf}
+label{display:flex;gap:8px;align-items:center;color:#626477;font-size:13px}.status{font-size:12px;color:#65677c;margin-top:14px;min-height:20px}
+.stage{max-width:1540px;margin:auto;display:grid;grid-template-columns:1fr 1fr;gap:24px}
+.window{--surface:#f8f8ff;--card:#fff;--ink:#292938;--muted:#8a8ca3;--line:#e2e1ef;--link:#7760df;
+background:var(--surface);color:var(--ink);border-radius:20px;overflow:hidden;border:1px solid #ffffffab;box-shadow:0 18px 60px #34314f19}
+.dark{--surface:#1e1e29;--card:#262632;--ink:#e9e9f2;--muted:#a1a1b7;--line:#393849;--link:#b6a2ff;border-color:#454355}
+.bar{display:flex;align-items:center;height:48px;padding:0 18px;border-bottom:1px solid var(--line);gap:6px;color:var(--muted);font-size:12px}
+.dot{width:10px;height:10px;background:#c0bdce;border-radius:50%}.dot:first-child{background:#e78b9e}.title{margin-left:12px}
+.chat{padding:34px 32px 24px;min-height:540px;display:flex;flex-direction:column}.user{align-self:flex-end;background:var(--card);border:1px solid var(--line);border-radius:15px;padding:11px 16px;margin-bottom:30px;font-size:14px}
+.agent{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:7px;margin-bottom:12px}.spark{background:linear-gradient(130deg,#9c7fff,#5cbde7);width:17px;height:17px;border-radius:6px}
+.answer{font-size:17px;line-height:1.85;letter-spacing:.01px;min-height:258px;overflow-wrap:break-word}.answer p{margin-bottom:17px}
+.answer a{color:var(--link);text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--link) 30%,transparent);text-underline-offset:4px}
+.fresh{animation:appear var(--fade) ease-out both}
+.fog{animation:fog var(--fade) cubic-bezier(.25,.1,.25,1) both}
+@keyframes appear{from{opacity:.18}to{opacity:1}}
+@keyframes fog{0%{opacity:0;filter:blur(9px)}30%{opacity:.12;filter:blur(6px)}65%{opacity:.66;filter:blur(2.5px)}100%{opacity:1;filter:blur(0)}}
+.composer{margin-top:auto;border:1px solid #b7a2ff;border-radius:19px;background:var(--card);box-shadow:0 0 0 5px #9575ef0e;display:flex;align-items:center;gap:12px;padding:14px 15px;color:var(--muted)}
+.plus{font-size:25px;line-height:1}.placeholder{flex:1;font-size:15px}.send{width:31px;height:31px;border-radius:50%;border:1px solid var(--line);display:grid;place-items:center;font-size:18px}
+.meta{padding-top:15px;display:flex;gap:18px;font-size:11px;color:var(--muted)}.notes{max-width:1540px;margin:22px auto 0;display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+.notes section{padding:16px 19px;border-radius:14px;background:#ffffff66}.notes h2{font-size:14px;margin-bottom:5px}.notes p{font-size:12px;color:#626477}
+@media(prefers-reduced-motion:reduce){.fresh,.fog{animation:none;opacity:1;filter:none}}
+@media(max-width:1100px){.stage{grid-template-columns:1fr;max-width:760px}.notes{max-width:760px}.chat{min-height:530px}}
+@media(max-width:650px){body{padding:18px}.chat{padding:26px 22px}.answer{font-size:16px}.notes{grid-template-columns:1fr}h1{font-size:22px}}
+</style>
+<header><h1>Текст появляется мягко, сохраняя темп ответа</h1>
+<p>Новые слова выходят из тумана: сначала размыты и почти прозрачны, затем набирают чёткость. Прочитанный текст остаётся неподвижным.
+Макет показывает один и тот же ответ в светлой и тёмной теме.</p>
+<div class="controls"><button class="primary" id="play">Повторить ответ</button>
+<button id="pause" disabled>Пауза</button>
+<label>Эффект <select id="effect"><option value="fog" selected>Из тумана</option><option value="fade">Только прозрачность</option><option value="none">Без эффекта</option></select></label>
+<label>Проявление <select id="duration"><option value="400">400 мс · быстро</option><option value="650" selected>650 мс · из тумана</option><option value="900">900 мс · медленно</option></select></label>
+<label>Поступление <select id="packets"><option value="stream">Небольшими частями</option><option value="burst">Крупными порциями</option><option value="all">Весь ответ сразу</option></select></label>
+</div><p class="status" role="status" aria-live="polite">Нажмите «Повторить ответ», чтобы увидеть анимацию.</p></header>
+<main class="stage"></main>
+<template id="chat"><div class="bar"><i class="dot"></i><i class="dot"></i><i class="dot"></i><span class="title">Помощник · Проверка вывода текста</span></div>
+<section class="chat"><div class="user">Что получилось с проверкой?</div><div class="agent"><i class="spark"></i>NovaOS</div>
+<div class="answer" aria-label="Ответ агента"></div><div class="composer"><span class="plus">+</span><span class="placeholder">Напишите задачу или ответ…</span><span class="send">↑</span></div>
+<div class="meta"><span>Проект NovaOS</span><span>Автономно</span><span>Макет анимации</span></div></section></template>
+<div class="notes"><section><h2>Только новый текст</h2><p>Заметное размытие растворяется за 650 мс. Буквы и строки не двигаются и не мерцают повторно.</p></section>
+<section><h2>Темп агента сохраняется</h2><p>Полученные слова появляются сразу. Проявление не создаёт очередь и не замедляет готовый ответ.</p></section>
+<section><h2>Спокойно после ответа</h2><p>Анимация заканчивается вместе с проявлением последних букв. При уменьшении движения эффект отключается.</p></section></div>
+<script>
+const paragraphs=[
+ [{text:'Проверка завершена. Ответ остаётся цельным, даже когда параллельно приходят новости подзадач.'}],
+ [{text:'Раздел в Настройках ведёт другая задача. Наш '},{text:'PR',link:true},{text:' меняет данные этого раздела, а не его вид, но пересечься с тем чатом может.'}],
+ [{text:'Буквы проявляются мягко. Ссылки, выделение и переносы сохраняют привычное поведение.'}]
+];
+const segmenter=new Intl.Segmenter('ru',{granularity:'grapheme'});
+const textParts=paragraphs.map(p=>p.map(r=>({...r,chars:Array.from(segmenter.segment(r.text),s=>s.segment)})));
+const windows=[],stage=document.querySelector('.stage');
+for(const dark of [false,true]){const w=document.createElement('article');w.className='window'+(dark?' dark':'');w.setAttribute('aria-label',dark?'Тёмная тема':'Светлая тема');w.append(document.querySelector('#chat').content.cloneNode(true));stage.append(w);windows.push(w)}
+const play=document.querySelector('#play'),pause=document.querySelector('#pause'),status=document.querySelector('.status');
+const duration=document.querySelector('#duration'),effect=document.querySelector('#effect'),packets=document.querySelector('#packets');
+let queue=[],at=0,frame=0,last=0,stopped=false,remaining=0;
+const reduced=matchMedia('(prefers-reduced-motion: reduce)');
+function prepare(){
+ queue=[];at=0;
+ const targets=windows.map(w=>{const a=w.querySelector('.answer');a.replaceChildren();return paragraphs.map(()=>{const p=document.createElement('p');a.append(p);return p})});
+ textParts.forEach((p,pi)=>p.forEach(run=>{
+  const places=targets.map(paras=>{const node=document.createElement(run.link?'a':'span');if(run.link){node.href='#';node.setAttribute('aria-label','Пример ссылки PR');node.onclick=e=>e.preventDefault()}paras[pi].append(node);return node});
+  for(const char of run.chars)queue.push({char,places});
+ }));
+}
+function append(count,animate){
+ const amount=Math.min(count,queue.length-at);
+ for(let i=0;i<amount;i++){
+  const item=queue[at++];
+  item.places.forEach(place=>{
+   if(!animate){place.append(document.createTextNode(item.char));return}
+   const span=document.createElement('span');span.textContent=item.char;span.className=effect.value==='fog'?'fog':'fresh';span.style.setProperty('--fade',duration.value+'ms');
+   span.addEventListener('animationend',()=>{span.replaceWith(document.createTextNode(item.char))},{once:true});place.append(span);
+  });
+ }
+}
+function tick(now){
+ frame=0;if(stopped)return;
+ if(now-last>=remaining){
+  last=now;const mode=packets.value;
+  append(mode==='all'?queue.length:mode==='burst'?42:4,effect.value!=='none'&&!reduced.matches);
+  remaining=mode==='burst'?430:65;
+ }
+ if(at<queue.length)frame=requestAnimationFrame(tick);
+ else{pause.disabled=true;status.textContent='Ответ готов. Новые кадры больше не запрашиваются.'}
+}
+function start(){cancelAnimationFrame(frame);prepare();stopped=false;last=0;remaining=0;pause.disabled=false;pause.textContent='Пауза';status.textContent='Идёт пример ответа…';frame=requestAnimationFrame(tick)}
+play.onclick=start;pause.onclick=()=>{stopped=!stopped;pause.textContent=stopped?'Продолжить':'Пауза';if(stopped){cancelAnimationFrame(frame);frame=0;status.textContent='Пауза.'}else{last=performance.now();status.textContent='Идёт пример ответа…';frame=requestAnimationFrame(tick)}};
+for(const el of [duration,effect,packets])el.onchange=start;
+start();
+</script>
+</html>

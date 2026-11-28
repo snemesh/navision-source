@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check choosing the wallpaper against a headless NovaOS.
+
+Settings → Обои is open on a still desktop (no drift, no star dust). A
+click on a preview and `nova-ctl wallpaper` must change the desktop and
+the glass over it at once and keep the choice in settings.json; an id
+the design tokens do not have is refused with the ones there are; the
+dark theme recolors the same wallpaper, and a new session starts with
+it. With the waves' motion on, a new wallpaper dissolves in over the old
+one (450 ms): half way the desktop is a mix of the two, and it ends on
+the new one alone.
+
+Every step waits for what it looks at, not for a stretch of the wall
+clock: the Settings app is a process of its own, and on a loaded CI
+runner it drew its window seconds after nova-comp was up, so a click at a
+fixed time landed on the bare desktop (#886). A click waits for the
+preview's place among the app's hits, a look after a change waits for
+settings.json to keep it, and the dissolve is slowed with all motion on
+the software renderer (`headless_desk.slow_motion`) and caught half way
+from the moment the change was kept.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins
+    scripts/check-wallpaper [OUT_DIR]
+
+Screenshots stay in OUT_DIR (a temporary directory by default). The
+binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP and
+NOVA_CTL name them. Needs a GPU render node.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import slow_env, slow_motion  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-wallpaper-")
+os.makedirs(OUT, exist_ok=True)
+SIZE = (1920, 1080)
+# Where Settings → Обои puts things on a 1920×1080 screen at scale 1: the
+# desktop left and right of the window, and the window's glass under its
+# last cards. The previews are found by their hits (`Desktop.preview`).
+DESK = [(120, 300), (1800, 820)]
+GLASS = (1100, 760)
+# Аврора: the second of the theme's wallpapers (WallpaperAction::Pick).
+AURORA = "Pick(1)"
+# How long the Settings app may take to show its page, and a change to
+# be kept. A cold app draws in ~60 ms on a quiet machine; a CI runner
+# beside three other headless jobs took seconds. Only a hang reaches it:
+# the check then fails saying what it waited for.
+UI_WAIT = 30.0
+POLL = 0.05
+# The dissolve's length (`nova_shell_live::wallpaper::CHANGE`) and where in
+# it the mix is looked at: its middle, where the ease-in-out is steepest
+# and the mix is farthest from either end.
+DISSOLVE = 0.45
+MIDWAY = 0.45
+# The end is looked at this long after the dissolve's: its last frame is
+# drawn, and the waves are still (they wait 1.5 s of quiet).
+END_AFTER = 0.3
+
+failures = []
+
+
+def wait_for(cond, limit=UI_WAIT):
+    """`cond()`'s first truthy value within `limit` seconds, else None."""
+    until = time.time() + limit
+    while True:
+        got = cond()
+        if got or time.time() > until:
+            return got
+        time.sleep(POLL)
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Png:
+    """Pixels of an RGBA PNG as NovaOS writes it (Sub filter, rows on their own)."""
+
+    def __init__(self, path):
+        data = open(path, "rb").read()
+        pos, idat = 8, []
+        while pos < len(data):
+            length = int.from_bytes(data[pos:pos + 4], "big")
+            kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + length]
+            pos += 12 + length
+            if kind == b"IHDR":
+                self.w = int.from_bytes(body[:4], "big")
+            elif kind == b"IDAT":
+                idat.append(body)
+        self.raw = zlib.decompress(b"".join(idat))
+        self.stride = self.w * 4
+
+    def px(self, x, y):
+        start = y * (self.stride + 1)
+        kind, line = self.raw[start], bytearray(self.raw[start + 1:start + 1 + self.stride])
+        if kind == 1:
+            for i in range(4, (x + 1) * 4):
+                line[i] = (line[i] + line[i - 4]) & 0xFF
+        elif kind != 0:
+            raise ValueError("row filter %d: only None and Sub are decoded" % kind)
+        return tuple(line[x * 4:x * 4 + 3])
+
+
+def apart(a, b, by=8):
+    return max(abs(p - q) for p, q in zip(a, b)) > by
+
+
+class Desktop:
+    """A headless NovaOS of its own (the desktop on the monitor is never touched)."""
+
+    def __init__(self, conf, name, slow=1.0):
+        self.socket = "wayland-wallcheck-%d-%s" % (os.getpid(), name)
+        self.conf = conf
+        env = dict(os.environ)
+        for var in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(var, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+        env.update(slow_env(slow))
+        self.log = open(os.path.join(OUT, "nova-comp-%s.log" % name), "w")
+        args = [COMP, "--backend", "headless", "--size", "%dx%d" % SIZE, "--settings", "1"]
+        self.comp = subprocess.Popen(args, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RUNTIME, self.socket)
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        # Settings → Обои is up once the app has told where its previews
+        # are, and drawn once the screen settles.
+        if not wait_for(lambda: self.preview(AURORA)):
+            raise SystemExit("Settings → Обои showed no previews in %.0f s, see %s" % (UI_WAIT, self.log.name))
+        self.ctl("settle")
+
+    def preview(self, pick):
+        """The middle of the preview whose press does `pick`, or None."""
+        p = self.ctl("hits", "--json", pick)
+        try:
+            hits = json.loads(p.stdout) if p.returncode == 0 else []
+        except json.JSONDecodeError:
+            hits = []
+        h = next(iter(hits), None)
+        return (str(round(h["x"] + h["w"] / 2)), str(round(h["y"] + h["h"] / 2))) if h else None
+
+    def click(self, pick):
+        x, y = self.preview(pick)
+        self.ctl("pointer", x, y, "--click")
+
+    def kept(self, wallpaper):
+        """Until settings.json keeps `wallpaper`: the change is made then."""
+        if not wait_for(lambda: self.saved() == wallpaper):
+            raise SystemExit("settings.json did not keep %s in %.0f s (%r), see %s" % (wallpaper, UI_WAIT, self.saved(), self.log.name))
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *args], env=self.env, capture_output=True, text=True)
+
+    def shot(self, name, wait=0.4):
+        """The screen once the last change is drawn (after `wait` seconds)."""
+        time.sleep(wait)
+        path = os.path.join(OUT, name + ".png")
+        p = self.ctl("screenshot", path)
+        if p.returncode != 0:
+            raise SystemExit("screenshot failed: %s" % p.stderr.strip())
+        return Png(path)
+
+    def saved(self):
+        # NovaOS writes the file from a thread of its own: a read can come
+        # between its truncating and its writing.
+        try:
+            with open(os.path.join(self.conf, "config", "nova", "settings.json")) as f:
+                return json.load(f).get("wallpaper")
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def close(self):
+        self.comp.terminate()
+        self.comp.wait()
+
+
+def main():
+    conf = tempfile.mkdtemp(prefix="check-wallpaper-conf-")
+    os.makedirs(os.path.join(conf, "config", "nova"))
+    os.makedirs(os.path.join(conf, "state"))
+    with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+        # Still and light at any hour: two frames of one look are the same.
+        json.dump({"dust": False, "motion": False, "theme": "light"}, f)
+
+    d = Desktop(conf, "first")
+    try:
+        print("the default wallpaper, Рассвет")
+        dawn = d.shot("dawn")
+
+        print("a click on the preview of Аврора")
+        d.click(AURORA)
+        d.kept("aurora")
+        d.ctl("settle")
+        aurora = d.shot("aurora")
+        check(d.saved() == "aurora", "settings.json keeps it (%r)" % d.saved())
+        check(all(apart(dawn.px(*p), aurora.px(*p)) for p in DESK), "the desktop changed: %s → %s" % ([dawn.px(*p) for p in DESK], [aurora.px(*p) for p in DESK]))
+        check(apart(dawn.px(*GLASS), aurora.px(*GLASS), 1), "the glass took its tint at once: %s → %s" % (dawn.px(*GLASS), aurora.px(*GLASS)))
+
+        print("nova-ctl wallpaper night, then an id there is not")
+        p = d.ctl("wallpaper", "night")
+        check(p.returncode == 0, "accepted (%s)" % (p.stderr.strip() or "ok"))
+        d.kept("night")
+        d.ctl("settle")
+        night = d.shot("night")
+        check(d.saved() == "night", "settings.json keeps it (%r)" % d.saved())
+        check(all(apart(aurora.px(*p), night.px(*p)) for p in DESK), "the desktop changed again")
+        p = d.ctl("wallpaper", "nebula")
+        check(p.returncode != 0 and "dawn, aurora, dusk, night" in p.stderr, "refused with the ids there are: %s" % p.stderr.strip())
+        check(d.saved() == "night", "and nothing changed")
+
+        print("the dark theme")
+        d.ctl("theme", "dark")
+        d.ctl("settle")
+        dark = d.shot("night-dark")
+        check(all(sum(dark.px(*p)) < sum(night.px(*p)) for p in DESK), "the same wallpaper, darker: %s" % [dark.px(*p) for p in DESK])
+    finally:
+        d.close()
+
+    print("a new session")
+    d = Desktop(conf, "again")
+    try:
+        again = d.shot("night-dark-again")
+        check(all(not apart(again.px(*p), dark.px(*p), 2) for p in DESK), "starts with the wallpaper chosen: %s, was %s" % ([again.px(*p) for p in DESK], [dark.px(*p) for p in DESK]))
+    finally:
+        d.close()
+
+    print("with the waves' motion on, Аврора dissolves in over Рассвет")
+    moving = tempfile.mkdtemp(prefix="check-wallpaper-conf-")
+    os.makedirs(os.path.join(moving, "config", "nova"))
+    os.makedirs(os.path.join(moving, "state"))
+    with open(os.path.join(moving, "config", "nova", "settings.json"), "w") as f:
+        json.dump({"dust": False, "motion": True, "theme": "light"}, f)
+    # Slowed on the software renderer, where a screenshot of 1920×1080
+    # takes a hundred milliseconds and more on a loaded runner: 450 ms
+    # would be over before it was taken.
+    slow = slow_motion()
+    d = Desktop(moving, "dissolve", slow)
+    try:
+        # The dissolve begins as the change is made, and settings.json
+        # keeps it right after: the middle is counted from there.
+        d.click(AURORA)
+        d.kept("aurora")
+        began, length = time.time(), DISSOLVE * slow
+        mid = d.shot("dissolve-mid", wait=length * MIDWAY)
+        # Right after its end: the waves drift only once the screen has
+        # been quiet for 1.5 s (`ambient::QUIET`), and the dissolve's
+        # frames are not quiet.
+        end = d.shot("dissolve-end", wait=max(0.0, began + length + END_AFTER - time.time()))
+
+        def between(p):
+            pairs = [(a, m, b) for a, m, b in zip(dawn.px(*p), mid.px(*p), aurora.px(*p)) if abs(a - b) > 8]
+            return bool(pairs) and all(min(a, b) + 1 < m < max(a, b) - 1 for a, m, b in pairs)
+        check(all(between(p) for p in DESK), "half way, a mix of the two: %s between %s and %s" % ([mid.px(*p) for p in DESK], [dawn.px(*p) for p in DESK], [aurora.px(*p) for p in DESK]))
+        check(all(not apart(end.px(*p), aurora.px(*p), 2) for p in DESK), "then Аврора alone, nothing of Рассвет under it: %s" % [end.px(*p) for p in DESK])
+    finally:
+        d.close()
+
+    print("screenshots and logs in %s" % OUT)
+    if failures:
+        print("%d check(s) failed" % len(failures))
+        sys.exit(1)
+    print("all checks passed")
+
+
+main()

@@ -1,0 +1,75 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Check that scripts/nova-portals asks the session bus to read its service
+# files again only once all of them are as it leaves them (#2526): the bus
+# does not watch the folder, so a file written (or removed) after the call is
+# not known to it until the next login. A HOME of the check's, a release made
+# of empty programs, and busctl, systemctl, xdg-mime and
+# dbus-update-activation-environment made up: nothing of the session is touched.
+#
+# - a first start: at ReloadConfig the bus sees the file chooser's, the file
+#   manager's and the keyring prompter's activation files;
+# - a release without nova-portal but with the prompter: the bus is still
+#   asked, and sees the prompter's file;
+# - a release that lost the prompter: at ReloadConfig its file is gone already.
+#
+#   scripts/check-portals
+set -eu
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+fails=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1: $2"; fails=$((fails + 1)); }
+
+SERVICES="$T/home/.local/share/dbus-1/services"
+PROMPTER=org.gnome.keyring.SystemPrompter.service
+mkdir -p "$T/stub" "$T/home"
+# busctl: at each ReloadConfig, the service files the bus would read now.
+cat >"$T/stub/busctl" <<EOF
+#!/bin/sh
+case "\$*" in *ReloadConfig*) { echo reload; ls "$SERVICES" 2>/dev/null || true; } >>"$T/seen" ;; esac
+exit 0
+EOF
+for s in systemctl xdg-mime dbus-update-activation-environment; do printf '#!/bin/sh\nexit 0\n' >"$T/stub/$s"; done
+chmod +x "$T/stub/"*
+
+# release NAME PROGRAM...: a release holding nova-portals and these programs; it runs there.
+release() {
+    R="$T/$1"
+    shift
+    mkdir -p "$R/scripts" "$R/target/release"
+    cp "$ROOT/scripts/nova-portals" "$R/scripts/nova-portals"
+    for b in "$@"; do
+        printf '#!/bin/sh\nexit 0\n' >"$R/target/release/$b"
+        chmod +x "$R/target/release/$b"
+    done
+    rm -f "$T/seen"
+    env -i HOME="$T/home" PATH="$T/stub:/usr/bin:/bin" "$R/scripts/nova-portals" 2>/dev/null || true
+    seen=$(tail -n +"$(grep -n '^reload$' "$T/seen" 2>/dev/null | tail -n 1 | cut -d: -f1)" "$T/seen" 2>/dev/null || true)
+}
+sees() { if printf '%s\n' "$seen" | grep -qx "$2"; then ok "$1"; else bad "$1" "$(echo $seen)"; fi; }
+sees_not() { if printf '%s\n' "$seen" | grep -qx "$2"; then bad "$1" "$(echo $seen)"; else ok "$1"; fi; }
+
+release first nova-portal nova-files nova-keyring-prompter nova-editor nova-view
+sees "a first start: the bus is asked to read its files again" reload
+sees "and then sees the file chooser's" org.freedesktop.impl.portal.desktop.nova.service
+sees "the file manager's" org.freedesktop.FileManager1.service
+sees "and the keyring prompter's" "$PROMPTER"
+
+rm -rf "$T/home"
+mkdir -p "$T/home"
+release no-portal nova-keyring-prompter
+sees "without nova-portal the bus is asked all the same" reload
+sees "and sees the keyring prompter's file" "$PROMPTER"
+
+release no-prompter nova-portal
+sees "a release that lost the prompter: the bus is asked" reload
+sees_not "after its file was removed" "$PROMPTER"
+
+if [ "$fails" -ne 0 ]; then
+    echo "check-portals: $fails failed" >&2
+    exit 1
+fi
+echo "check-portals: all passed"

@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check scripts/nova-wireplumber-fixes against the installed WirePlumber,
+in a PipeWire and a WirePlumber of their own (policy only: no sound cards,
+no Bluetooth; the session's sound is never touched):
+
+- the fixed scripts load without errors;
+- when the chosen output goes, the one chosen before it comes back, not the
+  one with the higher priority: speakers (1009) chosen, then a USB card
+  (1109) before them, then headphones; the headphones go — the speakers
+  return. The same history without the fix gives the USB card: that run is
+  shown too, so the check is seen to catch the bug (13.11: AirPods went and
+  the sound went to the microphone's headphone jack).
+
+Without PipeWire or WirePlumber, or with a WirePlumber the fixes do not
+apply to (fixed upstream), it skips.
+
+    scripts/check-wireplumber-fixes
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_wait import Stuck, until  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FIXES = os.path.join(ROOT, "scripts", "nova-wireplumber-fixes")
+failures = []
+
+
+def check(ok, what):
+    print(("ok   " if ok else "FAIL ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def wait(pred, what, procs):
+    """Whether `pred` came true before the processes stopped working on it."""
+    try:
+        return bool(until(pred, what, waiting_on=procs))
+    except Stuck as e:
+        print(f"info: {e}")
+        return False
+
+
+class Sound:
+    """A PipeWire and a WirePlumber of their own in `tmp`."""
+
+    def __init__(self, tmp, fixed):
+        self.env = dict(os.environ)
+        for k in ("PIPEWIRE_REMOTE", "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER"):
+            self.env.pop(k, None)
+        run = os.path.join(tmp, "run")
+        os.makedirs(run, mode=0o700)
+        self.env.update({
+            "XDG_RUNTIME_DIR": run,
+            "PIPEWIRE_RUNTIME_DIR": run,
+            "XDG_CONFIG_HOME": os.path.join(tmp, "config"),
+            "XDG_STATE_HOME": os.path.join(tmp, "state"),
+            "XDG_DATA_HOME": os.path.join(tmp, "data"),
+        })
+        if fixed:
+            subprocess.run([FIXES], env=self.env, check=True, capture_output=True)
+        self.log = open(os.path.join(tmp, "wp.log"), "w+")
+        self.procs = [subprocess.Popen(["pipewire"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)]
+        self.up = wait(lambda: os.path.exists(os.path.join(run, "pipewire-0")), "a private PipeWire", self.procs)
+        if self.up:
+            self.procs.append(subprocess.Popen(["wireplumber", "-p", "policy"], env=self.env, stdout=self.log, stderr=subprocess.STDOUT))
+            self.up = wait(lambda: "WirePlumber" in self.wpctl("status").stdout, "WirePlumber", self.procs)
+
+    def wpctl(self, *args):
+        return subprocess.run(["wpctl", *args], env=self.env, capture_output=True, text=True)
+
+    def sink(self, name, priority):
+        props = (f"{{ factory.name = support.null-audio-sink node.name = {name} node.description = {name} "
+                 f"media.class = Audio/Sink priority.session = {priority} priority.driver = {priority} "
+                 "audio.position = [ FL FR ] object.linger = true }")
+        subprocess.run(["pw-cli", "create-node", "adapter", props], env=self.env, capture_output=True, text=True)
+        found = []
+        wait(lambda: found.append(self.node_id(name)) or found[-1] is not None, f"the sink {name}", self.procs)
+        return found[-1]
+
+    def node_id(self, name):
+        out = subprocess.run(["pw-cli", "ls", "Node"], env=self.env, capture_output=True, text=True).stdout
+        current = None
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith("id "):
+                current = line.split()[1].rstrip(",")
+            elif line.startswith("node.name") and line.split("=", 1)[1].strip().strip('"') == name:
+                return current
+        return None
+
+    def default(self):
+        out = self.wpctl("inspect", "@DEFAULT_AUDIO_SINK@").stdout
+        for line in out.splitlines():
+            if "node.name" in line:
+                return line.split("=", 1)[1].strip().strip('"')
+        return None
+
+    def choose(self, node_id, name):
+        self.wpctl("set-default", node_id)
+        return wait(lambda: self.default() == name, f"{name} as the output", self.procs)
+
+    def stop(self):
+        for p in reversed(self.procs):
+            p.terminate()
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+
+def scenario(fixed):
+    """Speakers, a USB card and headphones chosen in turn; the headphones go.
+    Returns the output WirePlumber falls back to, and its log."""
+    tmp = tempfile.mkdtemp(prefix="wp-fixes-")
+    sound = Sound(tmp, fixed)
+    try:
+        if not sound.up:
+            return None, "PipeWire or WirePlumber did not start"
+        speakers = sound.sink("nova-speakers", 1009)
+        usb = sound.sink("nova-usb-card", 1109)
+        phones = sound.sink("nova-headphones", 2010)
+        if None in (speakers, usb, phones):
+            return None, "the test sinks were not created"
+        # The history, newest first: headphones, speakers, USB card.
+        for node, name in ((usb, "nova-usb-card"), (speakers, "nova-speakers"), (phones, "nova-headphones")):
+            if not sound.choose(node, name):
+                return None, f"{name} was not taken as the output"
+        subprocess.run(["pw-cli", "destroy", phones], env=sound.env, capture_output=True)
+        wait(lambda: sound.default() not in (None, "nova-headphones"), "a new output after the headphones went", sound.procs)
+        sound.log.seek(0)
+        return sound.default(), sound.log.read()
+    finally:
+        sound.stop()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# 77: scripts/check-rework and check-ci count it as skipped, not passed.
+SKIP_CODE = 77
+if not all(shutil.which(p) for p in ("pipewire", "wireplumber", "wpctl", "pw-cli")):
+    print("SKIP: no PipeWire or WirePlumber here")
+    sys.exit(SKIP_CODE)
+plan = subprocess.run([FIXES, "--check"], env=dict(os.environ, XDG_DATA_HOME=tempfile.mkdtemp(prefix="wp-plan-")), capture_output=True, text=True).stdout
+if "fixed copy" not in plan:
+    print("SKIP: the installed WirePlumber does not need these fixes")
+    print(plan)
+    sys.exit(SKIP_CODE)
+
+fallback, log = scenario(fixed=True)
+check(fallback == "nova-speakers", f"with the fixes the speakers chosen before come back (got {fallback})")
+check("autoswitch-bluetooth-profile" not in log or "error" not in log.lower(), "the fixed scripts load without errors")
+if fallback != "nova-speakers":
+    print(log[-3000:])
+plain, _ = scenario(fixed=False)
+print(f"info: without the fixes WirePlumber falls back to {plain} (the bug: nova-usb-card)")
+
+print(f"{'FAILED' if failures else 'passed'}: {len(failures)} failure(s)")
+sys.exit(1 if failures else 0)

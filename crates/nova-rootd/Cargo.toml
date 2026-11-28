@@ -1,0 +1,25 @@
+[package]
+name = "nova-rootd"
+description = "NovaOS's root broker: runs a command as root once the user allowed it in NovaOS's polkit dialog, which shows the command whole"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nova-rootd"
+path = "src/main.rs"
+
+[dependencies]
+nova-log.workspace = true
+nova-panic.workspace = true
+nova-envguard = { path = "../nova-envguard" }
+nova-root = { path = "../nova-root" }
+async-channel = "2"
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[lints]
+workspace = true

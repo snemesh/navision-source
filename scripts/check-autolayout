@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the layout switcher against a headless NovaOS.
+
+Keys go in through the virtual keyboard (`nova-ctl keyboard`), the way a
+keyboard device's do; the test client of
+`crates/nova-comp/examples/pointer_client.rs` prints every key and the
+layout group it hears, and the text the window would show is rebuilt from
+them on a us,ru board. Checked: a Russian word typed on the us layout is
+retyped in Russian as the space goes down and the layout stays Russian; an
+English one typed on ru the other way; the words before it that no
+dictionary settles alone (a name) go with it; a short word is fixed
+together with the word after it; a capital typed with a long Shift is part
+of its word; a word an arrow went through is not fixed by its end alone;
+Enter fixes nothing; a double left Shift puts a fix
+back, and the word is not fixed again; a double Shift mid-word switches
+the word; with the switcher off nothing changes.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example pointer_client
+    scripts/check-autolayout [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL and POINTER_CLIENT name them. Needs a GPU render node.
+"""
+
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+CLIENT = os.environ.get("POINTER_CLIENT") or os.path.join(TARGET, "release", "examples", "pointer_client")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-autolayout-")
+os.makedirs(OUT, exist_ok=True)
+
+SHIFT, SPACE, BACKSPACE, ENTER = 42, 57, 14, 28
+# Evdev codes of a US board and what they type in us and ru.
+ROWS = [(16, "qwertyuiop[]", "йцукенгшщзхъ"), (30, "asdfghjkl;'", "фывапролджэ"), (44, "zxcvbnm,./", "ячсмитьбю."), (41, "`", "ё")]
+US_SHIFT = dict(zip("`[];',./", "~{}:\"<>?"))
+KEYS = {}
+for first, us, ru in ROWS:
+    for i, (u, r) in enumerate(zip(us, ru)):
+        KEYS[first + i] = (u, r, US_SHIFT.get(u, u.upper()), "," if r == "." else r.upper())
+US_CODE = {v[0]: k for k, v in KEYS.items()}
+US_CODE.update({v[2]: k for k, v in KEYS.items()})
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def strokes(us_text):
+    """`nova-ctl keyboard` steps for text spelled with the keys of a US board."""
+    steps = []
+    for c in us_text:
+        if c == " ":
+            steps.append(str(SPACE))
+        elif c == "\n":
+            steps.append(str(ENTER))
+        else:
+            code = US_CODE[c]
+            shifted = KEYS[code][0] != c
+            steps += ["+42", str(code), "-42"] if shifted else [str(code)]
+    return steps
+
+
+def screen(lines):
+    """The text a window shows after these key events, and the layout group."""
+    text, group, shift = [], 0, False
+    for words in lines:
+        if words[0] == "mods":
+            shift, group = bool(int(words[1]) & 1), int(words[3])
+        elif words[0] == "key" and words[2] == "pressed":
+            code = int(words[1])
+            if code == BACKSPACE:
+                if text:
+                    text.pop()
+            elif code == SPACE:
+                text.append(" ")
+            elif code == ENTER:
+                text.append("\n")
+            elif code in KEYS:
+                text.append(KEYS[code][group + 2 * shift])
+    return "".join(text), group
+
+
+class Desktop:
+    """A headless NovaOS of its own with a us,ru keyboard."""
+
+    def __init__(self):
+        self.socket = "wayland-autolayout-%d" % os.getpid()
+        conf = tempfile.mkdtemp(prefix="check-autolayout-conf-")
+        os.makedirs(os.path.join(conf, "config", "nova"))
+        os.makedirs(os.path.join(conf, "state"))
+        self.settings = os.path.join(conf, "config", "nova", "settings.json")
+        with open(self.settings, "w") as f:
+            f.write('{"theme": "light", "layouts": ["us", "ru"]}')
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(name, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+        self.log = open(os.path.join(OUT, "nova-comp.log"), "w")
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "1920x1080"], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        until = time.time() + 10
+        while not os.path.exists(os.path.join(RUNTIME, self.socket)):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        self.out = open(os.path.join(OUT, "client.out"), "w+")
+        self.client = subprocess.Popen([CLIENT, "--title", "typing"], env=self.env, stdout=self.out, stderr=subprocess.STDOUT)
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *args], env=self.env, capture_output=True, text=True, timeout=30)
+
+    def heard(self):
+        self.out.flush()
+        with open(self.out.name) as f:
+            return [line.split() for line in f.read().splitlines() if line.strip()]
+
+    def wait_focus(self):
+        until = time.time() + 10
+        while time.time() < until:
+            if self.ctl("windows").returncode == 0 and any(l == ["focus"] for l in self.heard()):
+                return
+            time.sleep(0.1)
+        raise SystemExit("the test window never got the keyboard")
+
+    def group(self, lines=None):
+        """The layout group the client heard last."""
+        return next((w for w in reversed(self.heard() if lines is None else lines) if w[0] == "mods"), ["mods", "0", "0", "0"])
+
+    def type(self, *steps):
+        """Keys in, then what the window shows of what they typed, and the group."""
+        mark = len(self.heard())
+        r = self.ctl("keyboard", *steps)
+        if r.returncode != 0:
+            raise SystemExit("nova-ctl keyboard: %s" % (r.stderr or r.stdout))
+        time.sleep(0.3)
+        heard = self.heard()
+        return screen([self.group(heard[:mark])] + heard[mark:])
+
+    def reset(self):
+        """A click in the window: the switcher starts a new run, layout back to us."""
+        self.ctl("pointer", "960", "540", "--click")
+        if self.group()[3] != "0":
+            self.ctl("keyboard", "+56", "+42", "-42", "-56")  # Alt+Shift
+            time.sleep(0.2)
+
+    def close(self):
+        self.client.terminate()
+        self.comp.terminate()
+        self.comp.wait()
+
+
+def main():
+    d = Desktop()
+    try:
+        d.wait_focus()
+        d.ctl("pointer", "960", "540", "--click")
+        double_shift = ["42", "42"]
+
+        text, group = d.type(*strokes("ghbdtn "))
+        check((text, group) == ("привет ", 1), "ghbdtn → «привет » on ru: %r %d" % (text, group))
+        text, group = d.type(*strokes("rfr ltkf? "))
+        check((text, group) == ("как дела, ", 1), "typed on in Russian, nothing fixed: %r" % text)
+        text, group = d.type(*strokes("hello "))
+        check((text, group) == ("hello ", 0), "руддщ → «hello » on us: %r %d" % (text, group))
+
+        d.reset()
+        text, _ = d.type(*strokes("z nt,z "))
+        check(text == "я тебя ", "a short word is fixed with the next one: %r" % text)
+
+        d.reset()
+        text, group = d.type(*strokes("Yehceknfy ytdthjznyj "))
+        check((text, group) == ("Нурсултан невероятно ", 1), "the words before go with the one that shows the layout: %r" % text)
+
+        d.reset()
+        mark = len(d.heard())
+        d.ctl("keyboard", "+42", "34")
+        time.sleep(0.4)
+        d.ctl("keyboard", "-42", *strokes("hbdtn "))
+        time.sleep(0.3)
+        heard = d.heard()
+        text, group = screen([d.group(heard[:mark])] + heard[mark:])
+        check((text, group) == ("Привет ", 1), "a capital with a long Shift is part of its word: %r" % text)
+
+        d.reset()
+        text, group = d.type(*(strokes("ghb") + ["105", "106"] + strokes("dtn ")))
+        check((text, group) == ("ghbdtn ", 0), "an arrow inside a word: its end alone is not fixed: %r" % text)
+
+        d.reset()
+        text, group = d.type(*strokes("ghbdtn\n"))
+        check((text, group) == ("ghbdtn\n", 0), "Enter fixes nothing: %r" % text)
+
+        d.reset()
+        text, group = d.type(*(strokes("ghbdtn ") + double_shift))
+        check((text, group) == ("ghbdtn ", 0), "double Shift puts the fix back: %r %d" % (text, group))
+        text, group = d.type(*strokes("ghbdtn "))
+        check((text, group) == ("ghbdtn ", 0), "and the word is not fixed again: %r" % text)
+        with open(d.settings) as f:
+            check('"ghbdtn"' in f.read(), "the word is kept in settings.json")
+
+        d.reset()
+        text, group = d.type(*(strokes("ntrc") + double_shift))
+        check((text, group) == ("текс", 1), "double Shift mid-word switches the word: %r %d" % (text, group))
+
+        d.reset()
+        text, group = d.type(*(["+42", "30", "-42", "+42"] + double_shift[:1]))
+        check(group == 0, "Shift+A between the taps is no double Shift")
+        d.ctl("keyboard", "-42")
+
+        d.reset()
+        r = d.ctl("autolayout", "--auto", "off")
+        check(r.returncode == 0, "nova-ctl autolayout --auto off: %s" % (r.stderr or "ok"))
+        text, group = d.type(*strokes("ghbdtn "))
+        check((text, group) == ("ghbdtn ", 0), "switched off, nothing is fixed: %r" % text)
+        text, group = d.type(*double_shift)
+        check((text, group) == ("привет ", 1), "double Shift still switches the last word: %r %d" % (text, group))
+    finally:
+        d.close()
+    print("\n%d failed" % len(failures) if failures else "\nall ok")
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()

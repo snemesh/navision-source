@@ -1,0 +1,329 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: FSL-1.1-ALv2 -->
+<!-- Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com> -->
+<html lang="ru" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>Navision · Настройки, макет v2</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>/*KIT_CSS*/</style>
+<style>
+/* Макет: только то, чего в ките нет (поиск, карточка, группа «Программы», метки перемен). */
+:root{--acc:#4B5DDF;--acc-top:#7F97F8;--acc-tile:#4B5DDF;--side:236px;--moved:#3B95D6;--gone:#D9805F}
+:root[data-theme="dark"]{--acc-tile:#6B7DF0}
+html,body{height:auto;overflow:auto}
+body{min-height:100vh;user-select:none;background:
+  radial-gradient(1100px 700px at 12% 8%,color-mix(in srgb,#F7C6B5 70%,transparent) 0,transparent 60%),
+  radial-gradient(1000px 800px at 92% 18%,color-mix(in srgb,#9CCFF0 70%,transparent) 0,transparent 55%),
+  radial-gradient(900px 700px at 50% 105%,color-mix(in srgb,#D7B9F2 75%,transparent) 0,transparent 60%),var(--wall)}
+:root[data-theme="dark"] body{background:
+  radial-gradient(1100px 700px at 12% 8%,rgba(124,92,255,.28) 0,transparent 60%),
+  radial-gradient(1000px 800px at 92% 18%,rgba(54,201,240,.18) 0,transparent 55%),var(--wall)}
+.top{max-width:1120px;margin:0 auto;padding:22px 20px 14px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.top h1{font:700 20px/24px Inter,sans-serif;letter-spacing:-.01em}
+.top .seg{margin:0 0 0 auto}
+.top label{display:flex;align-items:center;gap:8px;font:400 13px/18px Inter,sans-serif;color:var(--text2);cursor:pointer}
+.view{display:none;max-width:1120px;margin:0 auto;padding:0 20px 48px}
+.view.on{display:block}
+#mock .win{position:relative;left:auto;top:auto;width:100%;height:max(620px,calc(100vh - 110px));--side:236px}
+#mock .wbody{position:relative;flex:1;min-height:0}
+/* Полоса окна: назад и вперёд, заголовок раздела со строкой о нём, кнопки окна. */
+.strip{position:absolute;left:var(--side);right:0;top:0;height:52px;display:flex;align-items:center;gap:8px;padding:0 14px 0 20px;z-index:2}
+.rb{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;color:var(--text2);background:var(--tile-strong);box-shadow:0 1px 0 var(--edge),0 6px 14px -8px var(--ws2),inset 0 1px 0 var(--rim1),inset 0 0 0 .5px var(--hair-soft)}
+.rb:hover{color:var(--text)}.rb:disabled{opacity:.4;cursor:default}
+.rb svg.i{width:14px;height:14px}
+.strip h3{font:700 16px/20px Inter,sans-serif;letter-spacing:-.01em;margin-left:10px;white-space:nowrap}
+.strip p{font:400 13px/20px Inter,sans-serif;color:var(--text2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
+.strip .wb{display:flex;gap:8px;margin-left:auto}
+#mock .setmain{top:52px;padding-top:8px}
+#mock .setside{padding-top:8px}
+/* Поиск над боковой панелью и карточка аккаунта. */
+.sfind{flex:none;display:flex;align-items:center;gap:8px;height:30px;margin:2px 0 8px;padding:0 10px;border-radius:999px;color:var(--text2);background:var(--gr-bands),var(--gr-fill);box-shadow:inset 0 .7px 1.4px rgba(var(--gl-sh),var(--gr-top)),inset 0 -.5px 0 rgba(255,255,255,var(--gr-lip)),inset 0 0 0 .5px rgba(var(--gl-edge),calc(var(--gl-hairA) * .8))}
+.sfind input{flex:1;min-width:0;border:0;outline:0;background:none;font:400 14px/18px Inter,sans-serif;color:var(--text)}
+.sfind input::placeholder{color:var(--text2)}
+.setside button.acard{height:52px;gap:12px;margin-bottom:2px}
+.acard .av{flex:none;width:36px;height:36px;border-radius:50%;display:grid;place-items:center;color:#fff;font:600 15px/1 Inter,sans-serif;background:linear-gradient(160deg,var(--agent1),var(--agent2));box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 4px 10px -5px var(--agent1)}
+.acard span.t{display:flex;flex-direction:column;min-width:0}
+.acard b{font:600 14px/18px Inter,sans-serif}
+.acard small{font:400 12px/16px Inter,sans-serif;color:var(--text2)}
+.setside hr{flex:none;border:0;height:1px;margin:6px 8px;background:var(--line)}
+.setside .glab{flex:none;padding:8px 8px 4px;font:600 11px/14px Inter,sans-serif;letter-spacing:.04em;text-transform:uppercase;color:var(--text2)}
+.setside button .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.setside .hit{height:auto;min-height:32px;padding:5px 8px;white-space:normal}
+.setside .hit small{display:block;color:var(--text2);font-size:12px}
+.setside .none{padding:10px 8px;color:var(--text2);font-size:13px}
+/* Управление в строке. */
+.sr.go{cursor:pointer;border-radius:14px}.sr.go:hover{background:var(--line)}
+.sr .val{font:400 13px/18px Inter,sans-serif;color:var(--text2);display:flex;align-items:center;gap:6px}
+.sr .val svg.i{width:14px;height:14px}
+.sr .sl{width:220px}
+.pk{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 8px 0 12px;border-radius:999px;font:500 13px/1 Inter,sans-serif;background:var(--tile-strong);box-shadow:0 1px 0 var(--edge),0 6px 14px -8px var(--ws2),inset 0 1px 0 var(--rim1),inset 0 -1px 0 var(--edge-in),inset 0 0 0 .5px var(--hair-soft)}
+.pk svg.i{width:12px;height:12px;color:var(--text2);transform:rotate(90deg)}
+.sr.lit{animation:lit 1.8s ease}
+@keyframes lit{0%,45%{background:color-mix(in srgb,var(--acc) 16%,transparent)}100%{background:transparent}}
+.wallrow{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:12px}
+.wallrow button{display:flex;flex-direction:column;gap:8px;font:500 13px/18px Inter,sans-serif;color:var(--text2)}
+.wallrow i{display:block;aspect-ratio:16/9;border-radius:12px;box-shadow:0 0 0 .5px var(--edge)}
+.wallrow .on{color:var(--text)}.wallrow .on i{box-shadow:0 0 0 2px var(--acc),0 0 0 5px color-mix(in srgb,var(--acc) 20%,transparent)}
+/* Мониторы: экраны картинкой и масштаб карточками, как в macOS. */
+.mons{display:flex;align-items:flex-end;justify-content:center;gap:28px;padding:22px 16px 16px}
+.mons button,.scales button{display:flex;flex-direction:column;align-items:center;font:500 13px/18px Inter,sans-serif;color:var(--text2)}
+.mons i{display:grid;place-items:center;margin-bottom:10px;border-radius:10px;background:linear-gradient(140deg,#9CCFF0,#D7B9F2 60%,#F7C6B5);box-shadow:0 0 0 3px #1B1D2E,0 10px 20px -10px var(--ws2)}
+.mons i b{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;font:600 13px/1 Inter,sans-serif;font-style:normal;color:#1B1D2E;background:rgba(255,255,255,.8)}
+.mons .on{color:var(--text)}.mons .on i{box-shadow:0 0 0 3px #1B1D2E,0 0 0 5px var(--ring-gap),0 0 0 7px var(--acc-top)}
+.mons small,.scales small{font:400 12px/16px Inter,sans-serif;color:var(--text2)}
+.scales{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;padding:14px}
+.scales i{display:grid;place-items:center;width:100%;aspect-ratio:16/10;margin-bottom:8px;border-radius:10px;background:var(--tile-strong);box-shadow:0 0 0 .5px var(--edge),inset 0 1px 0 var(--rim1)}
+.scales em{font:600 16px/1 Inter,sans-serif;font-style:normal;color:var(--text)}
+.scales .on{color:var(--text)}.scales .on i{box-shadow:0 0 0 2px var(--acc),0 0 0 5px color-mix(in srgb,var(--acc) 20%,transparent)}
+#page .sn p{white-space:normal}
+/* Вкладки страницы, заголовок группы с кнопками, поля. */
+#page .seg.tabs{margin:22px 0 4px}
+#page>.seg.tabs+*{margin-top:14px}
+.sh.hd{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:32px}
+.sh.hd small{margin-left:10px;font:400 12.5px/16px Inter,sans-serif;color:var(--text2)}
+.sh.hd .seg{margin:0}.sh.hd .btns{display:flex;align-items:center;gap:8px}
+.colh{width:112px;text-align:center;font:600 12px/16px Inter,sans-serif;color:var(--text2)}
+.sh.hd:has(.colh){padding-right:16px}
+.btns.cols4{gap:8px}
+.sr.wrap .srb:has(.cols4){flex-wrap:nowrap}.srb:has(.cols4) .srt small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.strip h3 a{color:var(--text2);cursor:pointer;font-weight:600}.strip h3 a:hover{color:var(--text)}.strip h3 i{font-style:normal;color:var(--text2);margin:0 8px;font-weight:400}
+.fld{height:30px;padding:0 12px;border:0;outline:0;border-radius:999px;font:400 13px/18px Inter,sans-serif;color:var(--text);background:var(--gr-bands),var(--gr-fill);box-shadow:inset 0 .7px 1.4px rgba(var(--gl-sh),var(--gr-top)),inset 0 -.5px 0 rgba(255,255,255,var(--gr-lip)),inset 0 0 0 .5px rgba(var(--gl-edge),calc(var(--gl-hairA) * .8))}
+.srb:has(>.btns>.fld[style*='flex:1']) .srt{flex:none}
+.fld::placeholder{color:var(--text2)}
+.pk span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;text-align:left}
+/* Звуки: событие одной строкой, библиотека, длина звука. */
+.sr.evr{align-items:center;gap:12px}
+.rb.play{flex:none}.rb.play svg.i{width:13px;height:13px;fill:currentColor;stroke:none;margin-left:1px}
+.chg{display:inline-block;width:7px;height:7px;margin:0 6px 1px;border-radius:50%;background:var(--acc)}
+.sr.evr.cur{background:color-mix(in srgb,var(--acc) 10%,transparent)}
+.sr.cutr{padding-left:56px;background:color-mix(in srgb,var(--acc) 5%,transparent)}
+.star{width:28px;height:28px;font-size:16px;color:color-mix(in srgb,var(--text2) 45%,transparent)}.star.on{color:#E8A33D}
+.lab2{display:flex;justify-content:space-between;font:500 14px/18px Inter,sans-serif}.lab2 span{color:var(--text2);font-weight:400}
+.pbar{height:6px;margin:8px 0 6px;border-radius:3px;background:var(--track)}.pbar i{display:block;height:100%;border-radius:3px;background:linear-gradient(90deg,var(--acc-top),var(--acc-tile))}
+.sub2{font:400 12.5px/16px Inter,sans-serif;color:var(--text2)}
+.bars{display:flex;gap:16px}.bars label{width:150px;font:400 12px/16px Inter,sans-serif;color:var(--text2)}.bars span{display:flex;justify-content:space-between}.bars b{font-weight:500;color:var(--text)}
+.bars i{display:block;height:6px;margin-top:5px;border-radius:3px;background:linear-gradient(90deg,var(--acc-top),var(--acc-tile)) 0/var(--v) 100% no-repeat,var(--track)}
+/* Голос: карточки провайдеров и голосов; шрифты переписки. */
+.provs,.vtiles,.fonts{display:grid;gap:12px;padding:12px}
+.provs,.vtiles{grid-template-columns:repeat(3,minmax(0,1fr))}.fonts{grid-template-columns:repeat(4,minmax(0,1fr))}
+:is(.provs button,.vtiles .vt){cursor:pointer;display:flex;align-items:center;gap:12px;height:60px;padding:0 14px;border-radius:14px;text-align:left;background:var(--tile-top);box-shadow:inset 0 0 0 .5px var(--hair-soft)}
+:is(.provs button,.vtiles .vt,.fonts button).on{box-shadow:0 0 0 2px var(--acc),0 0 0 5px color-mix(in srgb,var(--acc) 20%,transparent)}
+:is(.provs button,.vtiles .vt)>span{display:flex;flex-direction:column;flex:1;min-width:0}
+:is(.provs,.vtiles,.fonts) b{font:600 14px/18px Inter,sans-serif}
+:is(.provs,.vtiles,.fonts) small{font:400 12px/16px Inter,sans-serif;color:var(--text2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+:is(.provs button,.vtiles .vt)>svg.i{color:var(--tick)}
+.provs i{flex:none;width:34px;height:34px;border-radius:9px;display:grid;place-items:center;color:#fff;font:600 15px/1 Inter,sans-serif;font-style:normal;box-shadow:inset 0 1px 0 rgba(255,255,255,.35)}
+.provs u{display:inline-block;width:7px;height:7px;margin-right:6px;border-radius:50%;background:var(--ok)}.provs u.warn{background:var(--warn)}
+#page .srt{flex-basis:240px;padding:8px 0}#page .srt small{white-space:normal}
+.sg>.pages::before{display:none}
+.chip{padding:3px 10px;border-radius:999px;font:500 12.5px/18px Inter,sans-serif;background:var(--tile-strong);box-shadow:inset 0 0 0 .5px var(--hair-soft)}
+.srb>.chip,.srb>.val{margin-left:0!important}
+.found{padding:14px 16px;display:flex;flex-direction:column;gap:10px;font:400 14px/20px Inter,sans-serif}
+.found>b{font:600 14px/18px Inter,sans-serif}
+.found>div{display:flex;align-items:baseline;gap:12px}
+.bdg{flex:none;width:98px;text-align:center;padding:1px 0;border-radius:999px;font:600 12px/18px Inter,sans-serif}
+.bdg.fact{color:var(--danger);background:color-mix(in srgb,var(--danger) 14%,transparent)}.bdg.likely{color:#B97A12;background:color-mix(in srgb,var(--warn) 20%,transparent)}.bdg.note{color:var(--text2);background:var(--track)}
+.pages{display:flex;justify-content:center;gap:6px;padding:0 0 12px}.pages i{width:6px;height:6px;border-radius:50%;background:var(--track)}.pages i.on{background:var(--acc)}
+.fonts button{display:flex;flex-direction:column;align-items:center;gap:2px;padding:14px 8px;border-radius:14px;background:var(--tile-top);box-shadow:inset 0 0 0 .5px var(--hair-soft)}
+.fonts em{font-size:26px;line-height:34px;font-style:normal;color:var(--text)}.fonts span{font:500 13px/18px Inter,sans-serif}
+/* Метки перемен. */
+.mk.new{color:#02A37D;background:color-mix(in srgb,#02A37D 14%,transparent)}.mk.have{color:#7A4AE6;background:color-mix(in srgb,#7A4AE6 13%,transparent)}
+.dot.new{background:#02A37D}
+body.noprop .prop{display:none!important}
+.grp+.grp,.grp+.sh,.sg+.grp,.sn+.grp,.seg+.grp,.sh+.grp{margin-top:22px}.grp>.sh+.sg{margin-top:8px}
+.sl2{display:flex;align-items:center;gap:10px;font:400 12px/16px Inter,sans-serif;color:var(--text2)}.sl2 .sl{width:180px}
+.mk{display:inline-block;margin-left:8px;padding:0 7px;border-radius:999px;font:600 11px/17px Inter,sans-serif;vertical-align:1px;white-space:nowrap;color:var(--moved);background:color-mix(in srgb,var(--moved) 14%,transparent)}
+.mk.gone{color:var(--gone);background:color-mix(in srgb,var(--gone) 16%,transparent)}
+.dot{flex:none;width:7px;height:7px;border-radius:50%;background:var(--moved)}
+body:not(.marks) :is(.mk,.dot){display:none}
+/* Вкладки с текстом. */
+.doc{border-radius:26px;padding:24px 28px}
+.doc h3{font:700 17px/22px Inter,sans-serif;margin:22px 0 10px}.doc h3:first-child{margin-top:0}
+.doc table{width:100%;border-collapse:collapse;font:400 13.5px/19px Inter,sans-serif}
+.doc th{text-align:left;font-weight:600;color:var(--text2);padding:7px 10px;border-bottom:1px solid var(--hair)}
+.doc td{padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+.doc ol,.doc ul{padding-left:20px;font:400 14px/21px Inter,sans-serif}.doc li{margin:6px 0}
+.doc p{font:400 14px/21px Inter,sans-serif;color:var(--text2)}
+</style>
+</head>
+<body class="marks">
+<div class="top">
+  <h1>Настройки Navision — макет</h1>
+  <label><input type="checkbox" id="marks" checked> Показывать, что изменилось</label>
+  <label><input type="checkbox" id="props" checked> Показывать предложения</label>
+  <label><input type="checkbox" id="dark"> Тёмная тема</label>
+  <div class="seg" id="tabs"><button data-v="mock" class="on">Макет</button><button data-v="map">Что куда переехало</button><button data-v="why">Что не так сейчас</button></div>
+</div>
+
+<section class="view on" id="mock">
+  <div class="win focused">
+    <div class="wbody setwrap">
+      <nav class="setside" id="side"></nav>
+      <div class="strip">
+        <button class="rb" id="back" aria-label="Назад"></button><button class="rb" id="fwd" aria-label="Вперёд"></button>
+        <h3 id="ttl"></h3><p id="lead"></p>
+        <div class="wb"><button class="rb" data-w="min"></button><button class="rb" data-w="max"></button><button class="rb" data-w="x"></button></div>
+      </div>
+      <div class="setmain"><section id="page"></section></div>
+    </div>
+  </div>
+</section>
+<section class="view" id="map"><div class="glass doc" id="mapdoc"></div></section>
+<section class="view" id="why"><div class="glass doc" id="whydoc"></div></section>
+
+<script>
+/*KIT_ICONS*/
+Object.assign(P,{
+  user:'<circle cx="12" cy="8" r="3.6"/><path d="M5 20a7 7 0 0 1 14 0"/>',
+  mic:'<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0"/><path d="M12 18v3"/>',
+  wave:'<path d="M4 10v4"/><path d="M8 7v10"/><path d="M12 4v16"/><path d="M16 8v8"/><path d="M20 10v4"/>',
+  doc:'<path d="M7 3h7l5 5v13H7z"/><path d="M14 3v5h5"/><path d="M10 13h6"/><path d="M10 17h6"/>',
+  mouse:'<rect x="7" y="3" width="10" height="18" rx="5"/><path d="M12 7v3"/>',
+  min:'<path d="M6 12h12"/>'
+});
+const ic=n=>`<svg class="i" viewBox="0 0 24 24">${P[n]||''}</svg>`;
+const $=s=>document.querySelector(s);
+const mk=t=>`<span class="mk">из «${t}»</span>`;
+
+// Боковая панель: карточка, группы системы, затем программы.
+// [ключ, имя, значок, градиент, строка под заголовком]
+const SEC={
+  acc:['Аккаунты','user','--g-mint','Claude, Codex, Telegram, ключи и свои серверы'],
+  wifi:['Wi‑Fi','wifi','--g-acc','Сети поблизости, сохранённые сети и скрытая сеть'],
+  bt:['Bluetooth','bt','--g-sky','Клавиатуры, мыши, наушники и другие устройства'],
+  look:['Внешний вид','sun','--g-acc','Тема, акцент и стекло окон'],
+  wall:['Обои','image','--g-peach','Атлас или холмы, движение и звёздная пыль'],
+  dock:['Стол и Док','dock','--g-rose','Док, верхняя панель и окна'],
+  mon:['Мониторы','monitor','--g-mint','Размер интерфейса, разрешение, частота и яркость'],
+  sounds:['Звук','vol','--g-rose','Выход, вход и звуки интерфейса'],
+  focus:['Фокус','moon','--g-focus','Не беспокоить и другие режимы'],
+  power:['Питание','pulse','--g-mint','Режим питания, потребление и батареи устройств'],
+  speech:['Голос','wave','--g-peach','Как говорит Navision: чей голос, какой и как звучит'],
+  voice:['Диктовка','mic','--g-sky','Голосовой ввод: клавиша, распознавание и словарь'],
+  kbd:['Клавиатура','keyboard','--g-mint','Языки, переключение, автоисправление и клавиатуры Apple'],
+  mouse:['Мышь и трекпад','mouse','--g-sky','Указатель, прокрутка и нажатия'],
+  report:['О системе','doc','--g-focus','Версия, обновления и отчёт для разработчиков'],
+  ai:['Помощник','spark','--g-focus','Агенты, модели и что им можно'],
+  term:['Терминал','term','--g-acc','Шрифт, размер, курсор и печать по буквам'],
+  shot:['Снимки и запись','shot','--g-rose','⇧ Super 3 — экран, 4 — область, 5 — панель снимков и записи'],
+};
+const SIDE=[['wifi','bt'],['look','wall','dock','mon'],['sounds','speech','voice','focus'],['kbd','mouse'],['power','report']];
+const PROP={focus:1,power:1};
+const APPS=['term','shot'];
+const MOVED={mon:1,sounds:1,dock:1,voice:1,bt:1,report:1,kbd:1};
+
+/*PAGES*/
+const rootOf=k=>SUB[k]?rootOf(SUB[k][0]):k, nameOf=k=>SUB[k]?SUB[k][1]:SEC[k][0], leadOf=k=>SUB[k]?SUB[k][2]:SEC[k][3];
+
+const S={cur:'look',hist:['look'],at:0};
+const sq=(i,g)=>`<span class="sq" style="--g:var(${g})">${ic(i)}</span>`;
+const navBtn=(k,on)=>`<button data-go="${k}" class="${on?'on':''} ${PROP[k]?'prop':''}">${sq(SEC[k][1],SEC[k][2])}<span class="nm">${SEC[k][0]}</span>${PROP[k]?'<span class="dot new" title="Предложение: новый раздел"></span>':MOVED[k]?'<span class="dot" title="Страница изменилась"></span>':''}</button>`;
+function drawSide(){
+  const q=$('#q')?$('#q').value.trim().toLowerCase():'', r=rootOf(S.cur);
+  let h='';
+  if(q){
+    const hits=[];
+    for(const k in PG){const nm=nameOf(k);
+      if(nm.toLowerCase().includes(q))hits.push([k,nm,'']);
+      allRows(k).forEach(([t,sub,tab])=>{if((t+' '+sub).toLowerCase().includes(q))hits.push([k,t,nm,tab])});}
+    h=hits.length?hits.slice(0,24).map(([k,t,w,tab])=>`<button class="hit" data-go="${k}" data-lit="${t}" data-tab="${tab?tab.join(':'):''}"><span>${t}${w?`<small>${w}</small>`:''}</span></button>`).join(''):'<div class="none">Ничего не найдено</div>';
+  }else{
+    h=`<button class="acard ${r==='acc'?'on':''}" data-go="acc"><span class="av">S</span><span class="t"><b>demo</b><small>Аккаунты и ключи</small></span></button><hr>`+
+      SIDE.map(g=>g.map(k=>navBtn(k,r===k)).join('')).join('<hr>')+
+      `<hr><div class="glab">Программы</div>`+APPS.map(k=>navBtn(k,r===k)).join('');
+  }
+  const side=$('#side');
+  if(!$('#q')){side.innerHTML=`<label class="sfind">${ic('search')}<input id="q" placeholder="Поиск"></label><div id="nav" style="display:contents"></div>`;$('#q').oninput=drawSide}
+  $('#nav').innerHTML=h;
+}
+function drawPage(lit){
+  $('#ttl').innerHTML=(SUB[S.cur]?`<a data-go="${SUB[S.cur][0]}">${nameOf(SUB[S.cur][0])}</a><i>›</i>`:'')+nameOf(S.cur);$('#lead').textContent=leadOf(S.cur);
+  $('#page').innerHTML=PG[S.cur].map(group).join('');
+  document.querySelectorAll('#page .sl').forEach(i=>i.oninput=()=>i.style.setProperty('--v',i.value+'%'));
+  glassButtons();
+  const m=$('.setmain');m.scrollTop=0;
+  if(lit){const el=[...document.querySelectorAll('#page .sr')].find(x=>x.dataset.t===lit);if(el){el.classList.add('lit');el.scrollIntoView({block:'center'})}}
+  $('#back').disabled=S.at===0;$('#fwd').disabled=S.at>=S.hist.length-1;
+}
+function glassButtons(){document.querySelectorAll('.btn').forEach(b=>{if(!b.querySelector(':scope>.lg-rm'))b.insertAdjacentHTML('afterbegin','<i class="lg-bl" aria-hidden="true"><i></i></i><i class="lg-rm" aria-hidden="true"></i>')})}
+function open(k,lit){if(!PG[k])return;if(k!==S.cur){S.hist=S.hist.slice(0,S.at+1);S.hist.push(k);S.at++;S.cur=k}drawSide();drawPage(lit)}
+document.addEventListener('click',e=>{
+  const t=e.target.closest('[data-go]');
+  const tb=e.target.closest('[data-tabs] button');
+  if(tb){const top=$('.setmain').scrollTop;TAB[tb.parentNode.dataset.tabs]=[...tb.parentNode.children].indexOf(tb);drawPage();$('.setmain').scrollTop=top;return}
+  if(t){if(t.dataset.lit){$('#q').value='';}if(t.dataset.tab){const[a,b]=t.dataset.tab.split(':');TAB[a]=+b}open(t.dataset.go,t.dataset.lit||(t.dataset.t&&PG[t.dataset.go]&&null));return}
+  const s=e.target.closest('.swt');if(s){s.setAttribute('aria-pressed',s.getAttribute('aria-pressed')!=='true');return}
+  const st=e.target.closest('.star');if(st){st.classList.toggle('on');return}
+  const b=e.target.closest('#page .seg button, #page .provs button, #page .vtiles .vt, #page .fonts button, #page .themes button, #page .wallrow button, #page .sw-row .sw, #page .mons button, #page .scales button');
+  if(b){if(b.parentNode.classList.contains('chk'))b.classList.toggle('on');else[...b.parentNode.children].forEach(x=>x.classList.toggle('on',x===b))}
+});
+$('#back').innerHTML=ic('chevl');$('#fwd').innerHTML=ic('chevr');
+document.querySelectorAll('.wb .rb').forEach(b=>b.innerHTML=ic(b.dataset.w));
+$('#back').onclick=()=>{if(S.at>0){S.cur=S.hist[--S.at];drawSide();drawPage()}};
+$('#fwd').onclick=()=>{if(S.at<S.hist.length-1){S.cur=S.hist[++S.at];drawSide();drawPage()}};
+$('#marks').onchange=e=>document.body.classList.toggle('marks',e.target.checked);
+$('#props').onchange=e=>{document.body.classList.toggle('noprop',!e.target.checked);if(!e.target.checked&&(PROP[rootOf(S.cur)]||['keyacc','btadv','btdev','sndapps'].includes(S.cur)))open('look')};
+$('#dark').onchange=e=>document.documentElement.dataset.theme=e.target.checked?'dark':'light';
+$('#tabs').onclick=e=>{const b=e.target.closest('button');if(!b)return;[...$('#tabs').children].forEach(x=>x.classList.toggle('on',x===b));document.querySelectorAll('.view').forEach(v=>v.classList.toggle('on',v.id===b.dataset.v))};
+const h=location.hash.slice(1);if(PG[h]){S.cur=h;S.hist=[h]}
+drawSide();drawPage();
+
+$('#mapdoc').innerHTML=`
+<h3>Ничего не убрано</h3>
+<p>Каждая настройка, которая есть сегодня, есть и в макете: я сверил страницы с данными разделов в коде. Новых настроек нет. Меняются только место, порядок и то, как строка выглядит.</p>
+<h3>Что стало удобнее</h3>
+<table><tr><th>Раздел</th><th>Сейчас</th><th>В макете</th></tr>
+<tr><td>Звуки · события</td><td>15 событий одним списком, каждое в три этажа: имя, под ним два меню и кнопка</td><td>Событие — одна строка: ▶, имя, звук, набор. События собраны в группы (указатель и кнопки, окна и столы, панели и Помощник, терминал), выключатели групп стоят рядом со своими событиями. Изменённые помечены точкой, «Вернуть все» — в заголовке</td></tr>
+<tr><td>Звуки · библиотека</td><td>Папка, счётчик, «Подбираю звук для», фильтры и раздел — пять строк до первого звука</td><td>Сверху только «Подбираю звук для» и счётчик; фильтры и раздел — в заголовке списка; длина и затухание раскрываются под выбранным звуком; папка внизу</td></tr>
+<tr><td>Мониторы</td><td>Три ряда сегментов: размеры, герцы, проценты</td><td>Экраны картинкой, масштаб карточками, разрешение и частота — меню; рядом яркость и ночной режим из пункта управления</td></tr>
+<tr><td>Отчёт о системе</td><td>Сводка, файл, находки и две кнопки вперемешку</td><td>По шагам сверху вниз: собрать отчёт → файл и что найдено (с цветными метками «Факт», «Вероятно», «К сведению») → отправить разработчикам</td></tr>
+<tr><td>Bluetooth</td><td>Наушники настраиваются в общей странице</td><td>Своя страница устройства по «›»: шум, разговор, микрофон</td></tr>
+</table>
+<h3>Предложения</h3>
+<p>Их можно скрыть галочкой «Показывать предложения» вверху. Фиолетовая метка — система это уже умеет, нужна только страница. Зелёная — функцию надо написать.</p>
+<table><tr><th>Что</th><th>Где в макете</th><th>Чего это стоит</th></tr>
+<tr><td>Повтор клавиш: скорость и задержка</td><td>Клавиатура → Повтор клавиш</td><td>Новая функция, небольшая: сейчас в компоновщике зашито 0,2 с и 25 в секунду</td></tr>
+<tr><td>Залипание клавиш, медленные клавиши, случайные повторы</td><td>Клавиатура → Залипание и повторы</td><td>Новая функция компоновщика, как «Универсальный доступ → Клавиатура» в macOS</td></tr>
+<tr><td>Устройства Bluetooth без имени строками, фильтр по типу, ближние сверху</td><td>Bluetooth → Поблизости</td><td>Новая функция: сейчас такие устройства только считаются, подключить их нельзя</td></tr>
+<tr><td>Имя и видимость компьютера, подключение по адресу, сброс адаптера, автоподключение устройства</td><td>Bluetooth → Дополнительно, страница устройства</td><td>Новые функции поверх BlueZ</td></tr>
+<tr><td>Громкость, выход, вход, громкость программ</td><td>Звук → Выход и вход</td><td>Уже есть в пункте управления, нужна только страница</td></tr>
+<tr><td>Режимы «Не беспокоить», «Работа», «Сон», «Личное»</td><td>Фокус</td><td>Уже есть в пункте управления</td></tr>
+<tr><td>Режим питания, потребление, батареи клавиатуры и мыши</td><td>Питание</td><td>Уже есть в пункте управления</td></tr>
+<tr><td>Раскладка плиток каждого стола</td><td>Стол и Док → Раскладка плиток</td><td>Уже есть: меняется сочетаниями клавиш и запоминается</td></tr>
+<tr><td>Версия Navision, компьютер, обновления</td><td>О системе (вместе с отчётом)</td><td>Данные уже есть, нужна страница</td></tr>
+<tr><td>Codex в «Аккаунтах»; вход оттуда сразу виден в System Brain</td><td>Аккаунты → Подключения</td><td>Вход Codex уже есть в System Brain; общий вход — проверить и доделать связку</td></tr>
+</table>
+<h3>Что куда переехало</h3>
+<table><tr><th>Сейчас</th><th>Станет</th><th>Почему</th></tr>
+<tr><td>Карточка «Помощник» над разделами</td><td>Карточка «demo · Аккаунты и ключи»</td><td>В macOS сверху — вы и ваши входы, а не программа</td></tr>
+<tr><td>Помощник: карточка сверху и страница в системных Настройках, повторяющая его собственное окно настроек</td><td>Убрано из системных Настроек. Всё остаётся в окне настроек самого Помощника (System Brain), без дублей</td><td>Настройки программы — в программе</td></tr>
+<tr><td>Терминал, «Снимки и запись» среди системных разделов</td><td>Группа «Программы» внизу боковой панели</td><td>Настройки программ отделены от настроек системы</td></tr>
+<tr><td>Внешний вид: «Смена стола»</td><td>Стол и Док → Окна и столы</td><td>Это про столы, а не про цвета</td></tr>
+<tr><td>«Голосовой ввод»</td><td>«Диктовка»</td><td>Короче; рядом с «Голосом» больше не путается</td></tr>
+<tr><td>Группа «Голосовой ввод · Голос · Звуки» перед внешним видом</td><td>«Звуки · Голос · Диктовка» после вида</td><td>Порядок macOS: сеть → вид → звук → ввод</td></tr>
+<tr><td>Яркость и ночной режим — только в пункте управления</td><td>Ещё и в «Мониторах»</td><td>Как в macOS; в пункте управления остаются</td></tr>
+<tr><td>«NovaOS» в подписях</td><td>«Navision»</td><td>Имя системы</td></tr>
+</table>
+<h3>Что осталось на месте</h3>
+<p>Ключи вводятся там же, где и сейчас (Голос → Ключ, Диктовка → Ключ Soniox). Звуки терминала остались в «Звуках», из «Терминала» на них ведёт ссылка. Аккаунты, Wi‑Fi, Внешний вид, Обои, Клавиатура с сочетаниями, Мышь и трекпад, Снимки и запись, Отчёт о системе — содержимое то же.</p>`;
+$('#whydoc').innerHTML=`
+<h3>Что не так сейчас</h3>
+<ol>
+<li><b>Программы смешаны с системой.</b> Терминал и «Снимки и запись» стоят рядом с Клавиатурой, «Общие диалоги Claude» — в «Столе и Доке».</li>
+<li><b>Помощник продублирован:</b> карточка и страница в системных Настройках повторяют его собственное окно настроек.</li>
+<li><b>Длинные страницы:</b> в «Звуках» каждое из 15 событий занимает три этажа, в «Мониторах» — три ряда сегментов вместо понятных картинок.</li>
+<li><b>Группы без логики:</b> «Голосовой ввод · Голос · Звуки» идут раньше внешнего вида, Аккаунты стоят вместе с Wi‑Fi и Bluetooth.</li>
+<li><b>Сверху программа, а не пользователь.</b></li>
+<li><b>Система называется по-старому:</b> в подписях «NovaOS».</li>
+</ol>
+<h3>Принципы</h3>
+<ul>
+<li>Сначала система, потом программы — отдельной подписанной группой.</li>
+<li>Ничего не убирается: каждая настройка остаётся, меняются место и вид строки.</li>
+<li>Порядок групп как в macOS: аккаунт → сеть → вид → звук и голос → ввод → о системе → программы.</li>
+<li>Вид — UI-кит Navision без изменений: те же плитки, переключатели, сегменты и значки.</li>
+</ul>`;
+</script>
+</body>
+</html>

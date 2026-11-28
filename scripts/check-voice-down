@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that a voice which cannot answer says so and loses nothing (#2535,
+26.11.2026): the secretary of a dispatcher ran on a login whose weekly limit
+was used up; every phrase said aloud ended its turn with the limit, and the
+person — who looks at the dispatcher's chat and listens — saw and heard
+nothing, and no question reached the dispatcher.
+
+On a private nova-agentd with a fake `claude` (a script first on PATH, the
+service of `check-agentd-limit`) that refuses the first message it is ever
+told, as Claude Code does at the weekly limit, and does every later one:
+
+  a. the person's phrase to the secretary is stopped by the limit: the
+     secretary's journal has, in its place, a message saying why (the one
+     the window reads aloud), and the dispatcher's chat shows it as the
+     voice's answer;
+  b. the phrase reaches the dispatcher itself, passed on as the person's
+     word (`relayed`), and the dispatcher's CLI is told exactly it;
+  c. nothing is planned for the limit's reset (`resume_at`): a voice told
+     «продолжай» two days later answers nobody — also after a restart of
+     the service, and past the reset.
+
+On main before the fix a) and b) fail (the journal has only the failed turn;
+the dispatcher hears nothing) and c) fails (`resume_at` is set).
+
+Nothing touches the user's own service: its own nova-agentd (`--socket`,
+`--state`) in its own runtime folder, home and config, NOVA_AGENT_CAGE=0, no
+session bus. About 80 s (the limit's reset and the service's minute).
+
+    cargo build --release -p nova-agentd
+    NOVA_AGENTD=DIR/nova-agentd scripts/check-voice-down [OUT_DIR]
+
+Exit 0 passed, 1 failed.
+"""
+
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import time
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPTS)
+from headless_desk import Checks, need, wait_for  # noqa: E402
+
+
+def load_script(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(SCRIPTS, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+limit = load_script("check-agentd-limit")
+OUT = limit.OUT
+# Events of the hub come in milliseconds; seconds on a loaded machine.
+EVENT_WAIT = 20.0
+# Past the fake's reset and the service's margin (`hub::resume::MARGIN`), with the load's slack.
+PAST_RESET = limit.RESET_IN + limit.MARGIN + 10.0
+PHRASE = "Почему задача спит?"
+
+limit.FAKE = r"""#!/usr/bin/env python3
+# A stand-in for Claude Code in stream-json: the first user message any of
+# its processes is ever told (counted in $HOME/told) is refused by the weekly
+# limit, every later one is done. Each is kept in `said.jsonl` of its folder.
+import json, os, sys, time
+if "--input-format" not in sys.argv:
+    print('{"loggedIn":false,"authMethod":"none"}')
+    sys.exit(0)
+told = os.path.join(os.environ["HOME"], "told")
+sid = "s-%d" % os.getpid()
+def out(msg):
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+started = False
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        continue
+    if msg.get("type") == "control_request":
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": msg.get("request_id"), "response": {}}})
+        continue
+    if msg.get("type") != "user":
+        continue
+    with open(os.path.join(os.getcwd(), "said-%d.jsonl" % os.getpid()), "a") as f:
+        f.write(json.dumps(msg["message"]["content"], ensure_ascii=False) + "\n")
+    with open(told, "a") as f:
+        f.write("x\n")
+    first = sum(1 for _ in open(told)) == 1
+    if not started:
+        started = True
+        out({"type": "system", "subtype": "init", "session_id": sid, "model": "m", "cwd": os.getcwd()})
+    if first:
+        reset = int(time.time()) + int(os.environ["RESET_IN"])
+        info = {"status": "rejected", "resetsAt": reset, "rateLimitType": "seven_day", "utilization": 1.0}
+        out({"type": "rate_limit_event", "rate_limit_info": info})
+        out({"type": "assistant", "error": "rate_limit", "api_error_params": {"rate_limit_info": info},
+             "message": {"content": [{"type": "text", "text": "You've hit your weekly limit"}]}})
+        out({"type": "result", "subtype": "success", "is_error": True, "result": "You've hit your weekly limit"})
+    else:
+        out({"type": "result", "subtype": "success", "is_error": False, "result": "done"})
+"""
+
+
+def items(client):
+    return [e.get("entry", {}).get("item", {}) for e in client.entries]
+
+
+def texts(client):
+    """The agent's messages among a client's entries."""
+    out = []
+    for i in items(client):
+        event = i.get("event", {}) if i.get("type") == "agent" else {}
+        if event.get("type") == "text":
+            out.append(event.get("data", {}).get("delta", ""))
+    return out
+
+
+def told(home):
+    """Every message the fake CLIs were told, of every folder."""
+    lines = []
+    for path in glob.glob(os.path.join(home, "**", "said-*.jsonl"), recursive=True):
+        lines += [line for line in open(path)]
+    return lines
+
+
+def main():
+    need(limit.AGENTD, "nova-agentd")
+    c = Checks()
+    s = limit.Service()
+    try:
+        a = s.start()
+        d = (a.ask({"op": "dispatcher", "provider": "claude", "autonomy": "auto"}) or {}).get("id")
+        v = (a.ask({"op": "companion", "of": d}) or {}).get("id")
+        c.check(d is not None and v is not None and d != v, "the service makes the dispatcher and its secretary: %s %s" % (d, v))
+        # The window: it shows the dispatcher's chat and listens to the secretary.
+        chat, voice = limit.Client(s.sock), limit.Client(s.sock)
+        chat.ask({"op": "attach", "id": d, "after": 0})
+        voice.ask({"op": "attach", "id": v, "after": 0})
+
+        print("a. the phrase is stopped by the limit: the person is told in the voice's place")
+        t0 = time.time()
+        a.ask({"op": "say", "id": v, "text": PHRASE})
+        said = wait_for(lambda: (voice.ask({"op": "list"}), any("Голос не смог ответить" in t for t in texts(voice)))[1], EVENT_WAIT, s.alive)
+        notice = next((t for t in texts(voice) if "Голос не смог ответить" in t), "")
+        c.check(said, "the secretary's journal says it, where the window reads it aloud: %s" % texts(voice))
+        c.check("лимит подписки исчерпан до " in notice and "переданы Диспетчеру" in notice, "why, and where the words went: %s" % notice)
+        shown = wait_for(lambda: (chat.ask({"op": "list"}), any(i.get("type") == "voice" and i.get("answer") and i.get("text") == notice for i in items(chat)))[1],
+                         EVENT_WAIT, s.alive)
+        c.check(shown, "the dispatcher's chat shows it as the voice's answer: %s" % [i for i in items(chat) if i.get("type") == "voice"])
+
+        print("b. the person's words reach the dispatcher itself")
+        passed = [i for i in items(chat) if i.get("type") == "user" and i.get("text") == PHRASE]
+        c.check(len(passed) == 1 and passed[0].get("relayed") is True, "once, as the person's word passed on: %s" % passed)
+        heard = wait_for(lambda: sum(1 for line in told(s.home) if PHRASE in line) == 2, EVENT_WAIT, s.alive)
+        c.check(heard, "the dispatcher's CLI is told it (the secretary's and its own): %s" % told(s.home))
+        done = wait_for(lambda: limit.info(a, d).get("state") in ("idle", "asleep"), EVENT_WAIT, s.alive)
+        c.check(done, "the dispatcher's turn ends well: %s" % limit.info(a, d).get("state"))
+
+        print("c. nothing is planned for the reset, and nothing is said past it (waiting %.0f s)" % PAST_RESET)
+        c.check(limit.info(a, v).get("resume_at") is None, "no resume planned for the voice: %s" % limit.info(a, v).get("resume_at"))
+        s.stop()
+        a = s.start()
+        c.check(limit.info(a, v).get("resume_at") is None, "nor after a restart of the service")
+        before = len(told(s.home))
+        # Until the moment a chat would be told «продолжай»: the fake's reset and the service's margin.
+        wait_for(lambda: False, max(1.0, t0 + PAST_RESET - time.time()), s.alive)
+        c.check(len(told(s.home)) == before, "past the reset nobody is told to go on: %s" % told(s.home)[before:])
+        c.check(s.alive(), "the service lives")
+    finally:
+        s.clean()
+    c.finish(OUT)
+
+
+if __name__ == "__main__":
+    main()

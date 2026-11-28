@@ -1,0 +1,16 @@
+[package]
+name = "nova-shell-live"
+description = "The NovaOS shell's live layer: what moves on the frame clock, as pure state both the compositor and Remote Navision's client step"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-anim.workspace = true
+nova-core.workspace = true
+nova-paint.workspace = true
+nova-shell-ui.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

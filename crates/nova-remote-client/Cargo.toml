@@ -1,0 +1,27 @@
+[package]
+name = "nova-remote-client"
+description = "Remote Navision client, the part without a window or a network: the scene replica, bitmap cache, server list, SSH bootstrap and connection lifecycle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-anim.workspace = true
+nova-apps.workspace = true
+nova-core.workspace = true
+nova-paint = { path = "../nova-paint", features = ["serde"] }
+nova-remote-protocol = { path = "../nova-remote-protocol" }
+nova-shell-live.workspace = true
+nova-shell-ui.workspace = true
+nova-theme.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+nova-system = { path = "../nova-system" }
+nova-tray = { path = "../nova-tray" }
+
+[lints]
+workspace = true

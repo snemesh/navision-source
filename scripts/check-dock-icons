@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that the dock wears programs' real icons on a headless NovaOS:
+Браузер and Claude wear the icons their .desktop files give, a running
+Chrome web app (Instagram) and Telegram theirs, NovaOS's own apps (Терминал
+among them) their glyphs, and Ubuntu's «Install Steam» a letter tile until
+Steam has unpacked its own icon into ~/.local/share/icons.
+
+The programs are .desktop files with one-colour icons in folders of the
+check's own, so each icon is found in the dock's band by its colour.
+Windows of `pointer_client --app-id` stand in for running programs. A last
+run reads this machine's own programs, for a picture of the real dock.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example pointer_client
+    scripts/check-dock-icons [OUT_DIR]
+
+Frames stay in OUT_DIR (a temporary directory by default). The binaries come
+from $CARGO_TARGET_DIR (else target/). Needs a GPU render node.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_png import Png  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+POINTER = os.path.join(TARGET, "release", "examples", "pointer_client")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="dock-icons-")
+os.makedirs(OUT, exist_ok=True)
+W, H = 1280, 800
+# The dock's band: below every window, at the bottom of the screen.
+BAND = (0, H - 100, W, H)
+
+# One colour per icon, far from the theme's glyph plates.
+COLORS = {
+    "google-chrome": (230, 30, 30),
+    "foot": (30, 200, 60),
+    "claude-desktop": (40, 80, 230),
+    "chrome-instagram-Default": (220, 40, 200),
+    "steam": (240, 200, 20),
+    "steam-unpacked": (20, 200, 220),
+}
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def png(path, rgb, size=64):
+    """A one-colour RGBA PNG."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    row = b"\0" + bytes(rgb + (255,)) * size
+    body = zlib.compress(row * size)
+
+    def chunk(kind, data):
+        return len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
+
+    head = size.to_bytes(4, "big") * 2 + bytes([8, 6, 0, 0, 0])
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", body) + chunk(b"IEND", b""))
+
+
+def desktop(path, name, icon, extra=""):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=%s\nExec=true\nIcon=%s\n%s" % (name, icon, extra))
+
+
+TMP = tempfile.mkdtemp(prefix="dock-icons-data-")
+HOME = os.path.join(TMP, "home")
+SYS = os.path.join(TMP, "usr")
+USER = os.path.join(HOME, ".local", "share")
+for file, name, icon, extra in [
+    ("google-chrome.desktop", "Google Chrome", "google-chrome", "StartupWMClass=google-chrome\n"),
+    ("foot.desktop", "Foot", "foot", ""),
+    ("com.anthropic.Claude.desktop", "Claude", "claude-desktop", "StartupWMClass=com.anthropic.Claude\n"),
+    ("steam.desktop", "Install Steam", "steam", ""),
+]:
+    desktop(os.path.join(SYS, "applications", file), name, icon, extra)
+    png(os.path.join(SYS, "icons", "hicolor", "256x256", "apps", icon + ".png"), COLORS[icon])
+# What Chrome writes for a web app it installs.
+desktop(os.path.join(USER, "applications", "chrome-instagram-Default.desktop"), "Instagram", "chrome-instagram-Default", "StartupWMClass=crx_instagram\n")
+png(os.path.join(USER, "icons", "hicolor", "256x256", "apps", "chrome-instagram-Default.png"), COLORS["chrome-instagram-Default"])
+CONF = os.path.join(TMP, "config")
+os.makedirs(os.path.join(CONF, "nova"))
+with open(os.path.join(CONF, "nova", "settings.json"), "w") as f:
+    json.dump({"dust": False, "motion": False, "theme": "light"}, f)
+
+
+class Run:
+    """A headless NovaOS of its own, reading programs from `data`."""
+
+    def __init__(self, name, data=True):
+        self.name = name
+        self.socket = "wayland-dockicons-%d" % os.getpid()
+        env = dict(os.environ)
+        for key in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(key, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=CONF, XDG_STATE_HOME=os.path.join(TMP, "state"), LANG="ru_RU.UTF-8")
+        if data:
+            env.update(HOME=HOME, XDG_DATA_HOME=USER, XDG_DATA_DIRS=SYS)
+        self.log = open(os.path.join(OUT, "comp-%s.log" % name), "w")
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "%dx%d" % (W, H), "--scale", "1"], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        sock = os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket)
+        until = time.time() + 10
+        while not os.path.exists(sock):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        self.bg = []
+        time.sleep(1.0)
+
+    def ctl(self, *argv):
+        p = subprocess.run([CTL, *map(str, argv)], env=self.env, capture_output=True, timeout=30)
+        return p.returncode, (p.stdout + p.stderr).decode(errors="replace")
+
+    def window(self, app_id):
+        """A small window of `app_id`, away from the dock."""
+        self.bg.append(subprocess.Popen([POINTER, "--server-frame", "--size", "300x200", "--title", app_id, "--app-id", app_id, "--for", "60"], env=self.env,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        until = time.time() + 10
+        while time.time() < until:
+            if any(w["title"] == app_id for w in json.loads(self.ctl("windows", "--json")[1] or "[]")):
+                return
+            time.sleep(0.1)
+        check(False, "the window of %s opened" % app_id)
+
+    def shot(self):
+        # The worker decodes icons: give it a moment, then let a frame show them.
+        time.sleep(1.5)
+        path = os.path.join(OUT, "dock-%s.png" % self.name)
+        code, out = self.ctl("screenshot", path)
+        check(code == 0, "%s captured (%s)" % (os.path.basename(path), out.strip() or "ok"))
+        return Png(path) if code == 0 else None
+
+    def finish(self):
+        for p in self.bg:
+            p.kill()
+        self.comp.kill()
+        self.comp.wait()
+        self.log.close()
+
+
+def row(shot, y):
+    """Row `y` of `shot`, unfiltered (None or Sub, as NovaOS writes them)."""
+    start = y * (shot.stride + 1)
+    kind, line = shot.raw[start], bytearray(shot.raw[start + 1:start + 1 + shot.stride])
+    if kind == 1:
+        for i in range(4, shot.stride):
+            line[i] = (line[i] + line[i - 4]) & 0xFF
+    return line
+
+
+def ink(shot, rgb, tolerance=24):
+    """Pixels of the dock's band near `rgb`, every other one."""
+    x0, y0, x1, y1 = BAND
+    count = 0
+    for y in range(y0, y1, 2):
+        line = row(shot, y)
+        for x in range(x0, x1, 2):
+            if all(abs(line[x * 4 + i] - rgb[i]) <= tolerance for i in range(3)):
+                count += 1
+    return count
+
+
+def worn(shot, icon):
+    """Whether the dock shows `icon`'s colour over most of an icon's area
+    (48 px, sampled every other pixel)."""
+    return ink(shot, COLORS[icon]) > 300
+
+
+def main():
+    run = Run("fake")
+    try:
+        run.window("chrome-instagram-Default")
+        run.window("steam")
+        shot = run.shot()
+        if shot:
+            for icon, what in [("google-chrome", "Браузер"), ("claude-desktop", "Claude"), ("chrome-instagram-Default", "a running Chrome web app")]:
+                check(worn(shot, icon), "%s wears its real icon" % what)
+            check(not worn(shot, "foot"), "Терминал keeps its own round glyph, not foot's icon")
+            check(not worn(shot, "steam"), "«Install Steam» wears a letter tile, not the installer's boxes")
+    finally:
+        run.finish()
+
+    png(os.path.join(USER, "icons", "hicolor", "256x256", "apps", "steam.png"), COLORS["steam-unpacked"])
+    run = Run("steam")
+    try:
+        run.window("steam")
+        shot = run.shot()
+        if shot:
+            check(worn(shot, "steam-unpacked") and not worn(shot, "steam"), "Steam wears the icon it unpacked into ~/.local/share/icons")
+    finally:
+        run.finish()
+
+    # This machine's own programs, for the eye.
+    run = Run("real", data=False)
+    try:
+        # Telegram's windows carry the name of its .desktop file, a hash in it.
+        apps = os.path.join(os.path.expanduser("~"), ".local", "share", "applications")
+        telegram = sorted(f[:-len(".desktop")] for f in os.listdir(apps) if f.startswith("org.telegram.desktop")) if os.path.isdir(apps) else []
+        for app_id in telegram[:1] + ["steam"]:
+            run.window(app_id)
+        run.shot()
+    finally:
+        run.finish()
+
+    shutil.rmtree(TMP, ignore_errors=True)
+    print("frames in", OUT)
+    if failures:
+        print("%d failed" % len(failures))
+        sys.exit(1)
+    print("all ok")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check drag and drop of files between Files and other apps, against a
+headless NovaOS at scale 2.
+
+The other app is `crates/nova-comp/examples/pointer_client.rs`: with
+`--drop` it takes files as a chat does and prints the URIs dropped on it;
+with `--drag --file PATH` a press drags that file out of it. Files'
+selection dragged over it is the desktop's drag: its pill goes with the
+pointer over the other window, and let go there the other app reads the
+file's URI while the file stays where it was. Dragged onto a folder of
+Files' own window it moves there. A file the other app drags onto Files
+is copied into the folder shown, the original kept.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-files-app --bins --example pointer_client
+    scripts/check-drag [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL, NOVA_FILES and POINTER_CLIENT name them. Needs a GPU render node.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_png import Png  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+FILES = os.environ.get("NOVA_FILES") or os.path.join(TARGET, "release", "nova-files")
+CLIENT = os.environ.get("POINTER_CLIENT") or os.path.join(TARGET, "release", "examples", "pointer_client")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-drag-")
+os.makedirs(OUT, exist_ok=True)
+# Logical 1920×1080.
+SIZE, SCALE = (3840, 2160), 2
+# Files' frame, and its rows in the list view at that place, folders
+# first (`crates/nova-files-app/src/ui/views.rs`): under its title strip
+# (52 px) the column heads (26 px and 4 under them), then a row (30 px)
+# every 32 px; a point on each name.
+FILES_AT = (60, 80, 900, 600)
+ROWS_TOP = FILES_AT[1] + 52 + 30
+FOLDER_ROW = (340, ROWS_TOP + 15)
+FILE_ROW = (355, ROWS_TOP + 32 + 15)
+EMPTY_LIST = (600, 450)
+CHAT_AT = (1100, 200, 600, 400)
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Desktop:
+    """A headless NovaOS of its own, with a home folder of its own."""
+
+    def __init__(self):
+        self.socket = "wayland-dragcheck-%d" % os.getpid()
+        self.conf = tempfile.mkdtemp(prefix="check-drag-conf-")
+        os.makedirs(os.path.join(self.conf, "config", "nova"))
+        os.makedirs(os.path.join(self.conf, "state"))
+        with open(os.path.join(self.conf, "config", "nova", "settings.json"), "w") as f:
+            f.write('{"theme": "light"}')
+        self.home = os.path.join(self.conf, "home")
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(name, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(self.conf, "config"), XDG_STATE_HOME=os.path.join(self.conf, "state"))
+        self.log = open(os.path.join(OUT, "nova-comp.log"), "w")
+        args = [COMP, "--backend", "headless", "--size", "%dx%d" % SIZE, "--scale", str(SCALE)]
+        self.comp = subprocess.Popen(args, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket, HOME=self.home)
+        path = os.path.join(RUNTIME, self.socket)
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        self.procs = []
+
+    def run(self, name, *argv):
+        out = open(os.path.join(OUT, name + ".out"), "w+")
+        p = subprocess.Popen(list(argv), env=self.env, stdout=out, stderr=subprocess.STDOUT)
+        self.procs.append(p)
+        return out
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *args], env=self.env, capture_output=True, text=True, timeout=10)
+
+    def window(self, title):
+        until = time.time() + 10
+        while time.time() < until:
+            for w in json.loads(self.ctl("windows", "--json").stdout or "[]"):
+                if w.get("title") == title:
+                    return w
+            time.sleep(0.1)
+        raise SystemExit("no window %r" % title)
+
+    def place(self, title, frame):
+        self.ctl("move", str(self.window(title)["id"]), *map(str, frame))
+
+    def pointer(self, at, *flags):
+        self.ctl("pointer", str(at[0]), str(at[1]), *flags)
+        time.sleep(0.08)
+
+    def drag(self, path, shot=None):
+        """Press at the first point, move through the rest, let go at the
+        last; `shot`: a picture of the area right of the last point first."""
+        self.pointer(path[0])
+        time.sleep(0.3)
+        self.pointer(path[0], "--press")
+        time.sleep(0.2)
+        for at in path[1:]:
+            self.pointer(at)
+        time.sleep(0.4)
+        if shot:
+            x, y = path[-1]
+            self.ctl("screenshot", shot, "--region", "%d,%d,140,30" % (x - 10, y - 15), "--cursor")
+        self.pointer(path[-1], "--release")
+        time.sleep(0.8)
+
+    def close(self):
+        for p in self.procs + [self.comp]:
+            p.terminate()
+        for p in self.procs + [self.comp]:
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        shutil.rmtree(self.conf, ignore_errors=True)
+
+
+def heard(out):
+    out.seek(0)
+    return [l.strip() for l in out.read().splitlines()]
+
+
+def white(path):
+    """Pixels of a screenshot that are the pill's white (the test
+    client's window is #F4F4F4)."""
+    png = Png(path)
+    return sum(1 for y in range(png.h) for x in range(png.w) if png.rgba(x, y)[:3] == (255, 255, 255))
+
+
+def main():
+    d = Desktop()
+    try:
+        folder = os.path.join(d.home, "Drop")
+        os.makedirs(os.path.join(folder, "Архив"))
+        report = os.path.join(folder, "Отчёт 1.pdf")
+        with open(report, "w") as f:
+            f.write("pdf")
+        outside = os.path.join(d.conf, "chat-cache")
+        os.makedirs(outside)
+        photo = os.path.join(outside, "photo.jpg")
+        with open(photo, "w") as f:
+            f.write("jpg")
+
+        files = d.run("files", FILES, "--folder", folder, "--view", "list")
+        chat = d.run("chat", CLIENT, "--title", "chat", "--drop")
+        d.window("Drop")
+        d.window("chat")
+        d.place("Drop", FILES_AT)
+        d.place("chat", CHAT_AT)
+        time.sleep(1.5)
+
+        print("a file dragged out of Files lands in another app")
+        (fx, fy), (ox, oy) = FILE_ROW, FOLDER_ROW
+        over_chat = (1400, 400)
+        pill = os.path.join(OUT, "pill.png")
+        d.drag([FILE_ROW, (fx + 15, fy + 1), (fx + 35, fy + 3), (600, 300), (900, 350), (1150, 380), (1350, 400), over_chat], shot=pill)
+        lit = white(pill)
+        check(lit > 2000, "its pill goes with the pointer over the other window: %d white pixels" % lit)
+        dropped = [l for l in heard(chat) if l.startswith("dropped ")]
+        check(dropped == ["dropped file://%s" % report.replace(" ", "%20").replace("Отчёт", "%D0%9E%D1%82%D1%87%D1%91%D1%82")], "the other app reads its URI: %s" % dropped)
+        check(os.path.exists(report), "and the file stays where it was")
+        after = os.path.join(OUT, "after.png")
+        d.ctl("screenshot", after, "--region", "%d,%d,140,30" % (over_chat[0] - 10, over_chat[1] - 15), "--cursor")
+        left = white(after)
+        check(left < 500, "the pill is gone after the drop: %d white pixels, the cursor's outline" % left)
+
+        print("dragged onto a folder of its own window, it moves there")
+        d.drag([FILE_ROW, (fx + 15, fy - 3), (fx + 25, fy - 15), (fx + 5, oy + 11), (ox + 5, oy + 2), FOLDER_ROW])
+        moved = os.path.join(folder, "Архив", "Отчёт 1.pdf")
+        check(os.path.exists(moved) and not os.path.exists(report), "the file is in Архив now")
+        check(len([l for l in heard(chat) if l.startswith("dropped ")]) == 1, "and the other app was offered nothing")
+
+        print("a file another app drags onto Files is copied in")
+        d.procs[-1].terminate()
+        giver = d.run("giver", CLIENT, "--title", "giver", "--drag", "--file", photo)
+        d.window("giver")
+        d.place("giver", CHAT_AT)
+        time.sleep(1.0)
+        d.drag([(1400, 400), (1300, 420), (1100, 440), (900, 450), (700, 450), EMPTY_LIST])
+        check(os.path.exists(os.path.join(folder, "photo.jpg")), "it lands in the folder shown")
+        check(os.path.exists(photo), "and the original stays")
+        check("drag taken" in heard(giver), "the other app hears it was taken")
+    finally:
+        d.close()
+    print("client output and the log in %s" % OUT)
+    if failures:
+        print("%d check(s) failed" % len(failures))
+        sys.exit(1)
+    print("all checks passed")
+
+
+if __name__ == "__main__":
+    main()

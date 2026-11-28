@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the control centre's Звук sheet lists the programs that play, with
+their own volume (#1353: a program stuck nearly silent showed nowhere):
+
+- under the outputs, «Программы» with each stream of the fake system
+  (`nova-sysd --fake`: Chrome stuck at 20 % on the slider, the music
+  lowered by the voice), its name and its note;
+- Chrome has «Вернуть 100%», the lowered music does not, both a slider and
+  a speaker that mutes;
+- a press on Chrome's slider sets its own volume, «Вернуть 100%» brings it
+  to 100 %, the speaker mutes the music;
+- «Выход | Вход» in the sheet's head turns it to the inputs in place: the
+  microphones with the headphones' among them and the note on what a
+  Bluetooth microphone costs; a row chooses the input, «Выход» goes back;
+- pictures of the sheet in the light and the dark theme, and every frame
+  drawn by damage is the frame drawn whole (`NOVA_SCENE=compare`).
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-sysd
+    scripts/check-sound-programs [OUT_DIR]
+"""
+
+import os
+import re
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import Checks, Desk, wait_for  # noqa: E402
+
+SIZE = (1600, 1000)
+# What the sheet's spring and fades take to settle, with room for a slow
+# software renderer (`motion.rs`: 0.42 s spring, rows after 120 ms).
+SHEET = 1.0
+ROUNDING = 8
+DIFFERS = re.compile(r"SCENE compare: the frame differs.*?\bmost=(\d+)")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def hit(d, pattern):
+    return next((h for h in d.ctl_json("hits") or [] if re.search(pattern, h.get("action", ""))), None)
+
+
+def press(d, h, fx=0.5, fy=0.5):
+    d.ctl("pointer", int(h["x"] + h["w"] * fx), int(h["y"] + h["h"] * fy), "--click")
+
+
+def stream(d, sid):
+    state = d.ctl_json("system") or {}
+    sound = (state.get("state") or state).get("sound", {}).get("value", {})
+    return next((s for s in sound.get("streams", []) if s.get("id") == sid), {})
+
+
+def current_input(d):
+    state = d.ctl_json("system") or {}
+    sound = (state.get("state") or state).get("sound", {}).get("value", {})
+    return [i["id"] for i in sound.get("inputs", []) if i.get("current")]
+
+
+def inputs_side(d, c, theme):
+    """«Вход» of the Звук sheet: its rows, its note, a row chosen, back to «Выход»."""
+    side = wait_for(lambda: hit(d, r"^OpenSheet\(Mic\)$"), alive=d.alive)
+    if not c.check(side is not None, "«Вход» in the Звук sheet's head"):
+        return
+    press(d, side)
+    sails = wait_for(lambda: hit(d, r"^System\(Input\(43\)\)$"), alive=d.alive)
+    c.check(sails is not None and hit(d, r"^System\(Input\(42\)\)$") is not None, "the inputs side lists the microphones")
+    c.check(hit(d, r"^System\(Input\(41\)\)$") is None, "the current one does nothing")
+    labels = " ".join(h.get("label", "") for h in d.ctl_json("hits") or [])
+    c.check("Наушники Sails" in labels, "named: %s" % labels[:300])
+    c.check(hit(d, r"Muted") is None and hit(d, r"Slide\(Stream") is None, "no mute switch nor programs on the inputs")
+    time.sleep(SHEET)
+    d.shot("sound-input-%s" % theme)
+    if theme == "light" and sails:
+        press(d, sails)
+        now = wait_for(lambda: current_input(d) == [43], alive=d.alive)
+        c.check(now is True, "a row records from the headphones' microphone: %s" % current_input(d))
+        back = wait_for(lambda: hit(d, r"^OpenSheet\(Sound\)$"), alive=d.alive)
+        if c.check(back is not None, "«Выход» to go back"):
+            press(d, back)
+            c.check(wait_for(lambda: hit(d, r"Slide\(Stream\(90\)"), alive=d.alive) is not None, "and the outputs side is back with its programs")
+        time.sleep(SHEET)
+
+
+def drawn_apart(log):
+    with open(log, errors="replace") as f:
+        lines = (ANSI.sub("", line).strip() for line in f)
+        return [line[:300] for line in lines if (m := DIFFERS.search(line)) and int(m.group(1)) > ROUNDING]
+
+
+def open_sound(d, c):
+    toggle = wait_for(lambda: hit(d, r"^ToggleControl$"), alive=d.alive)
+    if not c.check(toggle is not None, "the top bar has the control centre's pill"):
+        return False
+    press(d, toggle)
+    speaker = wait_for(lambda: hit(d, r"^OpenSheet\(Sound\)$"), alive=d.alive)
+    if not c.check(speaker is not None, "the control centre opens with its speaker"):
+        return False
+    time.sleep(SHEET)
+    press(d, speaker)
+    time.sleep(SHEET)
+    return True
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-sound-programs-")
+    c = Checks()
+    for theme in ("light", "dark"):
+        print(theme)
+        with Desk("sndprog-" + theme, out, size=SIZE, settings={"theme": theme, "dust": False, "motion": False}, env={"NOVA_SCENE": "compare"}) as d:
+            if not open_sound(d, c):
+                c.finish(out)
+            texts = " ".join(h.get("label", "") for h in d.ctl_json("hits") or [])
+            back = wait_for(lambda: hit(d, r"StreamVolume \{ id: 90, volume: 100 \}"), alive=d.alive)
+            c.check(back is not None, "Chrome, stuck at 20 %, has «Вернуть 100%»")
+            c.check(hit(d, r"StreamVolume \{ id: 91") is None, "the music the voice lowers has none: it comes back by itself")
+            slider = hit(d, r"^Slide\(Stream\(90\)")
+            c.check(slider is not None and hit(d, r"^Slide\(Stream\(91\)") is not None, "a slider for each program")
+            mute = hit(d, r"StreamMuted \{ id: 91, muted: true \}")
+            c.check(mute is not None, "a speaker that mutes the music")
+            c.check("Google Chrome" in texts, "named by the program: %s" % texts[:300])
+            d.shot("sound-%s" % theme)
+            if theme == "light":
+                if slider:
+                    # Half the track (the knob's reach is 10 px either side).
+                    press(d, slider, 0.5)
+                    v = wait_for(lambda: stream(d, 90).get("volume") not in (None, 20) and stream(d, 90).get("volume"), alive=d.alive)
+                    c.check(v is not None and 40 <= v <= 60, "a press on Chrome's slider sets its own volume: %s" % v)
+                    d.ctl("system", "stream", "90", "20")
+                    wait_for(lambda: stream(d, 90).get("volume") == 20, alive=d.alive)
+                back = wait_for(lambda: hit(d, r"StreamVolume \{ id: 90, volume: 100 \}"), alive=d.alive)
+                if back:
+                    press(d, back)
+                    v = wait_for(lambda: stream(d, 90).get("volume") == 100, alive=d.alive)
+                    c.check(v is True, "«Вернуть 100%%» brings Chrome back: %s" % stream(d, 90))
+                    time.sleep(SHEET)
+                    c.check(hit(d, r"StreamVolume \{ id: 90") is None, "and the button goes")
+                if mute:
+                    press(d, mute)
+                    m = wait_for(lambda: stream(d, 91).get("muted") is True, alive=d.alive)
+                    c.check(m is True, "the speaker mutes the music")
+                time.sleep(SHEET)
+                d.shot("sound-after")
+            inputs_side(d, c, theme)
+            d.keys("Escape")
+            time.sleep(SHEET)
+        differ = drawn_apart(os.path.join(out, "nova-comp.log"))
+        c.check(not differ, "the frames drawn by damage are the frames drawn whole%s" % (
+            "" if not differ else " — %d differ, the first: %s" % (len(differ), differ[0])))
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the a11y tools of nova-mcp (ui_tree, ui_find, ui_focused) against a
+headless NovaOS.
+
+A GTK 3 window (`gtk-builder-tool preview` of a small form) and, when Chrome
+is installed, a Chrome window with ACCESSIBILITY_ENABLED=1 open on a headless
+NovaOS of their own; their trees are on the session's accessibility bus, as
+every app's. Checked: the window is found by its process, the form's
+elements are there with their states and values, bounds land where GTK 3
+draws them (inside its own shadow: the compositor's `surface`), ui_find and
+ui_focused answer, and Chrome's page elements are placed in the window. The
+desktop is at ×1.5, where Chrome counts its page in device pixels.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-mcp
+    scripts/check-a11y [OUT_DIR]
+
+Binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL and NOVA_MCP name them. Needs a GPU render node, the session's
+accessibility bus (at-spi2-core) and gtk-builder-tool (libgtk-3-bin).
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_wait import Stuck, until  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+MCP = os.environ.get("NOVA_MCP") or os.path.join(TARGET, "release", "nova-mcp")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-a11y-")
+os.makedirs(OUT, exist_ok=True)
+
+FORM = """<?xml version="1.0"?>
+<interface>
+  <object class="GtkWindow">
+    <property name="title">A11y check</property>
+    <property name="default-width">600</property>
+    <property name="default-height">400</property>
+    <child>
+      <object class="GtkBox"><property name="visible">True</property>
+        <property name="orientation">vertical</property>
+        <property name="spacing">12</property>
+        <property name="margin">20</property>
+        <child><object class="GtkLabel"><property name="visible">True</property><property name="label">Notes for the agent</property></object></child>
+        <child><object class="GtkEntry"><property name="visible">True</property><property name="text">hello world</property></object></child>
+        <child><object class="GtkCheckButton"><property name="visible">True</property><property name="label">Wrap lines</property><property name="active">True</property></object></child>
+        <child><object class="GtkButton"><property name="visible">True</property><property name="label">Save</property></object></child>
+        <child><object class="GtkButton"><property name="visible">True</property><property name="label">Disabled one</property><property name="sensitive">False</property></object></child>
+      </object>
+    </child>
+  </object>
+</interface>
+"""
+SCALE = "1.5"
+PAGE = "data:text/html,<title>Web check</title><h1>Hello page</h1><input value='typed text' autofocus><button>Send it</button>"
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Desktop:
+    """A headless NovaOS of its own (the desktop on the monitor is never touched)."""
+
+    def __init__(self):
+        self.socket = "wayland-a11ycheck-%d" % os.getpid()
+        conf = tempfile.mkdtemp(prefix="conf-", dir=OUT)
+        os.makedirs(os.path.join(conf, "config", "nova"))
+        os.makedirs(os.path.join(conf, "state"))
+        with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+            f.write('{"theme": "light"}')
+        env = dict(os.environ)
+        # NO_AT_BRIDGE=1 (Claude's sessions carry it) keeps GTK off the bus.
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY", "NO_AT_BRIDGE"):
+            env.pop(name, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+        self.log = open(os.path.join(OUT, "nova-comp.log"), "w")
+        # At ×1.5, as the monitor NovaOS runs on: Chromium puts its page in
+        # device pixels there, and nova-mcp must bring it back (a11y/device.rs).
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "1920x1080", "--scale", SCALE], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket, GDK_BACKEND="wayland")
+        until = time.time() + 10
+        while not os.path.exists(os.path.join(RUNTIME, self.socket)):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        self.apps = []
+
+    def start(self, name, args, **extra):
+        out = open(os.path.join(OUT, name + ".log"), "w")
+        self.apps.append(subprocess.Popen(args, env=dict(self.env, **extra), stdout=out, stderr=subprocess.STDOUT))
+
+    def windows(self):
+        r = subprocess.run([CTL, "windows", "--json"], env=self.env, capture_output=True, text=True, timeout=30)
+        return json.loads(r.stdout) if r.returncode == 0 else []
+
+    def wait_window(self, title_part, timeout=25):
+        """The window once it has drawn: before its first buffer its surface
+        is 0×0 and its tree has nothing on screen to place (#683)."""
+        until = time.time() + timeout
+        while time.time() < until:
+            for w in self.windows():
+                if title_part in w["title"] and (w.get("surface") or {}).get("w", 0) > 0:
+                    time.sleep(1.5)  # let it lay out and register its tree
+                    return next(x for x in self.windows() if x["id"] == w["id"])
+            time.sleep(0.2)
+        return None
+
+    def mcp(self, *calls):
+        """Answers of nova-mcp tool calls, in one process: (text, is_error) each."""
+        p = subprocess.Popen([MCP], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.env, text=True)
+        lines = [json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check-a11y", "version": "1"}}})]
+        # These tests deliberately drive apps on their private outer desktop.
+        p.stdin.write(lines.pop() + "\n")
+        p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": -1, "method": "tools/call",
+                                 "params": {"name": "desk_use", "arguments": {"target": "user", "why": "this check reads its own headless desktop"}}}) + "\n")
+        p.stdin.flush()
+        while json.loads(p.stdout.readline()).get("id") != -1:
+            pass
+        for i, (name, args) in enumerate(calls, 1):
+            lines.append(json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": name, "arguments": args}}))
+        out, _ = p.communicate("\n".join(lines) + "\n", timeout=60)
+        replies = {r["id"]: r for r in map(json.loads, out.splitlines())}
+        answers = []
+        for i in range(1, len(calls) + 1):
+            result = replies[i]["result"]
+            answers.append(("".join(c.get("text", "") for c in result["content"]), bool(result.get("isError"))))
+        with open(os.path.join(OUT, "answers.txt"), "a") as f:
+            for (name, args), (text, err) in zip(calls, answers):
+                f.write("=== %s %s error=%s\n%s\n" % (name, json.dumps(args), err, text))
+        return answers
+
+    def close(self):
+        for p in self.apps:
+            p.terminate()
+        self.comp.terminate()
+        self.comp.wait()
+
+
+def element(text, pattern):
+    """Bounds (x, y, w, h) of the first line matching `pattern`, or None."""
+    for line in text.splitlines():
+        if re.search(pattern, line):
+            m = re.search(r" · (-?\d+),(-?\d+) (\d+)×(\d+)", line)
+            return tuple(map(int, m.groups())) if m else None
+    return None
+
+
+def main():
+    if not shutil.which("gtk-builder-tool"):
+        raise SystemExit("gtk-builder-tool is missing (libgtk-3-bin)")
+    d = Desktop()
+    try:
+        form = os.path.join(OUT, "form.ui")
+        with open(form, "w") as f:
+            f.write(FORM)
+        d.start("gtk", ["gtk-builder-tool", "preview", form])
+        w = d.wait_window("A11y check")
+        check(w is not None, "the GTK 3 window opens")
+        if w is None:
+            return
+        check(w.get("pid") is not None and w.get("content") is not None and w.get("surface") is not None, "the compositor gives the window's pid, content and surface")
+        c = w["content"]
+        (tree, err), (find, _), (field, _), (focus, _) = d.mcp(
+            ("ui_tree", {"window_id": w["id"]}),
+            ("ui_find", {"window_id": w["id"], "text": "save"}),
+            ("ui_find", {"window_id": w["id"], "role": "entry"}),
+            ("ui_focused", {}),
+        )
+        check(not err and "found by its process" in tree, "the window's app is found by its process")
+        check(re.search(r'text \[[^]]*editable\] = "hello world"', tree) is not None, "the entry and its text")
+        check(re.search(r'check box "Wrap lines" \[checked\]', tree) is not None, "the check box is checked")
+        check(re.search(r'button "Disabled one" \[disabled\]', tree) is not None, "the insensitive button is disabled")
+        save = element(tree, r'button "Save"')
+        # The box has a 20 px margin: the button starts 20 px into the content.
+        check(save is not None and abs(save[0] - (c["x"] + 20)) <= 2 and c["y"] < save[1] < c["y"] + c["h"], "Save is placed in the content: %s, content %s" % (save, c))
+        check("centre" in find and element(find, r'button "Save"') == save, "ui_find finds Save with its centre")
+        check('= "hello world"' in field, "ui_find by role entry finds GTK 3's editable text")
+        check("Keyboard focus" in focus and "hello world" in focus, "ui_focused is the entry")
+
+        chrome = shutil.which("google-chrome-stable") or shutil.which("chromium")
+        if not chrome:
+            print("  skip  Chrome is not installed")
+            return
+        # Chrome for Testing on llvmpipe now and then never draws its first
+        # frame: its window is there, no buffer ever comes, and the log says
+        # «Message … rejected by interface blink.mojom.WidgetHost» — its
+        # renderer's, NovaOS sent it all a good start gets (#683). Once more
+        # with a fresh profile, then it counts as not opened.
+        w = None
+        for attempt in range(2):
+            profile = tempfile.mkdtemp(prefix="chrome-", dir=OUT)
+            d.start("chrome-%d" % attempt, [chrome, "--ozone-platform=wayland", "--no-first-run", "--no-default-browser-check", "--user-data-dir=" + profile, "--new-window", PAGE], ACCESSIBILITY_ENABLED="1")
+            w = d.wait_window("Web check")
+            if w is not None:
+                break
+            print("  note  Chrome's window has not drawn (attempt %d); started again" % (attempt + 1))
+            d.apps.pop().kill()
+            time.sleep(1)
+        check(w is not None, "the Chrome window opens")
+        if w is None:
+            return
+        c = w["content"]
+        # Chrome builds its page's accessibility tree when it is first asked
+        # for it; on a loaded runner the first walks run out of nova-mcp's
+        # budget before they reach the page (run 43140948447, load 54:
+        # «Truncated: the 2 s budget ran out»). So ask until the page and its
+        # focused field are there: Chrome works on it all the while, and a
+        # Chrome that never brings them ends the wait (headless_wait).
+        last = []
+
+        def page_known():
+            last[:] = d.mcp(("ui_tree", {"window_id": w["id"]}), ("ui_focused", {}))
+            (tree, err), (focus, _) = last
+            return not err and 'document web "Web check"' in tree and "typed text" in focus
+        try:
+            until(page_known, "Chrome's page and its focused field in the tree")
+        except Stuck as e:
+            print("  note  %s" % e)
+        (tree, err), (focus, _) = last
+        check(not err and 'document web "Web check"' in tree, "Chrome's page is in its tree")
+        field = element(tree, r'entry \[focused\] = "typed text"')
+        page = element(tree, r'document web "Web check"')
+        check(field is not None and page is not None and page[0] <= field[0] < page[0] + 20 and page[1] <= field[1] < page[1] + 80, "the page's field is at the page's top left: %s in %s" % (field, page))
+        check(page is not None and abs(page[0] - c["x"]) <= 2 and abs(page[1] + page[3] - (c["y"] + c["h"])) <= 2, "the page fills the content's bottom: %s, content %s" % (page, c))
+        check("typed text" in focus, "ui_focused is the page's field")
+    finally:
+        d.close()
+
+
+main()
+print("answers in %s" % os.path.join(OUT, "answers.txt"))
+if failures:
+    print("%d failed" % len(failures))
+    sys.exit(1)
+print("all passed")

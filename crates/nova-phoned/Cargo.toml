@@ -1,0 +1,15 @@
+[package]
+name = "nova-phoned"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[dependencies]
+nova-phone = { path = "../nova-phone" }
+nova-agent = { path = "../nova-agent" }
+nova-child = { path = "../nova-child" }
+nova-keep = { path = "../nova-keep" }
+libc = "0.2"
+serde_json.workspace = true
+nova-panic.workspace = true
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+# NovaOS's root broker (crates/nova-rootd, docs/ROOT.md): runs a command as
+# root for an agent once the user allowed it in NovaOS's dialog. D-Bus
+# starts it on the first call to org.novaos.Root1 (org.novaos.Root1.service);
+# it stops by itself after a few idle seconds. Installed with
+# scripts/install-root.
+[Unit]
+Description=NovaOS root broker
+After=dbus.service polkit.service
+
+[Service]
+Type=dbus
+BusName=org.novaos.Root1
+ExecStart=/usr/local/libexec/nova-rootd
+# The commands it runs are what sudo would run: no sandbox around them. A
+# command that leaves something running (a daemon it started) keeps it
+# when the broker stops.
+KillMode=process

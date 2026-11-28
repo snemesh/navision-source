@@ -1,0 +1,54 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# The desk eval (docs/EVALS.md «Эвал стола»): tasks in the user's words
+# («включи ночной режим», «в Файлах выдели отчёт.txt», «открой сайт … и
+# нажми …») done by a real model through Claude Code with this build's
+# nova-mcp, on a NovaOS sandbox of this worktree's build — never the
+# user's desktop — and checked by NovaOS's own state. Each case runs in the
+# work manner and a person's (NOVA_AGENT_MODE=human); --old-mcp PATH adds
+# another build's nova-mcp as «old». OUT/summary.md puts their pass rate,
+# time, model turns and calls side by side.
+#
+# Builds the workspace's programs in release, starts sandbox $NOVA_EVAL_SANDBOX
+# (desk-eval) fresh unless it runs, runs nova-eval --desk in it, and stops
+# the sandbox it started (--keep leaves it).
+#
+# Spends the subscription: not in CI. Run it by hand when nova-mcp's
+# texts or ways of acting change.
+#
+#   scripts/eval-desk --out OUT [--case ID,…] [--samples N] [--model M]
+#                     [--manners work,human] [--old-mcp PATH] [--keep]
+#   scripts/eval-desk --list
+set -eu
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+cd "$ROOT"
+NAME="${NOVA_EVAL_SANDBOX:-desk-eval}"
+KEEP=0
+for arg in "$@"; do
+    [ "$arg" = "--keep" ] && KEEP=1
+done
+if [ "$KEEP" = 1 ]; then
+    for arg do
+        shift
+        [ "$arg" = "--keep" ] || set -- "$@" "$arg"
+    done
+fi
+BUILD="${CARGO_TARGET_DIR:-$ROOT/target}/release"
+cargo build --release --locked -q --workspace --bins
+case " $* " in
+    *" --list "*) exec "$BUILD/nova-eval" --desk "$@" ;;
+esac
+STARTED=0
+if ! scripts/nova-sandbox status "$NAME" | grep -q "running"; then
+    # Small and plain: the eval needs windows, not the monitor's size.
+    scripts/nova-sandbox start "$NAME" --build "$BUILD" --fresh --no-widgets --no-agents --size 1920x1080 --scale 1
+    STARTED=1
+fi
+STATUS=0
+scripts/nova-sandbox run "$NAME" -- "$BUILD/nova-eval" --desk "$@" || STATUS=$?
+if [ "$STARTED" = 1 ] && [ "$KEEP" = 0 ]; then
+    scripts/nova-sandbox stop "$NAME"
+fi
+exit "$STATUS"

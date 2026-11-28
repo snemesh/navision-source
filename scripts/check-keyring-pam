@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the PAM lines scripts/install-keyring adds to /etc/pam.d/login
+(session/pam-nova-keyring), without root and without logging in: libpam's
+pam_start_confdir reads a stack from a temporary folder — this machine's
+common-auth followed by NovaOS's block — and a gnome-keyring of its own on a
+bus of its own stands for the user's (docs/adr/0002-keyring-login.md).
+
+1. The daemon already runs (the user's lingering systemd started it): the
+   auth line unlocks the login keyring right away.
+2. A console login: XDG_RUNTIME_DIR is not set during auth (pam_systemd
+   sets it later), so auth keeps the password and the session line — run
+   after XDG_RUNTIME_DIR is set — unlocks.
+3. A keyring whose password is not the login password stays locked, and
+   the login still succeeds: the lines are optional.
+4. The block in install-keyring's file is what was checked.
+
+    NOVA_LOGIN_PASSWORD=… scripts/check-keyring-pam
+
+pam_unix checks the password of the user who runs it: the variable must hold
+that user's login password. It is read from the environment only, never
+written anywhere. Without it the check is skipped.
+"""
+
+import ctypes
+import ctypes.util
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BLOCK = os.path.join(ROOT, "session", "pam-nova-keyring")
+LOGIN = "/org/freedesktop/secrets/collection/login"
+# How often the check looks again for its daemon's bus name: one busctl
+# call on a bus the check owns; the daemon is up in well under a second.
+POLL = 0.05
+
+PAM_PROMPT_ECHO_OFF = 1
+PAM_PROMPT_ECHO_ON = 2
+
+
+class Message(ctypes.Structure):
+    _fields_ = [("msg_style", ctypes.c_int), ("msg", ctypes.c_char_p)]
+
+
+class Response(ctypes.Structure):
+    _fields_ = [("resp", ctypes.c_char_p), ("resp_retcode", ctypes.c_int)]
+
+
+CONV = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.POINTER(Message)), ctypes.POINTER(ctypes.POINTER(Response)), ctypes.c_void_p)
+
+
+class Conv(ctypes.Structure):
+    _fields_ = [("conv", CONV), ("appdata_ptr", ctypes.c_void_p)]
+
+
+libc = ctypes.CDLL(ctypes.util.find_library("c"))
+libc.calloc.restype = ctypes.c_void_p
+libc.strdup.restype = ctypes.c_void_p
+pam = ctypes.CDLL(ctypes.util.find_library("pam"))
+pam.pam_strerror.restype = ctypes.c_char_p
+
+
+def run_pam(service, confdir, user, password, phases, env=None):
+    """Runs `phases` ('auth', 'session') of `service` in `confdir`;
+    returns the PAM result of each."""
+
+    def converse(n, msgs, resp, _):
+        arr = libc.calloc(n, ctypes.sizeof(Response))
+        replies = ctypes.cast(arr, ctypes.POINTER(Response))
+        for i in range(n):
+            style = msgs[i].contents.msg_style
+            if style in (PAM_PROMPT_ECHO_OFF, PAM_PROMPT_ECHO_ON):
+                text = password if style == PAM_PROMPT_ECHO_OFF else user
+                replies[i].resp = ctypes.cast(libc.strdup(text.encode()), ctypes.c_char_p)
+        resp[0] = replies
+        return 0
+
+    conv = Conv(CONV(converse), None)
+    handle = ctypes.c_void_p()
+    rc = pam.pam_start_confdir(service.encode(), user.encode(), ctypes.byref(conv), confdir.encode(), ctypes.byref(handle))
+    if rc != 0:
+        raise SystemExit(f"pam_start_confdir: {rc}")
+    out = {}
+    try:
+        for phase in phases:
+            if phase == "auth":
+                out[phase] = pam.pam_authenticate(handle, 0)
+            elif phase == "session":
+                for k, v in (env or {}).items():
+                    pam.pam_putenv(handle, f"{k}={v}".encode())
+                out[phase] = pam.pam_open_session(handle, 0)
+                pam.pam_close_session(handle, 0)
+    finally:
+        pam.pam_end(handle, 0)
+    return out
+
+
+def inner():
+    fails = []
+
+    def check(ok, what):
+        print(("ok   " if ok else "FAIL ") + what, flush=True)
+        if not ok:
+            fails.append(what)
+
+    run = os.environ["XDG_RUNTIME_DIR"]
+    user = os.environ.get("USER") or os.getlogin()
+    password = os.environ["NOVA_LOGIN_PASSWORD"]
+    confdir = tempfile.mkdtemp(prefix="nova-pam-")
+    shutil.copy("/etc/pam.d/common-auth", confdir)
+    block = open(BLOCK).read()
+    # auth as /etc/pam.d/login has it, then the block's auth line.
+    with open(os.path.join(confdir, "nova-auth"), "w") as f:
+        f.write("@include common-auth\n" + "\n".join(l for l in block.splitlines() if l.startswith("auth")) + "\n")
+    # session: what pam_systemd leaves behind (XDG_RUNTIME_DIR, put by the
+    # check) and then the block's session line, as at the end of login.
+    with open(os.path.join(confdir, "nova-login"), "w") as f:
+        f.write("@include common-auth\n" + "\n".join(l for l in block.splitlines() if l.startswith("auth")) + "\n")
+        f.write("session required pam_permit.so\n" + "\n".join(l for l in block.splitlines() if l.startswith("session")) + "\n")
+
+    def daemon_with(pw):
+        d = subprocess.Popen(["gnome-keyring-daemon", "--foreground", "--components=secrets", "--unlock", f"--control-directory={run}/keyring"],
+                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+        d.stdin.write(pw)
+        d.stdin.close()
+        for _ in range(200):
+            if "org.freedesktop.secrets" in subprocess.run(["busctl", "--user", "list", "--acquired"], capture_output=True, text=True).stdout:
+                break
+            time.sleep(POLL)
+        return d
+
+    def locked():
+        r = subprocess.run(["busctl", "--user", "get-property", "org.freedesktop.secrets", LOGIN, "org.freedesktop.Secret.Collection", "Locked"], capture_output=True, text=True)
+        return r.stdout.strip()
+
+    def lock():
+        subprocess.run(["busctl", "--user", "call", "org.freedesktop.secrets", "/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "Lock", "ao", "1", LOGIN], capture_output=True)
+
+    data = os.environ["XDG_DATA_HOME"]
+    d = daemon_with(password)
+    try:
+        lock()
+        check(locked() == "b true", "the test login keyring is locked")
+        r = run_pam("nova-auth", confdir, user, password, ["auth"])
+        check(r["auth"] == 0, f"the login password is accepted ({pam.pam_strerror(None, r['auth']).decode()})")
+        check(locked() == "b false", "1. a running daemon is unlocked by the auth line")
+
+        lock()
+        saved = os.environ.pop("XDG_RUNTIME_DIR")
+        try:
+            run_pam("nova-auth", confdir, user, password, ["auth"])
+            check(locked() == "b true", "   auth alone, without XDG_RUNTIME_DIR, finds no daemon (as under login)")
+            r = run_pam("nova-login", confdir, user, password, ["auth", "session"], env={"XDG_RUNTIME_DIR": saved})
+        finally:
+            os.environ["XDG_RUNTIME_DIR"] = saved
+        check(r["auth"] == 0 and r["session"] == 0, f"a console login goes through ({r})")
+        check(locked() == "b false", "2. without XDG_RUNTIME_DIR at auth, the session line unlocks")
+    finally:
+        d.terminate()
+        d.wait()
+
+    # 3. A keyring with another password.
+    shutil.rmtree(os.path.join(data, "keyrings"), ignore_errors=True)
+    d = daemon_with("not-the-login-password")
+    try:
+        lock()
+        r = run_pam("nova-login", confdir, user, password, ["auth", "session"], env={"XDG_RUNTIME_DIR": run})
+        check(r["auth"] == 0 and r["session"] == 0, "3. a keyring with another password does not stop the login")
+        check(locked() == "b true", "   and stays locked (NovaOS asks on the desktop)")
+    finally:
+        d.terminate()
+        d.wait()
+    shutil.rmtree(confdir, ignore_errors=True)
+    if fails:
+        print(f"check-keyring-pam: {len(fails)} failed")
+        sys.exit(1)
+    print("check-keyring-pam: all good")
+
+
+# 77: scripts/check-rework and check-ci count it as skipped, not passed.
+SKIP_CODE = 77
+
+
+def main():
+    if not os.environ.get("NOVA_LOGIN_PASSWORD"):
+        print("SKIP: NOVA_LOGIN_PASSWORD is not set")
+        sys.exit(SKIP_CODE)
+    for t in ("gnome-keyring-daemon", "dbus-run-session", "busctl"):
+        if not shutil.which(t):
+            print(f"SKIP: no {t}")
+            sys.exit(SKIP_CODE)
+    base = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    run = tempfile.mkdtemp(prefix="krp.", dir=base)
+    data = tempfile.mkdtemp(prefix="nova-keyring-pam-")
+    services = os.path.join(data, "dbus-1", "services")
+    os.makedirs(services)
+    for name in ("org.gnome.keyring.SystemPrompter", "org.freedesktop.secrets"):
+        with open(os.path.join(services, name + ".service"), "w") as f:
+            f.write(f"[D-BUS Service]\nName={name}\nExec=/bin/false\n")
+    env = dict(os.environ, XDG_RUNTIME_DIR=run, XDG_DATA_HOME=data, HOME=data, NOVA_CHECK_PAM_INNER="1")
+    for k in ("DBUS_SESSION_BUS_ADDRESS", "GNOME_KEYRING_CONTROL"):
+        env.pop(k, None)
+    try:
+        r = subprocess.run(["dbus-run-session", "--", sys.executable, os.path.abspath(__file__)], env=env)
+    finally:
+        shutil.rmtree(run, ignore_errors=True)
+        shutil.rmtree(data, ignore_errors=True)
+    sys.exit(r.returncode)
+
+
+if __name__ == "__main__":
+    if os.environ.get("NOVA_CHECK_PAM_INNER"):
+        inner()
+    else:
+        main()

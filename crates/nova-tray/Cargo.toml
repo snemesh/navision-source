@@ -1,0 +1,16 @@
+[package]
+name = "nova-tray"
+description = "NovaOS's system tray as the compositor sees it: icons and menus of programs without a window, the protocol of the nova-trayd service and the compositor's end of it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# No D-Bus or image decoding here: those live in nova-trayd.
+[dependencies]
+nova-child = { path = "../nova-child" }
+base64 = "0.23"
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

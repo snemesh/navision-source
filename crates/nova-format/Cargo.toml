@@ -1,0 +1,24 @@
+[package]
+name = "nova-format"
+description = "Formatting code for NovaOS: one trait, adapters for the formatters built in (dprint's JSON, Markdown, TOML and JS/TS, malva's CSS, pretty_yaml, markup_fmt's HTML) and for those installed (rustfmt, ruff, shfmt, gofmt, clang-format)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = "0.2"
+# markup_fmt's embedded formatters answer with its errors.
+anyhow = "1"
+dprint-plugin-json = "0.25"
+dprint-plugin-markdown = "0.28"
+dprint-plugin-toml = "0.9"
+dprint-plugin-typescript = "0.96"
+malva = "0.16"
+markup_fmt = "0.27"
+nova-syntax.workspace = true
+pretty_yaml = "0.6"
+# The edition rustfmt formats by, from the nearest Cargo.toml.
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+
+[lints]
+workspace = true

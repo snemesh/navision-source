@@ -1,0 +1,41 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Runs a command on a session bus and in a runtime folder of its own:
+#
+#     scripts/own-bus COMMAND [ARG…]
+#
+# A private session bus alone is not enough. The first app on it that asks
+# for accessibility (org.a11y.Bus) starts at-spi-bus-launcher with the bus
+# daemon's environment, and the launcher puts its bus at
+# $XDG_RUNTIME_DIR/at-spi/bus_0. With the session's XDG_RUNTIME_DIR that is
+# the live session's socket: the launcher takes it over, and when it ends
+# the socket is gone. Every accessibility client of the session then fails
+# (ui_tree: «Server GUID mismatch»), until the machine reboots (#679).
+#
+# So the command gets a fresh, short XDG_RUNTIME_DIR (socket paths have a
+# 108-byte limit), loses the session's bus addresses, and the folder is
+# removed when it ends. check-ci runs each check this way; headless_desk's
+# own_session_bus and check-own-a11y do the same in Python.
+set -eu
+
+command -v dbus-run-session >/dev/null 2>&1 || { echo "own-bus: dbus-run-session is missing" >&2; exit 127; }
+run=$(mktemp -d /tmp/nb.XXXXXX)
+# Not on SIGKILL (check-rework kills a hung check's group so): the folder
+# is then left in /tmp, empty but for dead sockets.
+# The document portal (xdg-document-portal, started on the bus by a GTK app
+# or the file chooser) mounts its FUSE folder at $run/doc and may outlive
+# the bus by a moment: unmount it lazily first. A folder that still cannot
+# go is left behind, never the command's exit code: under `set -e` a
+# failed rm in this trap turned a passed check-a11y into a failure.
+trap 'for m in "$run"/doc; do fusermount3 -uz "$m" 2>/dev/null || fusermount -uz "$m" 2>/dev/null || true; done; rm -rf "$run" 2>/dev/null || true' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+unset AT_SPI_BUS_ADDRESS DBUS_SESSION_BUS_ADDRESS
+export XDG_RUNTIME_DIR="$run"
+# Not exec: the trap removes the folder when the command ends.
+set +e
+dbus-run-session -- "$@"
+code=$?
+set -e
+exit "$code"

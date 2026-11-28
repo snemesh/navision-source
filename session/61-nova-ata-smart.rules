@@ -1,0 +1,12 @@
+# NovaOS «Диски»: SMART of SATA drives.
+#
+# On Ubuntu Server sg3-utils-udev (55-scsi-sg3_id.rules, pulled in by
+# multipath-tools) sets ID_SERIAL before 60-persistent-storage.rules, whose
+# ata_id rule only runs while ID_SERIAL is empty. So ata_id never runs, udev
+# never exports ID_ATA_FEATURE_SET_SMART*, and udisks2 says the drive has no
+# SMART (Drive.Ata.SmartSupported = false). Run ata_id here for ATA disks
+# that are still missing those properties.
+# Installed with scripts/install-disks.
+ACTION!="remove", SUBSYSTEM=="block", KERNEL=="sd*[!0-9]", ENV{DEVTYPE}=="disk", \
+  SUBSYSTEMS=="scsi", ATTRS{vendor}=="ATA", ENV{ID_ATA_FEATURE_SET_SMART}!="?*", \
+  IMPORT{program}="ata_id --export $devnode"

@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check «Стол агента» against a headless NovaOS.
+
+The outer NovaOS runs headless and serves Wayland; the agent desk is the
+real thing nested in it: `nova-comp --backend winit --agent-desk`, started by
+the outer compositor (`nova-ctl desk open`) as a window among its own.
+Checked: the desk opens at the size asked, titled «Стол агента», with sockets
+of its own named after the outer one and its agents' sockets in the outer
+agent folder; a program spawned through the desk's
+control socket opens inside it and not on the outer desktop; a gesture sent
+to the desk moves the desk's pointer and reaches its window while the outer
+pointer stays where it was; the desk's screenshot is its own frame; the
+desk changes no settings file of the user's, and a theme switched on it
+reaches its windows while the user's desktop keeps its own (#1282); an idle desk sends the outer
+desktop no frames; nova-mcp's tools follow `desk_use` (windows of the desk,
+then of the user); closing the desk ends it.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-mcp --bins --example pointer_client
+    scripts/check-agent-desk [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL, NOVA_MCP and POINTER_CLIENT name them. Needs a GPU render node.
+Runs in a private, short XDG_RUNTIME_DIR: the desktop on the monitor is
+never touched. The user clicking into the desk window (real input of the
+nested window) cannot be faked headless.
+"""
+
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_png import Png  # noqa: E402
+import headless_wait  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+MCP = os.environ.get("NOVA_MCP") or os.path.join(TARGET, "release", "nova-mcp")
+CLIENT = os.environ.get("POINTER_CLIENT") or os.path.join(TARGET, "release", "examples", "pointer_client")
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-agent-desk-")
+os.makedirs(OUT, exist_ok=True)
+SIZE = (1920, 1080)
+DESK = (1200, 800)
+SETTINGS = '{"theme": "light"}'
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Outer:
+    """A headless NovaOS of its own, in a runtime folder of its own."""
+
+    def __init__(self):
+        # Short: Wayland socket paths are limited to 108 bytes.
+        self.runtime = tempfile.mkdtemp(prefix="nova-ad-", dir="/tmp")
+        os.chmod(self.runtime, 0o700)
+        self.socket = "wayland-deskcheck"
+        conf = tempfile.mkdtemp(prefix="check-desk-conf-")
+        self.settings = os.path.join(conf, "config", "nova", "settings.json")
+        os.makedirs(os.path.dirname(self.settings))
+        self.state = os.path.join(conf, "state")
+        os.makedirs(self.state)
+        with open(self.settings, "w") as f:
+            f.write(SETTINGS)
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY", "NOVA_KEEP_DIR", "NOVA_AGENT_DESK", "NOVA_TEST_SETTINGS", "NOVA_TEST_BUILD", "NOVA_DBUS_RUNTIME", "NOVA_DBUS_DISPLAY"):
+            env.pop(name, None)
+        env.update(XDG_RUNTIME_DIR=self.runtime, NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.dirname(os.path.dirname(self.settings)), XDG_STATE_HOME=self.state)
+        self.log = open(os.path.join(OUT, "nova-comp.log"), "w")
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "%dx%d" % SIZE], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        # What a program on the outer desktop sees.
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        self.env.pop("NOVA_WAYLAND_SOCKET")
+        until = time.time() + 10
+        while self.ctl("version").returncode != 0:
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.1)
+        self.clients = []
+
+    def ctl(self, *args, desk=None, timeout=60):
+        env = dict(self.env, NOVA_COMP_SOCKET=desk) if desk else self.env
+        return subprocess.run([CTL, *args], env=env, capture_output=True, text=True, timeout=timeout)
+
+    def windows(self, desk=None):
+        r = self.ctl("windows", "--json", desk=desk)
+        return json.loads(r.stdout) if r.returncode == 0 else []
+
+    def wait_window(self, title, desk=None, timeout=10):
+        until = time.time() + timeout
+        while time.time() < until:
+            for w in self.windows(desk):
+                if w["title"] == title:
+                    return w
+            time.sleep(0.1)
+        return None
+
+    def pointer(self, desk=None):
+        x, y, *_ = self.ctl("pointer-at", desk=desk).stdout.split()
+        return float(x), float(y)
+
+    def close(self):
+        for p in self.clients:
+            p.terminate()
+        self.comp.terminate()
+        try:
+            self.comp.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.comp.kill()
+        shutil.rmtree(self.runtime, ignore_errors=True)
+
+
+def png_size(path):
+    with open(path, "rb") as f:
+        head = f.read(24)
+    return struct.unpack(">II", head[16:24]) if head[:8] == b"\x89PNG\r\n\x1a\n" else None
+
+
+def heard(out):
+    out.flush()
+    with open(out.name) as f:
+        return [line.split() for line in f.read().splitlines() if line.strip()]
+
+
+def heard_when(out, ok, timeout=3.0):
+    until = time.time() + timeout
+    while True:
+        lines = heard(out)
+        if ok(lines) or time.time() > until:
+            return lines
+        time.sleep(0.05)
+
+
+def cpu_ticks(pid):
+    with open("/proc/%d/stat" % pid) as f:
+        fields = f.read().rsplit(")", 1)[1].split()
+    return int(fields[11]) + int(fields[12])
+
+
+def app_settings(pid):
+    """The settings file the app of process `pid` reads (`NOVA_TEST_SETTINGS`), if any."""
+    if not pid:
+        return None
+    raw = open("/proc/%d/environ" % pid, "rb").read().split(b"\0")
+    env = dict(v.split(b"=", 1) for v in raw if b"=" in v)
+    value = env.get(b"NOVA_TEST_SETTINGS", b"").decode()
+    return value or None
+
+
+def theme_in(path):
+    """The theme the settings file at `path` holds, if it can be read."""
+    try:
+        with open(path) as f:
+            return json.load(f).get("theme")
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def brightness(path):
+    """The mean of R, G and B over a grid of the picture at `path`."""
+    png = Png(path)
+    rows = png.rows()
+    seen = [rows[y * png.stride + x * png.bpp:y * png.stride + x * png.bpp + 3] for y in range(0, png.h, 16) for x in range(0, png.w, 16)]
+    return sum(sum(px) for px in seen) / (3 * len(seen))
+
+
+def mcp(env, calls):
+    """Run nova-mcp with these tool calls in turn; the text of each answer."""
+    lines = [json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check", "version": "0"}}})]
+    for i, (name, args) in enumerate(calls, 1):
+        lines.append(json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": name, "arguments": args}}))
+    # One call at a time: each waits for the one before (they run in parallel otherwise).
+    p = subprocess.Popen([MCP], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    answers = {}
+    for i, line in enumerate(lines):
+        p.stdin.write(line + "\n")
+        p.stdin.flush()
+        while i not in answers:
+            reply = json.loads(p.stdout.readline())
+            if "id" in reply:
+                result = reply.get("result", {})
+                answers[reply["id"]] = " ".join(c.get("text", "") for c in result.get("content", []))
+    p.stdin.close()
+    p.wait(timeout=10)
+    return [answers[i] for i in range(1, len(lines))]
+
+
+def main():
+    o = Outer()
+    try:
+        print("open: the outer compositor starts the desk as a window of its own")
+        r = o.ctl("desk", "status", "--json")
+        check(r.returncode == 0 and not json.loads(r.stdout)["running"], "closed before: %r" % r.stdout.strip())
+        o.clients.append(subprocess.Popen([CLIENT, "--title", "user-work"], env=o.env,
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        user_window = o.wait_window("user-work")
+        check(user_window is not None, "the user already has a window with keyboard focus")
+        r = o.ctl("desk", "open", "%dx%d" % DESK, "--json")
+        check(r.returncode == 0, "nova-ctl desk open waited until it answered: %r" % r.stderr.strip())
+        info = json.loads(r.stdout) if r.returncode == 0 else {}
+        desk = info.get("socket")
+        check(info.get("wayland") == o.socket + "-agent", "its Wayland socket is named after the outer one: %r" % info.get("wayland"))
+        agents = os.path.join(o.runtime, "nova", "agent-" + o.socket)
+        check(desk == os.path.join(agents, "desk", "comp.sock"), "its control socket for agents is in the outer agent folder: %r" % desk)
+        check(os.path.exists(os.path.join(agents, "desk", "wayland")), "with its Wayland socket for agents")
+        check(os.path.exists(os.path.join(o.runtime, "nova", "comp-%s-agent.sock" % o.socket)), "and its own control socket next to the outer one")
+        win = o.wait_window("Стол агента")
+        check(win is not None and win["app_id"] == "nova-agent-desk", "a window «Стол агента» on the outer desktop: %r" % win)
+        check(win is not None and win["workspace"] == 5, "the agent window starts on desktop 5")
+        check(any(w["title"] == "user-work" and w["focused"] for w in o.windows()),
+              "the user's window keeps the keyboard while the agent desktop opens")
+        workspaces = json.loads(o.ctl("workspaces", "--json").stdout or "[]")
+        check(len(workspaces) >= 5, "the missing fifth desktop is created")
+        check(any(w.get("active") and w.get("workspace") == 1 for w in workspaces), "opening a test does not switch the user desktop")
+        outputs = json.loads(o.ctl("outputs", "--json", desk=desk).stdout or "[]")
+        check(len(outputs) == 1 and (outputs[0]["width"], outputs[0]["height"]) == DESK, "the desk is one output of the size asked: %r" % [(x["name"], x["width"], x["height"]) for x in outputs])
+        if win and win.get("pid"):
+            raw = open("/proc/%d/environ" % win["pid"], "rb").read().split(b"\0")
+            launch_env = dict(v.split(b"=", 1) for v in raw if b"=" in v)
+            check(launch_env.get(b"DBUS_SESSION_BUS_ADDRESS") != o.env.get("DBUS_SESSION_BUS_ADDRESS", "").encode(),
+                  "the agent desktop has a separate D-Bus session")
+            check(launch_env.get(b"NOVA_DBUS_RUNTIME", b"").startswith(b"/tmp/nova-test-bus-"),
+                  "activated dialogs and accessibility use a private runtime")
+        if win:
+            check(win["frame"]["w"] == DESK[0] and win["frame"]["h"] > DESK[1], "its window holds it with a title bar: %r" % win["frame"])
+        r = o.ctl("desk", "open", "--json")
+        again = json.loads(r.stdout) if r.returncode == 0 else {}
+        check(again.get("window") == (win or {}).get("id") and len([w for w in o.windows() if w["app_id"] == "nova-agent-desk"]) == 1, "opening again reuses the background desk")
+
+        print("spawn: a program started through the desk's socket opens inside it")
+        r = o.ctl("spawn", CLIENT, "--title", "spawned", desk=desk)
+        check(r.returncode == 0, "the desk took the spawn: %r" % r.stderr.strip())
+        check(o.wait_window("spawned", desk=desk) is not None, "its window is on the desk")
+        check(not any(w["title"] == "spawned" for w in o.windows()), "and not on the outer desktop")
+
+        print("hands: a gesture on the desk moves the desk's pointer only")
+        out = open(os.path.join(OUT, "probe.out"), "w+")
+        env = dict(o.env, WAYLAND_DISPLAY=info.get("wayland", ""))
+        o.clients.append(subprocess.Popen([CLIENT, "--title", "probe", "--size", "500x300"], env=env, stdout=out, stderr=subprocess.STDOUT))
+        probe = o.wait_window("probe", desk=desk)
+        check(probe is not None, "a client on the desk's Wayland socket opens there")
+        before = o.pointer()
+        if probe:
+            f = probe["frame"]
+            at = (f["x"] + f["w"] / 2, f["y"] + f["h"] / 2)
+            r = o.ctl("gesture", json.dumps({"kind": "click", "at": {"x": at[0], "y": at[1]}, "target": {"w": 80, "h": 30}}), "--seed", "4", desk=desk)
+            check(r.returncode == 0 and r.stdout.startswith("completed"), "the click on the desk completed: %r %r" % (r.stdout.strip(), r.stderr.strip()))
+            lines = heard_when(out, lambda ls: ["button", "272", "released"] in ls)
+            check(["button", "272", "pressed"] in lines and any(l[0] == "motion" for l in lines), "the window on the desk heard the pointer and the button")
+            x, y = o.pointer(desk)
+            check(abs(x - at[0]) <= 40 and abs(y - at[1]) <= 20, "the desk's pointer is on the target: %.1f %.1f" % (x, y))
+        check(o.pointer() == before, "the outer pointer did not move: %s → %s" % (before, o.pointer()))
+
+        print("eyes: the desk's screenshot is its own frame")
+        shot = os.path.join(OUT, "desk.png")
+        r = o.ctl("screenshot", shot, "--cursor", desk=desk)
+        check(r.returncode == 0 and png_size(shot) == DESK, "a %dx%d picture of the desk: %r" % (DESK[0], DESK[1], png_size(shot) if r.returncode == 0 else r.stderr.strip()))
+        o.ctl("screenshot", os.path.join(OUT, "outer.png"))
+        # The user looks at another desktop: the desk still draws for the agent.
+        o.ctl("workspace", "2")
+        hidden = os.path.join(OUT, "desk-hidden.png")
+        mark = len(heard(out))
+        r = o.ctl("gesture", json.dumps({"kind": "move", "to": {"x": 40, "y": 400}}), "--pace", "fast", desk=desk, timeout=20)
+        moved = heard_when(out, lambda ls: ["leave"] in ls[mark:])[mark:]
+        r = o.ctl("screenshot", hidden, desk=desk, timeout=20)
+        check(r.returncode == 0 and png_size(hidden) == DESK, "with its window out of sight, the desk still answers a screenshot: %r" % ((r.stderr.strip() or png_size(hidden)),))
+        check(["leave"] in moved, "and its window still hears the pointer leave")
+        o.ctl("workspace", "1")
+
+        print("settings: the desk reads the user's, writes none")
+        spawned = o.wait_window("spawned", desk=desk) or {}
+        copy = app_settings(spawned.get("pid"))
+        r = o.ctl("theme", "dark", desk=desk)
+        time.sleep(0.5)
+        with open(o.settings) as f:
+            check(r.returncode == 0 and f.read() == SETTINGS, "settings.json is as it was after the desk switched its theme")
+        # #1282: a theme switched on the desk reaches the desk's windows,
+        # not only its frames, and the user's desktop stays as it was.
+        try:
+            dark = headless_wait.until(lambda: theme_in(copy) == "dark", "the dark theme in the desk's settings", waiting_on=[o.comp])
+        except headless_wait.Stuck:
+            dark = False
+        check(bool(dark), "the desk's windows read the dark theme it switched to (%s)" % (copy or "no settings of their own"))
+        after = os.path.join(OUT, "outer-after-theme.png")
+        r = o.ctl("screenshot", after)
+        light = (brightness(os.path.join(OUT, "outer.png")), brightness(after) if r.returncode == 0 else 0)
+        check(abs(light[0] - light[1]) < 8, "the user's desktop keeps its light theme: brightness %.0f → %.0f" % light)
+        check(not any(os.path.exists(os.path.join(o.state, "nova", f)) for f in ("terminals.json", "layout.json")), "and no terminals.json or layout snapshot was written")
+
+        print("idle: a desk at rest sends the outer desktop no frames")
+        pid = (win or {}).get("pid") or info.get("pid")
+        r = o.ctl("settle", "1000", "15000")
+        words = r.stdout.split()
+        check(r.returncode == 0 and words[:1] == ["settled"], "the outer screen settles with the desk open: %r" % r.stdout.strip())
+        if pid:
+            t0 = cpu_ticks(pid)
+            time.sleep(2)
+            ticks = cpu_ticks(pid) - t0
+            check(ticks <= 10, "the desk sleeps: %d CPU ticks in 2 s" % ticks)
+
+        print("settings: choosing a different testing desktop moves the window without following it")
+        control = os.path.join(o.runtime, "nova", "comp-" + o.socket + ".sock")
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.connect(control)
+            connection.sendall(json.dumps({"op": "settings_action", "action": {"Assistant": {"TestingWorkspace": 7}}}).encode() + b"\n")
+            reply = json.loads(connection.makefile("rb").readline())
+        check(reply.get("kind") == "ok", "the same action as the System Brain control is accepted")
+        win = o.wait_window("Стол агента")
+        check(win is not None and win["workspace"] == 7, "the running agent desktop moved to desktop 7")
+        check(any(w["title"] == "user-work" and w["focused"] for w in o.windows()), "the user keeps focus after changing the destination")
+        o.ctl("desk", "open")
+        check(any(w["title"] == "user-work" and w["focused"] for w in o.windows()), "reopening does not bring it forward")
+
+        print("mcp: test_start selects the agent desktop automatically")
+        answers = mcp(o.env, [("test_start", {"goal": "Проверка фонового тестирования", "video": False, "folder": OUT}),
+                             ("desk_status", {}), ("test_finish", {"summary": "Тест на отдельном столе", "verdict": "Проверено"})])
+        check("Test session started" in answers[0] and "Report:" in answers[2], "a complete test starts from the default user target")
+        check("tools act on your desktop" in answers[1], "test_start automatically selected the agent desk")
+
+        print("mcp: every tool follows desk_use")
+        menv = dict(o.env)
+        answers = mcp(menv, [("desk_status", {}), ("desk_use", {"target": "agent"}), ("windows", {}), ("desk_use", {"target": "user", "why": "this check looks at its own headless desktop"}), ("windows", {})])
+        check("open" in answers[0] and "automatically" in answers[0], "desk_status: open, next GUI call selects testing: %r" % answers[0])
+        check("probe" in answers[2] and "· nova-agent-desk ·" not in answers[2], "after desk_use agent, windows lists the desk's")
+        check("This is your desktop («Стол агента»)" in answers[2] and "user-work" in answers[2], "and says whose it is, naming the user's windows (#1335)")
+        check("Стол агента" in answers[4] and "probe" not in answers[4], "after desk_use user, the user's again")
+
+        print("close: the desk ends with its window")
+        dpid = pid
+        r = o.ctl("desk", "close")
+        check(r.returncode == 0, "nova-ctl desk close: %r" % r.stderr.strip())
+        until = time.time() + 10
+        while any(w["app_id"] == "nova-agent-desk" for w in o.windows()) and time.time() < until:
+            time.sleep(0.1)
+        check(not any(w["app_id"] == "nova-agent-desk" for w in o.windows()), "its window is gone")
+        while dpid and os.path.exists("/proc/%d" % dpid) and time.time() < until:
+            time.sleep(0.1)
+        check(not (dpid and os.path.exists("/proc/%d" % dpid)), "its process ended")
+        r = o.ctl("desk", "status", "--json")
+        check(r.returncode == 0 and not json.loads(r.stdout)["running"], "status says closed")
+        check(not os.path.exists(desk or "/nonexistent-but-checked"), "its control socket is gone")
+        check(not os.path.exists(os.path.join(agents, "desk")), "and its agent folder")
+    finally:
+        o.close()
+    print("\n%s (%s)" % ("FAILED: %d" % len(failures) if failures else "all passed", OUT))
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()

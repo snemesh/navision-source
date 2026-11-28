@@ -1,0 +1,95 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+# Patched dependencies (vendor/*/NOVAOS-PATCH.md say what and why) are
+# built as they are, not as members.
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+# Functional Source License 1.1 with the Apache-2.0 future license (LICENSE,
+# docs/LICENSING.md): FSL-1.1-ALv2 is its SPDX identifier.
+license = "FSL-1.1-ALv2"
+rust-version = "1.90"
+
+[workspace.dependencies]
+nova-anim = { path = "crates/nova-anim" }
+nova-apps = { path = "crates/nova-apps" }
+nova-autolayout = { path = "crates/nova-autolayout" }
+nova-theme = { path = "crates/nova-theme" }
+nova-gtk = { path = "crates/nova-gtk" }
+nova-core = { path = "crates/nova-core" }
+nova-disks = { path = "crates/nova-disks" }
+nova-monitor = { path = "crates/nova-monitor" }
+nova-report = { path = "crates/nova-report" }
+nova-edit = { path = "crates/nova-edit" }
+nova-frame-protocol = { path = "crates/nova-frame-protocol" }
+nova-xdg-session = { path = "crates/nova-xdg-session" }
+nova-format = { path = "crates/nova-format" }
+nova-highlight = { path = "crates/nova-highlight" }
+nova-syntax = { path = "crates/nova-syntax" }
+nova-text = { path = "crates/nova-text" }
+nova-watch = { path = "crates/nova-watch" }
+nova-vet = { path = "crates/nova-vet" }
+nova-ipc = { path = "crates/nova-ipc" }
+nova-launch = { path = "crates/nova-launch" }
+nova-markdown = { path = "crates/nova-markdown" }
+nova-motion = { path = "crates/nova-motion" }
+nova-outbox = { path = "crates/nova-outbox" }
+nova-ocr = { path = "crates/nova-ocr" }
+nova-paint = { path = "crates/nova-paint" }
+nova-panic = { path = "crates/nova-panic" }
+nova-jobs = { path = "crates/nova-jobs" }
+nova-raster = { path = "crates/nova-raster" }
+nova-render = { path = "crates/nova-render" }
+nova-search = { path = "crates/nova-search" }
+nova-settings = { path = "crates/nova-settings" }
+nova-shell-live = { path = "crates/nova-shell-live" }
+nova-shell-ui = { path = "crates/nova-shell-ui" }
+nova-words = { path = "crates/nova-words" }
+nova-paths = { path = "crates/nova-paths" }
+nova-auth = { path = "crates/nova-auth" }
+nova-image = { path = "crates/nova-image" }
+nova-office = { path = "crates/nova-office" }
+nova-pdf = { path = "crates/nova-pdf" }
+nova-log = { path = "crates/nova-log" }
+nova-time = { path = "crates/nova-time" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-segmentation = "1.13"
+# Time: jiff (maintained, reads the tz database itself), not chrono (#2114).
+jiff = "1.0.3"
+
+# Every crate takes these (`[lints] workspace = true`). Clippy's defaults
+# stay; on top of them a likely bug or a suspicious construct stops the
+# build at once instead of scrolling past as a warning. CI runs clippy with
+# `-D warnings`, so the remaining default warnings fail there too.
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+# Unwind, so that a panic in a worker thread (nova_panic::spawn) fails only
+# its job. Every binary installs nova-panic's hook first thing in main: a
+# panic on any other thread still aborts the process at once, as before.
+panic = "unwind"
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# Smithay 0.7.0 with NovaOS's patch: an unchanged cursor plane stays out of
+# the atomic commit, so the cursor can move between frames
+# (vendor/smithay/NOVAOS-PATCH.md, docs/FRAME-PACING.md 5i–5k).
+[patch.crates-io]
+smithay = { path = "vendor/smithay" }
+# AccessKit's Unix adapter 0.24.1 with NovaOS's patch: an app's tree comes
+# back on a restarted accessibility bus (vendor/accesskit_unix/NOVAOS-PATCH.md, #1579).
+accesskit_unix = { path = "vendor/accesskit_unix" }
+

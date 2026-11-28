@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Run a test command once, preserve its log and exit status, and print a short receipt."""
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from collections import deque
+
+
+def git(*args, cwd=None, env=None, stdin=None, data=None):
+    return subprocess.run(["git", "--no-optional-locks", *args], cwd=cwd, env=env,
+                          stdin=stdin, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          check=True).stdout
+
+
+def changed_paths(root, entries):
+    """Literal paths Git can add to a scratch HEAD index using the working tree."""
+    paths = []
+    for entry in entries:
+        if entry.startswith(b"? "):
+            paths.append(entry[2:])
+        elif entry.startswith(b"1 "):
+            _, _, submodule, head_mode, _, _, _, _, path = entry.split(b" ", 8)
+            if submodule != b"N..." or head_mode == b"000000":
+                return None
+            paths.append(path)
+        else:
+            return None
+    # A sparse or assume-unchanged index can hide a change from status.
+    flags = git("ls-files", "-v", "-z", cwd=root)
+    if any(entry and not entry.startswith(b"H ") for entry in flags.split(b"\0")):
+        return None
+    return b"\0".join(paths) + b"\0"
+
+
+def source():
+    """Git's working tree as tested, including nonignored new files, without touching its index."""
+    try:
+        root = os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\n"))
+        state = git("status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=normal", "--ignore-submodules=none", cwd=root)
+        if not state:
+            return git("rev-parse", "HEAD^{tree}", cwd=root).decode().strip()
+        # A dirty submodule's checked-out files cannot be represented by its parent's gitlink.
+        entries = state.rstrip(b"\0").split(b"\0")
+        if any(re.match(rb"[12u] \S+ S\S*[MU]", entry) for entry in entries):
+            return "unknown"
+        objects = os.fsdecode(git("rev-parse", "--path-format=absolute", "--git-path", "objects", cwd=root).rstrip(b"\n"))
+        with tempfile.TemporaryDirectory() as temp:
+            new_objects = Path(temp) / "objects"
+            new_objects.mkdir()
+            env = dict(os.environ, GIT_INDEX_FILE=str(Path(temp) / "index"), GIT_OBJECT_DIRECTORY=str(new_objects),
+                       GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
+            git("read-tree", "HEAD", cwd=root, env=env)
+            paths = changed_paths(root, entries)
+            if paths is not None:
+                # The rest of HEAD already has the right object IDs. Hash just these paths, with filenames kept literal.
+                git("--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul", data=paths, cwd=root, env=env)
+            else:
+                # An unmerged, sparse, staged-new or assume-unchanged entry needs Git's full reconciliation.
+                git("add", "-A", "--", ".", cwd=root, env=env)
+            return git("write-tree", cwd=root, env=env).decode().strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+
+
+SUITE = re.compile(rb"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored")
+NOISE = re.compile(rb"^(?:test .* \.\.\. (?:ok|ignored)|\s*(?:Compiling |Checking |Finished |Running |Doc-tests )|running \d+ tests?)")
+DIAGNOSTIC = re.compile(rb"(?:^error|^failures:|\bpanicked at\b|\bFAILED\b|^E +|^AssertionError|^Traceback)")
+
+
+def summarize(log):
+    suites = passed = failed = ignored = 0
+    first, last, errors = [], deque(maxlen=6), deque(maxlen=6)
+    with open(log, "rb") as stream:
+        for piece in iter(lambda: stream.readline(8192), b""):
+            line = piece.rstrip()
+            match = SUITE.match(line)
+            if match:
+                suites += 1
+                p, f, i = map(int, match.groups())
+                passed, failed, ignored = passed + p, failed + f, ignored + i
+            elif line and not NOISE.match(line):
+                sample = line[:300].decode(errors="replace")
+                if len(first) < 3:
+                    first.append(sample)
+                else:
+                    last.append(sample)
+                if DIAGNOSTIC.search(line):
+                    errors.append(sample)
+    for line in dict.fromkeys([*first, *errors, *last]):
+        print(line)
+    if suites:
+        print(f"libtest suites={suites} passed={passed} failed={failed} ignored={ignored}")
+
+
+def keep_log(path):
+    try:
+        with open(path, "rb") as raw:
+            oid = git("hash-object", "-w", "--stdin", stdin=raw).decode().strip()
+        os.unlink(path)
+        return f"git cat-file blob {oid}"
+    except (OSError, subprocess.CalledProcessError):
+        # Read-only checkouts and commands outside Git still have the original private log.
+        return shlex.join(["cat", path])
+
+
+def main(args):
+    if args == ["--source"]:
+        print(source())
+        return 0
+    if len(args) < 2 or args[0] != "--":
+        print("usage: nova-test-summary -- COMMAND [ARG ...] | --source", file=sys.stderr)
+        return 2
+    command = args[1:]
+    before = source()
+    with tempfile.NamedTemporaryFile(prefix="nova-tests-", suffix=".log", delete=False) as raw:
+        try:
+            code = subprocess.run(command, stdout=raw, stderr=subprocess.STDOUT).returncode
+        except KeyboardInterrupt:
+            code = 130
+        except OSError as error:
+            raw.write((str(error) + "\n").encode())
+            code = 127 if isinstance(error, FileNotFoundError) else 126
+    code = 128 - code if code < 0 else code
+    after = source()
+    print(f"cwd={shlex.quote(os.getcwd())} command={shlex.join(command)}")
+    summarize(raw.name)
+    snapshot = before if before == after else f"changed({before}..{after})"
+    print(f"exit={code} source={snapshot} log={keep_log(raw.name)}")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that Помощник's sidebar follows the service's session list by
+itself (`Request::FollowSessions`, `docs/TEST-PLAN.md` § 24) against a
+headless NovaOS with `fake_agentd`:
+
+- with the window open, `nova-ctl agent --cwd DIR PROMPT` (another client)
+  makes a chat: its row appears without the window asking;
+- a chat made by a bare client (Create, then its first message) appears,
+  then its title changes in place;
+- `nova-ctl agent close ID` closes it: its row goes.
+
+How long each took, from the other client's answer to the row in the
+window's accessibility tree (nova-mcp `ui_tree`, which is read, not
+pushed: the number is an upper bound), goes into OUT_DIR/times.txt;
+frames of each state stay in OUT_DIR.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/check-brain-list [OUT_DIR]
+
+Needs a GPU render node, dbus-run-session and gdbus.
+"""
+
+import json
+import os
+import socket
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import Checks, Desk, own_session_bus  # noqa: E402
+
+WIDE, HEIGHT = 1500, 900
+BY_CTL = "Проверка списка из nova-ctl"
+BARE = "Переименованный чат проверки"
+
+c = Checks()
+
+
+def holding(nodes, words):
+    return next((n for n in nodes if words in n.name), None)
+
+
+def shot(d, b, name):
+    d.shot(name, "--window", b.window()["id"], "--frame")
+
+
+def request(sock, req):
+    """One request on a fresh connection of our own: its reply."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(sock)
+        s.sendall((json.dumps(req) + "\n").encode())
+        return json.loads(s.makefile().readline())
+
+
+def session_id(d, title):
+    for line in d.ctl("agent", "list").stdout.splitlines():
+        if title in line:
+            return int(line.split()[0])
+    return None
+
+
+def main():
+    own_session_bus()
+    from brain_desk import Brain  # after the re-run inside its own bus
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="brain-list-")
+    times = []
+    with Desk("bl%d" % os.getpid(), out, size=(1600, 1000)) as d:
+        b = Brain(d)
+        try:
+            if not b.open(["--session", "1"]):
+                c.check(False, "the Помощник window opens")
+                c.finish(out)
+            b.place(40, 50, WIDE, HEIGHT)
+            b.wait_nodes(lambda ns: len(ns) > 0)
+            shot(d, b, "1-before")
+
+            print("a chat made by nova-ctl")
+            cwd = tempfile.mkdtemp(prefix="brain-list-cwd-")
+            made = d.ctl("agent", "--cwd", cwd, BY_CTL)
+            t0 = time.monotonic()
+            c.check(made.returncode == 0, "nova-ctl made the chat: %s" % made.stderr.strip()[-200:])
+            nodes, ok = b.wait_nodes(lambda ns: holding(ns, BY_CTL) is not None)
+            times.append(("nova-ctl agent → row", time.monotonic() - t0))
+            c.check(ok, "its row appeared without the window asking")
+            shot(d, b, "2-made-by-ctl")
+
+            print("a chat made bare, then named")
+            made = request(b.sock, {"op": "create", "provider": "claude", "cwd": cwd, "model": None, "autonomy": "ask"})
+            bare = made.get("id")
+            c.check(bare is not None, "Create answered: %s" % made)
+            t0 = time.monotonic()
+            said = request(b.sock, {"op": "say", "id": bare, "text": BARE})
+            c.check(said.get("kind") == "ok", "its first message was taken: %s" % said)
+            nodes, ok = b.wait_nodes(lambda ns: holding(ns, BARE) is not None)
+            times.append(("title set → row renamed", time.monotonic() - t0))
+            c.check(ok, "its row took its new title in place")
+            shot(d, b, "3-renamed")
+
+            print("closed by nova-ctl")
+            sid = session_id(d, BY_CTL)
+            c.check(sid is not None, "nova-ctl lists the chat it made")
+            if sid is not None:
+                closed = d.ctl("agent", "close", sid)
+                t0 = time.monotonic()
+                c.check(closed.returncode == 0, "nova-ctl closed it: %s" % closed.stderr.strip()[-200:])
+                nodes, ok = b.wait_nodes(lambda ns: holding(ns, BY_CTL) is None)
+                times.append(("nova-ctl agent close → row gone", time.monotonic() - t0))
+                c.check(ok, "its row went")
+                c.check(holding(nodes, BARE) is not None, "the other chat stays")
+                shot(d, b, "4-closed")
+        finally:
+            b.close()
+    with open(os.path.join(out, "times.txt"), "w") as f:
+        for what, secs in times:
+            f.write("%s: %.2f s\n" % (what, secs))
+            print("%s: %.2f s" % (what, secs))
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

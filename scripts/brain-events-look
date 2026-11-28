@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Frames of a Помощник task run by GitHub events («Задачи по событию»,
+`docs/system-brain/own-llm.md`) on a headless NovaOS with
+`fake_agentd --dispatcher --repeat` (session 21, «Ревью новых PR»): its
+chat with two runs by pull requests, «Настройки задачи» with a switch for
+each event (all off: the note says it waits for nothing), and the
+«Повторять» choice that offers «По событию GitHub».
+Each in the light and the dark theme.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/brain-events-look [--themes light,dark] OUT_DIR
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1), dbus-run-session and gdbus.
+"""
+
+import os
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import Desk, own_session_bus, wait_for  # noqa: E402
+
+DESK = (1700, 1000)
+WINDOW = (30, 40, 1640, 940)
+SESSION = "21"
+
+
+def node(nodes, pred):
+    got = [n for n in nodes if pred(n)]
+    return got[0] if got else None
+
+
+def scene(theme, out):
+    from brain_desk import Brain
+    with Desk("be%d%s" % (os.getpid(), theme[0]), out, size=DESK, settings={"theme": theme, "dust": False}, env={"NOVA_LANG": "ru"}) as d:
+        b = Brain(d, dispatcher=True, extra=["--repeat"])
+        if not b.open(["--session", SESSION]):
+            raise SystemExit("the window did not open")
+        b.place(*WINDOW)
+        win = b.window()["id"]
+
+        def shot(name):
+            d.ctl("pointer", 1650, 980)
+            d.settle()
+            d.shot("%s-%s" % (name, theme), "--window", win, "--frame")
+
+        def press(pred, what):
+            n = node(b.nodes(), pred)
+            if n is None:
+                print("  no %s: %s" % (what, [(x.name, x.role) for x in b.nodes()][-60:]))
+                return False
+            d.click(*n.centre)
+            return True
+
+        wait_for(lambda: any(n.name == "Запустить сейчас" for n in b.nodes()), 10)
+        shot("e1-chat")
+        # The header's «⚡ По событию» opens «Настройки задачи»; it is
+        # called by what it says.
+        if not press(lambda n: n.name == "По событию" and "button" in n.role, "the header's «По событию»"):
+            return
+        wait_for(lambda: any(n.name == "Новый PR" for n in b.nodes()), 10)
+        shot("e2-settings")
+        names = ["Упал CI на main", "Новый PR", "Issue с меткой bug"]
+        switches = [node(b.nodes(), lambda n, t=t: n.name == t) for t in names]
+        print("  switches:", switches)
+        press(lambda n: n.name == "Issue с меткой bug", "the switch of «Issue с меткой bug»")
+        wait_for(lambda: node(b.nodes(), lambda n: n.name == "Issue с меткой bug" and n.checked) is not None, 5)
+        shot("e3-switched")
+        # Every switch off: the note says the task waits for nothing.
+        for t in names:
+            press(lambda n, t=t: n.name == t and n.checked, "the switch of «%s», on" % t)
+            wait_for(lambda t=t: node(b.nodes(), lambda n: n.name == t and not n.checked) is not None, 5)
+        shot("e5-none")
+        # «Запуски» at the panel's foot: each run a line of its own, by its event.
+        x, y = switches[0].centre
+        d.gesture({"kind": "scroll", "at": {"x": x, "y": y}, "dy": 10})
+        wait_for(lambda: any("PR #822" in n.name for n in b.nodes()), 5)
+        print("  runs:", [n for n in b.nodes() if n.role == "label"])
+        shot("e6-runs")
+        press(lambda n: n.name.startswith("Повторять ") and "button" in n.role, "«Повторять»")
+        wait_for(lambda: any(n.name == "По событию GitHub" for n in b.nodes()), 5)
+        shot("e4-every")
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = os.path.abspath(args[0]) if args else tempfile.mkdtemp(prefix="brain-events-look-")
+    own_session_bus()
+    for t in themes:
+        scene(t, out)
+    print(out)
+
+
+if __name__ == "__main__":
+    main()

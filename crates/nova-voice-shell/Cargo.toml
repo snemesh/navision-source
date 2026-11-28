@@ -1,0 +1,26 @@
+[package]
+name = "nova-voice-shell"
+description = "The shell's side of voice in NovaOS, free of Wayland: the course of a dictation, the voice of the system as the control socket sees it, its settings and Settings → Голос"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# No Wayland, Smithay or event loop here: the compositor puts these on
+# `NovaState` (nova-comp/src/voice/).
+[dependencies]
+nova-edit.workspace = true
+nova-ipc.workspace = true
+nova-paint.workspace = true
+nova-settings.workspace = true
+nova-shell-ui.workspace = true
+nova-voice = { path = "../nova-voice" }
+nova-words.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

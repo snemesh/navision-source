@@ -1,0 +1,859 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""One measure of smoothness for the frame architecture's stages
+(`docs/FRAME-ARCHITECTURE-RESEARCH.md` §6, `docs/TEST-PLAN.md`,
+«Архитектура кадра»): hitch time per second, scenario by scenario, as
+Apple measures it ("Explore UI animation hitches and the render loop",
+tech talk 10855: under 5 ms/s mostly unnoticeable, 5–10 worth a look, over
+10 critical). Two witnesses each time:
+- the compositor: its own statistics (`nova-ctl profile`, `profile.rs`):
+  `hitch ms/s` (late frames' time past the vblank they were drawn for;
+  builds before FRAME-PACING 6m added a period for each frame planned for
+  the vblank after the next) and
+  `reshaded Mp/frame` (pixels shaded anew per frame), with frames, late,
+  build, render, glass made;
+- a client: the frame probe (`examples/frame_probe.rs`, `scripts/frame_probe.py`)
+  animating in a corner the whole run: its hitch ms/s, missed vblanks and
+  commit → screen p50/p95.
+Beside them, event → screen p50/p95: `check-input-latency` (headless: the
+hands; live: the synthetic mouse `scripts/uinput_mouse.py`, `--uinput`).
+
+Scenarios, in this order: idle; typing in a terminal; the wheel and smooth
+scrolling in «Файлы»; opening and closing a window over «Файлы» (the glass
+of a window under a transition, stage 4); opening and closing a window;
+minimizing and restoring; switching desktops; the control centre; the probe
+beside a Chromium window (live: the Claude app, Electron); a run of focus
+changes and right after it the pointer along the Dock. Focus goes last: its
+heavy frames poison the frames after it (the 11th round of «Отклик»,
+FRAME-PACING §5q), and the Dock right after it is the case that showed it.
+From open-close on, a scenario runs on the scene of its own (`BARE`): the
+terminal and «Файлы» of the ones before are closed first, so it measures the
+same scene in a whole run and with `--only` (FRAME-PACING §6c: left open,
+they made open-close 160 hitch ms/s in a whole run against 1.7 alone).
+Each scenario is one statistics period (`profile.rs` PERIOD, 5 s): the
+statistics are turned off and on as it starts, and its action repeats until
+the period ends.
+
+    scripts/check-hitch [--repeat N] [--only NAMES] [--record] OUT_DIR
+    scripts/check-hitch --live [--uinput SECS] [--only NAMES] [--record] OUT_DIR
+
+Headless (default): a NovaOS of its own at the user's shape (2560x1440
+logical at ×1.5, 4K), `NOVA_PROFILE_GPU=1` so a frame's draw holds its GPU
+work; star dust off, so a run repeats. Frames there are shown on a virtual
+60 Hz vblank once drawn: the compositor's hitch measures what frames cost
+against the period, not how they were planned (that needs a monitor).
+`--repeat N` runs the whole set N times, each on a fresh NovaOS, and tells
+the spread of every number (the baseline's acceptance: ≤ 20 %).
+
+`--live` measures this session's NovaOS — the installed one after
+`scripts/promote` — and restarts nothing (`scripts/live_desk.py`): the
+probe, two test windows, a terminal and «Файлы» open on the user's current
+desktop and close at the end; the agent's hands move the user's pointer
+(any real input stops them, and the run says so); a neighbouring desktop is shown and
+left again; the frame statistics are put back as they were. `--uinput SECS`
+takes event → screen from the synthetic mouse (needs `scripts/install-uinput`); without it, from the hands.
+
+--record writes the results into docs/test-baseline/hitch/ (headless:
+results.json; live: live-DATE.json) instead of comparing with them.
+NAMES: comma-separated scenarios (SCENARIOS) and `input`.
+"""
+
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(SCRIPTS)
+sys.path.insert(0, SCRIPTS)
+from headless_desk import RELEASE, Desk, need, wait_for  # noqa: E402
+import frame_probe as fp  # noqa: E402
+from gpu_hitch_context import GPU_TIMER, compositor_count, gpu_programs  # noqa: E402
+
+BASE_DIR = os.path.join(ROOT, "docs", "test-baseline", "hitch")
+# Motion moves by frames drawn, a 60th of a second each (`nova_anim::clock`,
+# NOVA_MOTION_FRAMES): what a frame shades and the glass it makes is then
+# the same on a runner that draws slower, which only takes more time over
+# the motion (#1166). Unset (empty) for a check of the wall clock's motion.
+MOTION_FRAMES = os.environ.get("HITCH_MOTION_FRAMES", "60")
+PROBE = os.environ.get("FRAME_PROBE") or os.path.join(RELEASE, "examples", "frame_probe")
+DIALOG = os.environ.get("DIALOG_CLIENT") or os.path.join(RELEASE, "examples", "dialog_client")
+FILES = os.environ.get("NOVA_FILES") or os.path.join(RELEASE, "nova-files")
+TERMINAL = shutil.which("foot")
+CHROME = shutil.which("google-chrome") or shutil.which("chromium")
+
+# Scenarios that hide the probe's desktop: its gaps there are no hitches.
+HIDES_PROBE = ("desk",)
+SCENARIOS = ["idle", "typing", "wheel", "smooth", "open-close-over", "open-close", "minimize", "desk", "control", "electron", "focus", "dock-after-focus"]
+# Windows of earlier scenarios that the scenes from open-close on do without:
+# only the probe and the two test windows stay (and live, the user's own).
+LEFT_OVER = ("files", "term")
+# The user's monitor: 4K at ×1.5 (memory «GPU bench»: headless --size is logical).
+# CI's llvmpipe draws 4K at 3-12 frames a second: `check-ci` asks for a
+# monitor it keeps up with (HITCH_SIZE=WxH@SCALE).
+SIZE, SCALE = (2560, 1440), 1.5
+if os.environ.get("HITCH_SIZE"):
+    _wh, _s = os.environ["HITCH_SIZE"].split("@")
+    SIZE, SCALE = tuple(int(n) for n in _wh.split("x")), float(_s)
+# One statistics period (`crates/nova-comp/src/frame/profile.rs`, PERIOD): a
+# scenario fills it, so its line is all that scenario.
+PERIOD = 5.0
+# How long the line of a period may be waited for after it ended. The
+# profile's own timer wakes the loop at the period's end (`tick/table.rs`),
+# so it comes within a frame or two; a loaded machine (load 90 was seen)
+# can stall the loop for seconds. The wait also ends when the compositor
+# is gone; if it runs out, the scenario says the line never came.
+LINE_WAIT = 30.0
+# Steps that sleep whole tenths of a second land on the same phase of a
+# 60 Hz vblank every time (1.2 s = 72 periods): a run then misses on every
+# step or on none, and runs disagree all or nothing. A step waits
+# PHASE_STEP more than the one before, cycling through PHASES, so the
+# steps of one run fall across the whole period (7 × 7 ms ≈ 3 periods of
+# 16.7 ms, coprime with it).
+PHASE_STEP = 0.007
+PHASES = 7
+# A counted run (headless, motion by frames, MOTION_FRAMES) takes the same
+# steps of each scenario on any runner, not as many as fit in PERIOD: a slow
+# runner took two of `control` where a fast one took five, and its period
+# held mostly the frames that build the scene, which shade the most (#1166).
+# The counts are what a lane runner fits in PERIOD (PR #1158's batches).
+COUNTED_STEPS = {"idle": 23, "typing": 1, "wheel": 34, "smooth": 24, "open-close-over": 5, "open-close": 5, "minimize": 5,
+                 "desk": 5, "control": 5, "electron": 20, "focus": 14, "dock-after-focus": 4}
+# The frame probe draws by the wall clock, a frame each vblank it hears.
+# On a counted run it ends before the first scenario NovaOS moves itself:
+# there its frames fell among the counted ones as the runner's speed had it
+# (open-close's glass on frames apart from the scene: 1.0 on the build server,
+# 1.34-1.38 on every lane run, #1225). In the scenarios a client moves on
+# its own clock (Files scrolling, the terminal typing) it stays: its frame
+# a vblank evens out theirs (`wheel`'s glass a frame 2.9-3.4 with it,
+# 1.4-2.1 without).
+PROBE_DRAWS = ("idle", "typing", "wheel", "smooth")
+# A step of a counted run waits for its motion to come to rest
+# (`nova-ctl settle --own`: no change of NovaOS's own scene and no motion
+# moving for this long; the probe's frames go on all the while), not for
+# the wall time it takes on a monitor. Quiet only needs to
+# outlast the loop's own wakes; the limit is the one of `nova-ctl settle`'s
+# caller, past which the scenario says the screen never settled.
+MOTION_QUIET_MS = 60
+MOTION_LIMIT_MS = 120_000
+# Calm between scenarios after `settle`: the probe's frame of the last
+# moment shows and the hands' halo fades (held 1 s, faded in 0.5 s,
+# `agent_input/halo.rs`), so no scenario starts in the one before.
+CALM = 1.7
+# How often the GPU's busy share is read in the calm after a scenario
+# (amdgpu's gpu_busy_percent, sampled by the driver): enough to tell a
+# GPU kept busy by another program (a game session's Steam on another
+# VT, another NovaOS of a check) from our own idle probe, cheap to read.
+GPU_BUSY_EVERY = 0.1
+# Programs that draw on the same GPU and are not this run: a game mode's
+# gamescope and Steam on its own VT, a headless NovaOS of another check.
+# Their load comes and goes and makes a run's frames slow (2026-10-29: the
+# same scene, open-close 5 hitch ms/s in one run and 97 in the next while
+# Steam's big picture was left running for a day, GPU 100 % busy in a
+# tenth of the samples with the desktop idle).
+GPU_NEIGHBOURS = ("gamescope", "gamescope-wl", "steamwebhelper", "steam")
+# The probe lives for the whole run and is killed at its end: this only
+# bounds a probe left behind by a run that crashed.
+PROBE_FOR = 3600
+# A metric repeats when two runs are within SPREAD of their mean, or
+# within its unit's floor of each other (near zero a ratio means nothing:
+# 0.1 against 0.2 ms/s is noise, not a 100 % change).
+SPREAD = 0.20
+# Hitch: one missed vblank in a period — 16.7 ms in 5 s headless (60 Hz),
+# 8.3 ms live (120 Hz); a single miss more or less is the grain of the
+# number, not a change.
+FLOOR = {"ms/s": 3.4, "ms": 0.5, "Mp": 0.1, "": 2.0}
+LIVE_HITCH_FLOOR = 1.7
+
+LINE = re.compile(r"frame stats ([\d.]+)s: .*?frames (\d+) \(full (\d+), content (\d+), wallpaper (\d+), cursor (\d+), empty (\d+)\), "
+                  r"hitch ([\d.]+) ms/s \(late ([\d.]+) ms(?:, second vblank ([\d.]+) ms)?\), reshaded (unmeasured|([\d.]+) Mp/frame)")
+# By kind of frame (`profile.rs` FrameStats::reshaded): those that built
+# the scene and the rest; `-` where a period had none of a kind.
+RESHADED = re.compile(r"reshaded [\d.]+ Mp/frame \(scene ([\d.]+|-), rest ([\d.]+|-)\)")
+SHOWN = re.compile(r"shown (\d+) \(late (\d+)\)")
+RENDER = re.compile(r"render avg ([\d.]+) max ([\d.]+) ms")
+BUILD = re.compile(r"build avg ([\d.]+) max ([\d.]+) ms")
+# In all, and of it by the frames that built the scene (`profile.rs`
+# FrameStats::glass); a build before #891 tells only the first.
+GLASS = re.compile(r"glass made (\d+)(?: \(in part \d+, in scene frames (\d+)\))?")
+COMMIT = re.compile(r"commit to screen (\d+) avg ([\d.]+) max ([\d.]+) ms")
+METRIC = re.compile(r"^METRIC (\w+)=(\S+)", re.M)
+
+
+def parse_line(line):
+    """The compositor's numbers of one statistics line."""
+    m = LINE.search(line or "")
+    if not m:
+        return {"error": "no statistics line with hitch (a build before PR «check-hitch»?)"}
+    got = {"secs": float(m.group(1)), "frames": int(m.group(2)), "full": int(m.group(3)), "empty": int(m.group(7)),
+           "hitch_ms_per_s": float(m.group(8)), "hitch_late_ms": float(m.group(9)), "hitch_second_ms": float(m.group(10) or 0)}
+    if m.group(12):
+        got["reshaded_mp"] = float(m.group(12))
+    mm = RESHADED.search(line)
+    if mm:
+        got.update({k: float(v) for k, v in zip(("reshaded_scene_mp", "reshaded_rest_mp"), mm.groups()) if v != "-"})
+    for pat, keys in ((SHOWN, ("shown", "late")), (RENDER, ("render_avg_ms", "render_max_ms")),
+                      (GPU_TIMER, ("gpu_avg_ms", "gpu_max_ms")), (BUILD, ("build_avg_ms", "build_max_ms"))):
+        mm = pat.search(line)
+        if mm:
+            got.update({k: (int if k in ("shown", "late") else float)(v) for k, v in zip(keys, mm.groups())})
+    mm = GLASS.search(line)
+    if mm:
+        got["glass_made"] = int(mm.group(1))
+        if mm.group(2) is not None:
+            got["glass_made_scene"] = int(mm.group(2))
+    mm = COMMIT.search(line)
+    if mm and int(mm.group(1)):
+        got["commit_to_screen_avg_ms"] = float(mm.group(2))
+    return got
+
+
+def gpu_busy():
+    """The GPU's busy share now, in %, or None where the driver tells none."""
+    for card in sorted(os.listdir("/sys/class/drm")) if os.path.isdir("/sys/class/drm") else []:
+        try:
+            with open("/sys/class/drm/%s/device/gpu_busy_percent" % card) as f:
+                return int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def gpu_neighbours():
+    """Names of game processes and total nova-comp processes at this instant."""
+    names, comps = set(), 0
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open("/proc/%s/comm" % pid) as f:
+                comm = f.read().strip()
+        except OSError:
+            continue
+        if comm in GPU_NEIGHBOURS:
+            names.add(comm)
+        comps += comm == "nova-comp"
+    return sorted(names), comps
+
+
+class Run:
+    """One pass over the scenarios on desk `d` (a headless `Desk` or a
+    `LiveDesk`)."""
+
+    def __init__(self, d, out, live):
+        self.d, self.out, self.live = d, out, live
+        self.marks = os.path.join(out, "marks.txt")
+        self.lines = open(os.path.join(out, "profile-lines.txt"), "w")
+        self.res = {}
+        self.notes = {}
+        self.wins = {}
+        self.seed = 0
+
+    def mark(self, name, at_ns=None):
+        with open(self.marks, "a") as f:
+            f.write("%d %s\n" % (at_ns or time.monotonic_ns(), name))
+
+    def last_line(self):
+        return (self.d.ctl_json("profile") or {}).get("last") or ""
+
+    def settle(self, name, placed=False):
+        if not self.live and name in ("probe", "one", "two", "electron"):
+            # The probe draws every callback while the two fixture windows
+            # are placed. Chromium's page spins forever. Their first buffers
+            # are checked separately; only the desktop's own motion can settle.
+            # After previous gestures the headless pointer can still hide.
+            # At Chromium's final position observe the shell through the same
+            # halo hold and fade as between scenarios. A scene change restarts
+            # the quiet period; Chromium continues animating throughout it.
+            quiet = [int(CALM * 1000)] if placed and name == "electron" and self.seed else []
+            r = self.d.ctl("settle", "--own", *quiet)
+            if r.returncode or not (r.stdout or "").startswith("settled "):
+                raise SystemExit("%s: the desktop did not settle: %s" % (name, (r.stderr or r.stdout).strip()))
+        else:
+            self.d.settle()
+
+    def gesture(self, g, pace="human"):
+        """A gesture; False when it did not run (on a live desk: the user
+        took over), with the reason kept for the report. Its seed is the
+        count of gestures so far: a run moves the same way every time."""
+        self.seed += 1
+        r = self.d.ctl("gesture", json.dumps(g), "--pace", pace, "--seed", self.seed)
+        if r.returncode != 0:
+            self.notes.setdefault("hands", (r.stderr or r.stdout).strip()[:200])
+            return False
+        return True
+
+    def measure(self, name, step, setup=None):
+        """Scenario `name`: `setup` once, then `step(i)` again and again for
+        one statistics period; the compositor's line of that period."""
+        if setup and setup() is False:
+            self.res[name] = {"skipped": self.notes.get(name, "its setup failed")}
+            print("  %-17s skipped: %s" % (name, self.res[name]["skipped"]), flush=True)
+            return
+        names, comps = gpu_neighbours()
+        self.d.ctl("profile", "off")
+        before = self.last_line()
+        counted = self.counted()
+        self.d.ctl("profile", "on", *(["--whole"] if counted else []))
+        t0 = time.monotonic_ns()
+        self.mark(name, t0)
+        i = 0
+        while (i < COUNTED_STEPS.get(name, 1)) if counted else (time.monotonic_ns() < t0 + PERIOD * 1e9):
+            if step(i) is False:
+                break
+            i += 1
+            time.sleep(PHASE_STEP * (i % PHASES))
+        if counted:
+            # The period is the steps': `off` ends it and logs its line.
+            self.mark("between", time.monotonic_ns())
+            self.d.ctl("profile", "off")
+        else:
+            # The probe's slice is the statistics' period, not the last step's
+            # tail past it: a frame committed in that tail and held by the
+            # next scenario (a desktop away) would count here.
+            self.mark("between", int(t0 + PERIOD * 1e9))
+        line = wait_for(lambda: (lambda l: l if l and l != before else None)(self.last_line()), LINE_WAIT, self.d.alive)
+        # The scenario's motions play out before the next one starts; the
+        # busy share meanwhile covers all clients, including animated Chromium.
+        self.settle(name)
+        busy, end = [], time.monotonic() + CALM
+        while time.monotonic() < end:
+            b = gpu_busy()
+            if b is not None:
+                busy.append(b)
+            time.sleep(GPU_BUSY_EVERY)
+        self.busy = getattr(self, "busy", []) + busy
+        self.lines.write("%s: %s\n" % (name, line))
+        self.lines.flush()
+        comp = parse_line(line) if line else {"error": "no statistics line within %.0f s of the period's end" % LINE_WAIT}
+        self.res[name] = {"comp": comp, "steps": i, "gpu_at_start": {"gpu_neighbours": names, "compositors": comps}}
+        if busy:
+            busy.sort()
+            self.res[name]["gpu_busy_calm"] = {"p50": busy[len(busy) // 2], "p90": busy[int(len(busy) * 0.9)], "samples": len(busy)}
+        print("  %-17s compositor hitch %s ms/s, reshaded %s Mp/frame, %s frames (%s late)" % (
+            name, comp.get("hitch_ms_per_s", "—"), comp.get("reshaded_mp", "—"), comp.get("frames", "—"), comp.get("late", "—")), flush=True)
+
+    def counted(self):
+        """Steps counted and motion by frames: headless, MOTION_FRAMES set."""
+        return not self.live and bool(MOTION_FRAMES)
+
+    def end_probe(self, probe):
+        """The probe ends (what it wrote stays) and its window is gone."""
+        probe.terminate()
+        try:
+            probe.wait(timeout=5)  # SIGTERM ends the probe at once
+        except subprocess.TimeoutExpired:
+            probe.kill()  # a hung probe: what it wrote so far is read all the same
+            probe.wait()
+        w = self.wins.pop("probe", None)
+        if w:
+            wait_for(lambda: not self.d.window(lambda x: x["id"] == w["id"]), alive=self.d.alive)
+        self.d.settle()
+
+    def motion(self, secs):
+        """The motion a step set off plays out: on a counted run until it
+        rests, however long that takes; else `secs` of the wall clock, as
+        long as it takes on a monitor."""
+        if self.counted():
+            r = self.d.ctl("settle", "--own", MOTION_QUIET_MS, MOTION_LIMIT_MS)
+            if r.returncode != 0 or "unsettled" in (r.stdout or ""):
+                self.notes.setdefault("settle", (r.stdout or r.stderr).strip()[:200])
+        else:
+            time.sleep(secs)
+
+    # --- windows ---------------------------------------------------------
+
+    def window(self, key, argv, pred, at, env=None):
+        """Open a window of the run (once) and place it: x, y, w, h logical."""
+        if key in self.wins:
+            return self.wins[key]
+        p = self.d.spawn(argv, env=env, log="%s.log" % key)
+        needs_buffer = not self.live and key in ("one", "two")
+        w = self.d.wait_window(lambda w: pred(w) and (not needs_buffer or w.get("drawn")), alive=lambda: self.d.alive() and p.poll() is None)
+        if not w:
+            self.notes[key] = "%s showed no window" % os.path.basename(argv[0])
+            return None
+        self.d.ctl("move", w["id"], *at)
+        self.settle(key, placed=True)
+        self.wins[key] = w
+        return w
+
+    def area(self):
+        """The work area of the active monitor, logical."""
+        outs = self.d.ctl_json("outputs") or []
+        o = next((o for o in outs if o.get("active")), outs[0] if outs else {})
+        return o.get("work_area") or {"x": 0, "y": 0, "w": SIZE[0], "h": SIZE[1]}
+
+    def at(self, fx, fy, fw, fh):
+        a = self.area()
+        return (int(a["x"] + fx * a["w"]), int(a["y"] + fy * a["h"]), int(fw * a["w"]), int(fh * a["h"]))
+
+    def centre(self, w):
+        w = self.d.window(lambda x: x["id"] == w["id"]) or w
+        f = w["frame"]
+        return f["x"] + f["w"] / 2, f["y"] + f["h"] / 2
+
+    def hit(self, pattern):
+        """The middle of the chrome's first press target whose action
+        matches `pattern` (`nova-ctl hits`)."""
+        for h in self.d.ctl_json("hits") or []:
+            if re.search(pattern, h.get("action", "")):
+                return h["x"] + h["w"] / 2, h["y"] + h["h"] / 2
+        return None
+
+    # --- scenarios -------------------------------------------------------
+
+    def run(self, want, replay=None):
+        need(PROBE, "frame_probe")
+        need(DIALOG, "dialog_client")
+        probe = self.d.spawn([PROBE, "--for", str(PROBE_FOR), "--size", "320x240", "--title", "hitch-probe"], log="probe.txt")
+        pw = self.d.wait_window(lambda w: w.get("title") == "hitch-probe" and (self.live or w.get("drawn")),
+                                alive=lambda: self.d.alive() and probe.poll() is None)
+        if not pw:
+            raise SystemExit("the frame probe showed no window, see %s/probe.txt" % self.out)
+        a = self.area()
+        # The desktop the run is on (a live user may be on any): `desk`
+        # comes back to it, and a window elsewhere is not used.
+        self.home = (self.d.window(lambda w: w["id"] == pw["id"]) or pw).get("workspace") or 1
+        self.d.ctl("move", pw["id"], a["x"] + a["w"] - 360, a["y"] + 20, 320, 240)
+        self.wins["probe"] = pw
+        one = self.window("one", [DIALOG, "--title", "hitch-one", "--size", "800x600", "--after", "99999"], lambda w: w.get("title") == "hitch-one", self.at(0.05, 0.08, 0.38, 0.55))
+        two = self.window("two", [DIALOG, "--title", "hitch-two", "--size", "800x600", "--after", "99999"], lambda w: w.get("title") == "hitch-two", self.at(0.45, 0.12, 0.38, 0.55))
+        if not (one and two):
+            raise SystemExit("the test windows did not show, see %s" % self.out)
+        self.settle("probe")
+        if self.live:
+            # The hands' halo of the placing gestures fades first.
+            time.sleep(2)
+        steps = {
+            "idle": (None, lambda i: time.sleep(0.2)),
+            "typing": (self.typing_setup, lambda i: self.gesture({"kind": "type", "text": "the quick brown fox jumps over the lazy dog "})),
+            "wheel": (self.files_setup, lambda i: self.gesture({"kind": "scroll", "at": self.list_at(), "dy": 3 if i % 2 == 0 else -3})),
+            "smooth": (self.files_setup, lambda i: self.gesture({"kind": "scroll", "at": self.list_at(), "dy": 6 if i % 2 == 0 else -6, "smooth": True})),
+            "open-close-over": (self.files_setup, self.open_close),
+            "open-close": (self.bare, self.open_close),
+            "minimize": (self.bare, self.minimize),
+            "desk": (self.bare, self.desk),
+            "control": (lambda: self.bare() and self.control_setup(), self.control),
+            "electron": (self.electron_setup, self.electron),
+            "focus": (self.focus_setup, self.focus),
+            "dock-after-focus": (self.dock_setup, self.dock),
+        }
+        for name in SCENARIOS:
+            if want(name):
+                if self.counted() and name not in PROBE_DRAWS and probe.poll() is None:
+                    # Its frames came by the wall clock and fell among the
+                    # counted ones as the runner's speed had it (#1225).
+                    self.end_probe(probe)
+                setup, step = steps[name]
+                # A filtered confirmation starts each gesture stream where
+                # the same run of the full suite started it, before setup.
+                self.seed = (replay or {}).get(name, self.seed)
+                start_seed = self.seed
+                self.measure(name, step, setup)
+                self.res[name]["gesture_seed"] = start_seed
+        if probe.poll() is None:
+            probe.terminate()
+            try:
+                probe.wait(timeout=5)  # SIGTERM ends the probe at once; it keeps what it wrote
+            except subprocess.TimeoutExpired:
+                probe.kill()  # a hung probe: what it wrote so far is read all the same
+                probe.wait()
+        shown, discarded = fp.read_probe(os.path.join(self.out, "probe.txt"))
+        cut = fp.slices(shown, discarded, fp.read_marks(self.marks)) if os.path.exists(self.marks) else {}
+        for name, r in self.res.items():
+            s = cut.get(name) or {}
+            if name in HIDES_PROBE:
+                # Its desktop is away half the time: it waits, as an app
+                # does, and the gaps are no hitches of its frames.
+                r["probe"] = {"note": "the probe is on the desktop shown half the time"}
+                continue
+            r["probe"] = {k: s[k] for k in ("frames", "fps", "missed_vblanks", "hitch_ms_per_s", "latency_p50_ms", "latency_p95_ms", "held") if k in s} or {"note": s.get("note", "no probe frames")}
+        return self.res
+
+    def typing_setup(self):
+        if not TERMINAL:
+            self.notes["typing"] = "foot is not installed"
+            return False
+        w = self.window("term", [TERMINAL, "--app-id", "hitch-term", "--title", "hitch-term"], lambda w: w.get("app_id") == "hitch-term", self.at(0.1, 0.5, 0.35, 0.35))
+        if not w:
+            self.notes["typing"] = self.notes.get("term")
+            return False
+        x, y = self.centre(w)
+        return self.gesture({"kind": "click", "at": {"x": x, "y": y}})
+
+    def files_setup(self):
+        need(FILES, "nova-files")
+        w = self.window("files", [FILES, "--view", "list", "--folder", "/usr/bin"], lambda w: w.get("app_id") == "nova-files" and w["id"] not in [v["id"] for v in self.wins.values()], self.at(0.15, 0.1, 0.5, 0.75))
+        if not w:
+            self.notes["wheel"] = self.notes["smooth"] = self.notes["open-close-over"] = self.notes.get("files")
+            return False
+        self.d.ctl("focus", w["id"])
+        return True
+
+    def bare(self):
+        """The scene of its own: the windows of the scenarios before that it
+        does without are closed, and their close motion plays out."""
+        for key in LEFT_OVER:
+            w = self.wins.pop(key, None)
+            if w:
+                self.d.ctl("close", w["id"])
+                wait_for(lambda: not self.d.window(lambda x: x["id"] == w["id"]), alive=self.d.alive)
+        self.d.settle()
+        return True
+
+    def list_at(self):
+        w = self.wins["files"]
+        f = (self.d.window(lambda x: x["id"] == w["id"]) or w)["frame"]
+        return {"x": f["x"] + f["w"] * 0.6, "y": f["y"] + f["h"] * 0.55}
+
+    def open_close(self, i):
+        title = "hitch-tmp-%d" % i
+        p = self.d.spawn([DIALOG, "--title", title, "--size", "700x500", "--after", "99999"])
+        w = self.d.wait_window(lambda w: w.get("title") == title, alive=lambda: self.d.alive() and p.poll() is None)
+        if not w:
+            return False
+        self.motion(0.5)  # the window's open motion (~0.3 s, `window_motion/`) plays out
+        self.d.ctl("close", w["id"])
+        wait_for(lambda: p.poll() is not None or not self.d.window(lambda x: x["id"] == w["id"]), alive=self.d.alive)
+        self.motion(0.4)  # and its close motion
+
+    def minimize(self, i):
+        w = self.wins["one"]
+        self.d.ctl("minimize", w["id"])
+        self.motion(0.6)  # the motion into the Dock
+        self.d.ctl("focus", w["id"])
+        self.motion(0.6)  # and back
+
+    def desk(self, i):
+        # Away to a neighbour and back to the desktop the run is on.
+        self.d.ctl("workspace", 2 if self.home == 1 else 1)
+        self.motion(0.6)  # the slide (`desk_slide/`) plays out
+        self.d.ctl("workspace", self.home)
+        self.motion(0.6)
+
+    def control_setup(self):
+        self.control_at = self.hit(r"^ToggleControl$")
+        return True
+
+    def control(self, i):
+        # A press where the clock opens it, the same press closes it; without
+        # a target (another bar), its shortcut.
+        for _ in range(2):
+            if self.control_at:
+                x, y = self.control_at
+                if not self.gesture({"kind": "click", "at": {"x": x, "y": y}}, pace="instant"):
+                    return False
+            else:
+                self.d.ctl("gesture", json.dumps({"kind": "keys", "combo": "Super+C"}), "--pace", "instant")
+            self.motion(0.6)  # the sheet's spring settles
+
+    def electron_setup(self):
+        """Live: the Claude app (Electron) on the desktop; headless: a
+        Chromium of a profile of its own, animating."""
+        if self.live:
+            # Focusing a window on another desktop would switch to it and
+            # leave the probe and the test windows behind.
+            w = self.d.window(lambda w: "claude" in (w.get("app_id") or "").lower() and w.get("workspace") == self.home and not w.get("minimized"))
+            if not w:
+                self.notes["electron"] = "no Claude window on the run's desktop %s" % self.home
+                return False
+            self.d.ctl("focus", w["id"])
+            self.wins["electron"] = w
+            return True
+        if not CHROME:
+            self.notes["electron"] = "no google-chrome or chromium"
+            return False
+        page = os.path.join(self.out, "spin.html")
+        with open(page, "w") as f:
+            f.write("<body style='margin:0;height:4000px;background:linear-gradient(#468,#a64)'>"
+                    "<div style='position:fixed;top:40%;left:40%;width:120px;height:120px;background:#fff;"
+                    "animation:s 1s linear infinite'></div><style>@keyframes s{to{transform:rotate(1turn)}}</style>"
+                    "<script>document.addEventListener('animationstart',()=>requestAnimationFrame(()=>"
+                    "document.title='hitch-spin-ready'),{once:true})</script>")
+        profile = tempfile.mkdtemp(prefix="hitch-chrome-")
+        self.chrome_profile = profile
+        w = self.window("electron", [CHROME, "--user-data-dir=" + profile, "--ozone-platform=wayland", "--no-first-run",
+                                     "--no-default-browser-check", "--disable-sync", "--app=file://" + page],
+                        lambda w: w.get("drawn") and "hitch-spin-ready" in (w.get("title") or "")
+                        and "chrom" in (w.get("app_id") or "").lower(), self.at(0.1, 0.1, 0.45, 0.6))
+        if not w:
+            raise SystemExit("Chromium did not draw the animated test page, see " + os.path.join(self.out, "electron.log"))
+        return True
+
+    def electron(self, i):
+        x, y = self.centre(self.wins["electron"])
+        return self.gesture({"kind": "scroll", "at": {"x": x, "y": y}, "dy": 4 if i % 2 == 0 else -4, "smooth": True})
+
+    def focus_setup(self):
+        """Only the two test windows and the probe stay: the windows of the
+        scenarios before are closed (a live Claude window is left alone)."""
+        w = self.wins.pop("electron", None)
+        if w and not self.live:
+            self.d.ctl("close", w["id"])
+        self.bare()
+        for key in ("one", "two"):
+            self.d.ctl("focus", self.wins[key]["id"])
+        self.d.settle()
+        return True
+
+    def focus(self, i):
+        # A press on the other window's middle, as a person changes focus.
+        w = self.wins["one" if i % 2 else "two"]
+        x, y = self.centre(w)
+        if not self.gesture({"kind": "click", "at": {"x": x, "y": y}}, pace="instant"):
+            return False
+        self.motion(0.35)  # the frame lights up (`WindowMotion::lighting`)
+
+    def dock_setup(self):
+        a = self.area()
+        # The Dock's icons: square press targets in the lower half (its
+        # actions are the apps', `check-dock-magnify`).
+        icons = [h for h in self.d.ctl_json("hits") or [] if h["w"] == h["h"] and h["y"] > a["y"] + a["h"] / 2]
+        if len(icons) < 2:
+            self.notes["dock-after-focus"] = "no Dock icons in `nova-ctl hits`"
+            return False
+        icons.sort(key=lambda h: h["x"])
+        y = icons[0]["y"] + icons[0]["h"] / 2
+        self.dock_ends = ({"x": icons[0]["x"] + 4, "y": y}, {"x": icons[-1]["x"] + icons[-1]["w"] - 4, "y": y})
+        return True
+
+    def dock(self, i):
+        if not self.gesture({"kind": "move", "to": self.dock_ends[(i + 1) % 2]}):
+            return False
+        if self.counted():
+            self.motion(0)  # the icons' magnification springs to rest
+
+    def close(self):
+        self.lines.close()
+        if getattr(self, "dock_ends", None):
+            # dock-after-focus ends on an end of the Dock: the pointer leaves
+            # it, so the Dock shrinks back and a check after this one finds
+            # it at rest (#594).
+            a = self.area()
+            self.gesture({"kind": "move", "to": {"x": a["x"] + a["w"] / 2, "y": a["y"] + a["h"] / 2}})
+        for key, w in self.wins.items():
+            if key != "electron" or not self.live:
+                self.d.ctl("close", w["id"])
+        if getattr(self, "chrome_profile", None):
+            shutil.rmtree(self.chrome_profile, True)
+
+
+def input_step(out, live, uinput):
+    """Event → screen from check-input-latency: its METRIC lines."""
+    argv = [os.path.join(SCRIPTS, "check-input-latency")]
+    if live:
+        argv += ["--live"] + (["--uinput", str(uinput)] if uinput else [])
+    dest = os.path.join(out, "input")
+    print("  input (check-input-latency%s)" % ((" --live --uinput %s" % uinput if uinput else " --live") if live else ""), flush=True)
+    r = subprocess.run(argv + [dest], capture_output=True, text=True)
+    with open(os.path.join(out, "input.log"), "w") as f:
+        f.write(r.stdout + r.stderr)
+    got = {k: float(v) for k, v in METRIC.findall(r.stdout) if re.search(r"event_p(50|95)_ms$|recv_p(50|95)_ms$", k)}
+    return {"status": "pass" if r.returncode == 0 else "exit %d" % r.returncode, "metrics": got}
+
+
+def flat(res):
+    """{scenario.witness.metric: value} of one run's numbers."""
+    got = {}
+    for name, r in res.get("scenarios", {}).items():
+        for who in ("comp", "probe"):
+            for k, v in (r.get(who) or {}).items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    got["%s.%s.%s" % (name, who, k)] = v
+    for k, v in res.get("input", {}).get("metrics", {}).items():
+        got["input.%s" % k] = v
+    return got
+
+
+# Numbers a run is judged by; the rest are kept for reading.
+# (render times are kept for reading: on a shared build server they move
+# with its load by tens of percent.)
+KEY = re.compile(r"\.(hitch_ms_per_s|reshaded(_scene|_rest)?_mp|latency_p50_ms|latency_p95_ms)$|^input\..*event_p(50|95)_ms$")
+
+
+def unit(k):
+    return "ms/s" if k.endswith("_per_s") else "Mp" if k.endswith("_mp") else "ms" if k.endswith("_ms") else ""
+
+
+def spread(runs):
+    """{metric: (values, spread ratio, repeats)} over the runs' key numbers."""
+    flats = [flat(r) for r in runs]
+    keys = sorted(set().union(*flats))
+    got = {}
+    for k in keys:
+        if not KEY.search(k):
+            continue
+        vals = [f[k] for f in flats if k in f]
+        if len(vals) < 2:
+            continue
+        mean = statistics.mean(vals)
+        width = max(vals) - min(vals)
+        ratio = width / mean if mean else 0.0
+        got[k] = (vals, round(ratio, 3), ratio <= SPREAD or width <= FLOOR[unit(k)])
+    return got
+
+
+def median_run(runs):
+    """The key numbers' medians over the runs."""
+    flats = [flat(r) for r in runs]
+    keys = sorted(set().union(*flats))
+    return {k: round(statistics.median([f[k] for f in flats if k in f]), 3) for k in keys}
+
+
+def report(out, runs, base, live):
+    git = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+    now = median_run(runs)
+    lines = ["# check-hitch%s" % (" — живой сеанс" if live else ""), "",
+             "Коммит `%s`, %s, нагрузка %s, прогонов %d." % (git, time.strftime("%Y-%m-%d %H:%M"), " / ".join("%.1f" % x for x in os.getloadavg()), len(runs)), "",
+             "| сценарий | компоновщик hitch ms/s | reshaded Mp/кадр | кадры (late) | render по часам, мс | GPU query, мс | "
+             "коммит→показ avg, мс | nova-comp всего | зонд hitch ms/s | зонд коммит→экран p50 / p95 ms |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
+    for name in SCENARIOS:
+        g = lambda who, k: now.get("%s.%s.%s" % (name, who, k), "—")  # noqa: E731
+        if g("comp", "frames") == "—" and g("probe", "frames") == "—":
+            note = next((r["scenarios"][name].get("skipped") for r in runs if name in r.get("scenarios", {}) and "skipped" in r["scenarios"][name]), None)
+            if note:
+                lines.append("| %s | пропущен: %s | | | | | | | | |" % (name, note))
+            continue
+        counts = ", ".join(compositor_count(r, name) for r in runs if name in r.get("scenarios", {}))
+        cells = [name, g("comp", "hitch_ms_per_s"), g("comp", "reshaded_mp"), "%s (%s)" % (g("comp", "frames"), g("comp", "late")),
+                 g("comp", "render_avg_ms"), g("comp", "gpu_avg_ms"), g("comp", "commit_to_screen_avg_ms"), counts, g("probe", "hitch_ms_per_s"),
+                 "%s / %s" % (g("probe", "latency_p50_ms"), g("probe", "latency_p95_ms"))]
+        lines.append("| " + " | ".join(map(str, cells)) + " |")
+    lines += ["", "В начале сценария число процессов nova-comp включает измеряемый. GPU query — интервал между метками GPU."]
+    if not live or os.environ.get("NOVA_SANDBOX"):
+        lines.append("Коммит→показ измерен на виртуальном выходе headless.")
+    inp = {k: v for k, v in now.items() if k.startswith("input.")}
+    if inp:
+        lines += ["", "Событие → экран: " + ", ".join("%s %s" % (k[6:], v) for k, v in sorted(inp.items()))]
+    if len(runs) > 1:
+        sp = spread(runs)
+        bad = [k for k, (_, _, ok) in sp.items() if not ok]
+        lines += ["", "## Повторяемость", "", "Ключевых чисел %d, повторились (разброс ≤ %d %% или ≤ порога единицы) — %d." % (len(sp), SPREAD * 100, len(sp) - len(bad)), ""]
+        if bad:
+            lines += ["| метрика | значения | разброс |", "|---|---|---|"] + ["| %s | %s | %.0f %% |" % (k, sp[k][0], sp[k][1] * 100) for k in bad]
+    worse = []
+    if base:
+        keyed = sorted(k for k in set(base) & set(now) if KEY.search(k))
+        worse = [k for k in keyed if now[k] > base[k] * (1 + SPREAD) and now[k] - base[k] > FLOOR[unit(k)]]
+        same = [k for k in keyed if abs(now[k] - base[k]) <= max(SPREAD * max(abs(base[k]), abs(now[k])), FLOOR[unit(k)])]
+        lines += ["", "## Против базы", "", "Хуже — больше базы на %d %% и на порог единицы. Совпали с базой (в пределах %d %% или порога единицы, в обе стороны): %d из %d." % (
+            SPREAD * 100, SPREAD * 100, len(same), len(keyed)), "", "| метрика | база | сейчас | |", "|---|---|---|---|"]
+        lines += ["| %s | %s | %s | %s |" % (k, base[k], now[k], "хуже" if k in worse else "") for k in keyed]
+    games = gpu_programs(runs)
+    calm = [s["gpu_busy_calm"]["p90"] for r in runs for s in r.get("scenarios", {}).values() if isinstance(s, dict) and "gpu_busy_calm" in s]
+    if games:
+        lines += ["", "Обнаруженные игровые процессы: %s." % ", ".join(games)]
+    if calm:
+        lines += ["", "Общая занятость GPU в паузах после сценариев, максимальный p90 — %s %%." % max(calm)]
+    notes = {k: v for r in runs for k, v in r.get("notes", {}).items()}
+    if notes:
+        lines += ["", "Заметки: " + "; ".join("%s — %s" % kv for kv in notes.items())]
+    lines += ["", "Хуже базы: " + (", ".join(worse) if worse else "нет"), ""]
+    with open(os.path.join(out, "report.md"), "w") as f:
+        f.write("\n".join(lines))
+    return not worse
+
+
+def one_run(out, live, want, uinput, replay=None):
+    os.makedirs(out, exist_ok=True)
+    names, comps = gpu_neighbours()
+    res = {"meta": {"date": time.strftime("%Y-%m-%d %H:%M"), "load": os.getloadavg(), "live": live, "gpu_neighbours": names, "compositors": comps}}
+    if names or comps > 1:
+        print("  before the run: %d nova-comp processes, game processes: %s" % (comps, ", ".join(names) or "none"), flush=True)
+    # Event → screen first: on a live desktop the focus run must not poison it.
+    if want("input"):
+        res["input"] = input_step(out, live, uinput)
+    if live:
+        from live_desk import LiveDesk
+        d = LiveDesk(out)
+    else:
+        d = Desk("hitch", out, size=SIZE, scale=SCALE, settings={"theme": "light", "dust": False}, env={"NOVA_PROFILE_GPU": "1", "NOVA_MOTION_FRAMES": MOTION_FRAMES})
+    was = (d.ctl_json("profile") or {}).get("on", False)
+    run = Run(d, out, live)
+    try:
+        res["scenarios"] = run.run(want, replay)
+    finally:
+        res["notes"] = run.notes
+        run.close()
+        d.ctl("profile", "on" if was else "off")
+        d.close()
+    with open(os.path.join(out, "results.json"), "w") as f:
+        json.dump(res, f, indent=1, ensure_ascii=False)
+    return res
+
+
+def main():
+    args = sys.argv[1:]
+    live = record = False
+    repeat, only, uinput = 1, None, None
+    while args and args[0].startswith("--"):
+        flag = args.pop(0)
+        if flag == "--live":
+            live = True
+        elif flag == "--record":
+            record = True
+        elif flag == "--repeat":
+            repeat = int(args.pop(0))
+        elif flag == "--only":
+            only = set(args.pop(0).split(","))
+        elif flag == "--uinput":
+            uinput = args.pop(0)
+        else:
+            raise SystemExit("unknown option %s\n%s" % (flag, __doc__))
+    if len(args) != 1:
+        raise SystemExit(__doc__)
+    out = os.path.abspath(args[0])
+    if live:
+        FLOOR["ms/s"] = LIVE_HITCH_FLOOR
+    want = lambda s: only is None or s in only  # noqa: E731
+    replay = json.loads(os.environ.get("HITCH_REPLAY_GESTURES", "[]"))
+    if replay and len(replay) != repeat:
+        raise SystemExit("HITCH_REPLAY_GESTURES needs one gesture seed map per run")
+    runs = []
+    for i in range(repeat):
+        print("run %d of %d" % (i + 1, repeat), flush=True)
+        runs.append(one_run(os.path.join(out, "run-%d" % (i + 1)) if repeat > 1 else out, live, want, uinput, replay[i] if replay else None))
+    summary = {"runs": len(runs), "median": median_run(runs), "spread": {k: v[1] for k, v in spread(runs).items()} if repeat > 1 else {},
+               "meta": {"date": time.strftime("%Y-%m-%d %H:%M"), "live": live,
+                        "commit": subprocess.run(["git", "-C", ROOT, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()}}
+    with open(os.path.join(out, "summary.json"), "w") as f:
+        json.dump(summary, f, indent=1, ensure_ascii=False)
+    base = None
+    path = os.path.join(BASE_DIR, "live-%s.json" % time.strftime("%Y-%m-%d") if live else "results.json")
+    # A sandbox (`scripts/nova-sandbox`, docs/SANDBOX.md) is headless: its
+    # virtual 60 Hz vblank is not the monitor's 120 Hz, so the live
+    # baselines are another scale. Compare a branch's sandbox run with
+    # main's sandbox run by hand instead.
+    sandbox = live and os.environ.get("NOVA_SANDBOX")
+    if sandbox and record:
+        raise SystemExit("--record in a sandbox would write a monitor baseline from headless numbers")
+    if sandbox:
+        print("  sandbox «%s»: not compared with the monitor's baseline (another scale)" % sandbox, flush=True)
+    elif not record:
+        lives = sorted(f for f in os.listdir(BASE_DIR) if f.startswith("live-") and f.endswith(".json")) if live and os.path.isdir(BASE_DIR) else []
+        bpath = os.path.join(BASE_DIR, lives[-1]) if live and lives else None if live else path
+        if bpath and os.path.exists(bpath):
+            with open(bpath) as f:
+                base = json.load(f).get("median")
+    ok = report(out, runs, base, live)
+    print("report: %s" % os.path.join(out, "report.md"))
+    if record:
+        os.makedirs(BASE_DIR, exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(summary, f, indent=1, ensure_ascii=False)
+        shutil.copy(os.path.join(out, "report.md"), os.path.join(BASE_DIR, ("live-%s.md" % time.strftime("%Y-%m-%d")) if live else "report.md"))
+        print("baseline written to %s" % path)
+        return
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

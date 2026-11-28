@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Offline skill discovery with real CLIs and isolated homes; no user sessions.
+Skips (77) where claude or codex is not on PATH.
+
+Rust unit tests exercise root preparation and protocol adaptation. This check
+verifies that the installed CLIs really accept their resulting layouts/RPCs.
+"""
+import json
+import os
+from pathlib import Path
+import selectors
+import shutil
+import subprocess
+import tempfile
+import signal
+
+# Initialize/list are local handshakes, never model work. A dead CLI must not
+# hang this check. Only local initialization/catalog RPCs are cut, never a model
+# turn or a large task. Forty-five seconds allows a cold CLI under build load;
+# the developer gets the elapsed allowance in the error and can rerun the check.
+# Finally terminates and reaps this isolated child, including on timeout.
+HANDSHAKE_SECONDS = 45
+# SIGTERM cleanup of the isolated test process, then SIGKILL and reap. No agent
+# task runs here; this only avoids leaving a CLI after the probe/failed handshake.
+TERMINATE_SECONDS = 5
+
+
+class Client:
+    def __init__(self, argv, env, cwd):
+        self.proc = subprocess.Popen(argv, env=env, cwd=cwd, bufsize=0, start_new_session=True,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE)
+        self.buffer = b""
+        self.selector = selectors.DefaultSelector()
+        self.selector.register(self.proc.stdout, selectors.EVENT_READ)
+
+    def send(self, message):
+        self.proc.stdin.write((json.dumps(message) + "\n").encode())
+        self.proc.stdin.flush()
+
+    def receive(self, predicate):
+        def expired(_signum, _frame):
+            raise TimeoutError(f"CLI did not answer the local skill handshake in {HANDSHAKE_SECONDS}s")
+        previous = signal.signal(signal.SIGALRM, expired)
+        signal.setitimer(signal.ITIMER_REAL, HANDSHAKE_SECONDS)
+        try:
+            while True:
+                if b"\n" not in self.buffer:
+                    self.selector.select()
+                    chunk = os.read(self.proc.stdout.fileno(), 65536)
+                    if not chunk:
+                        raise RuntimeError("CLI closed stdout")
+                    self.buffer += chunk
+                    continue
+                line, self.buffer = self.buffer.split(b"\n", 1)
+                value = json.loads(line)
+                if predicate(value):
+                    return value
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
+    def rpc(self, number, method, params):
+        self.send({"id": number, "method": method, "params": params})
+        value = self.receive(lambda value: value.get("id") == number)
+        assert "error" not in value, value
+        return value["result"]
+
+    def close(self):
+        try:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            _, err = self.proc.communicate(timeout=TERMINATE_SECONDS)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            _, err = self.proc.communicate()
+        self.selector.close()
+        return err
+
+
+def check(base, claude, codex):
+    home, cwd = base / "home", base / "project"
+    home.mkdir()
+    cwd.mkdir()
+    (home / ".codex").mkdir()
+    (home / ".claude").mkdir()
+    (base / "runtime").mkdir(mode=0o700)
+    env = {"PATH": os.environ["PATH"], "HOME": str(home),
+           "XDG_RUNTIME_DIR": str(base / "runtime"),
+           "XDG_CONFIG_HOME": str(home / ".config"),
+           "XDG_DATA_HOME": str(home / ".local/share"),
+           "XDG_CACHE_HOME": str(home / ".cache"),
+           "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+           "CODEX_HOME": str(home / ".codex"),
+           "ANTHROPIC_API_KEY": "isolated-discovery-no-model-call",
+           "ANTHROPIC_BASE_URL": "http://127.0.0.1:1",
+           "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+    roots = [cwd / ".agents/skills", home / ".codex/skills", base / "custom-skills", cwd / ".claude/skills"]
+    plugins = []
+    for index, root in enumerate(roots):
+        skill = root / "same-name"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            f"---\nname: same-name\ndescription: Isolated source {index}\n---\nRead references/data.\n")
+        (skill / "references").mkdir()
+        (skill / "references/data").write_text(f"source-{index}")
+        if root == cwd / ".claude/skills":
+            continue  # Claude discovers its cwd's native skills itself.
+        # Same bridge layout as the adapter; no copies of the skill contents.
+        plugin = base / f"plugin-{index}"
+        (plugin / ".claude-plugin").mkdir(parents=True)
+        (plugin / ".claude-plugin/plugin.json").write_text(
+            json.dumps({"name": f"nova-root-{index}", "version": "1.0.0"}))
+        (plugin / "skills").symlink_to(root)
+        plugins += ["--plugin-dir", str(plugin)]
+    client = Client([claude, "-p", "--input-format", "stream-json", "--output-format",
+                     "stream-json", "--verbose", "--no-session-persistence",
+                     "--strict-mcp-config", "--setting-sources", "project,local", *plugins], env, cwd)
+    try:
+        client.send({"type": "control_request", "request_id": "probe",
+                     "request": {"subtype": "initialize"}})
+        value = client.receive(lambda value: value.get("type") == "control_response")
+        commands = value["response"]["response"]["commands"]
+        names = {command["name"] for command in commands}
+        for index in range(len(roots) - 1):
+            assert f"nova-root-{index}:same-name" in names, names
+        assert "same-name" in names, names
+        print("PASS Claude: native .claude, .agents, user and custom roots; qualified collisions")
+    finally:
+        client.close()
+    client = Client([codex, "app-server"], env, cwd)
+    try:
+        client.rpc(1, "initialize", {"clientInfo": {"name": "nova-skills-check", "version": "1"}})
+        client.send({"method": "initialized"})
+        client.rpc(2, "skills/extraRoots/set", {"extraRoots": list(map(str, roots))})
+        result = client.rpc(3, "skills/list", {"cwds": [str(cwd)], "forceReload": True})
+        skills = result["data"][0]["skills"]
+        paths = {skill["path"] for skill in skills if skill.get("enabled", True)}
+        for root in roots:
+            assert str(root / "same-name/SKILL.md") in paths, paths
+        print("PASS Codex: same sources and colliding names returned as distinct paths")
+    finally:
+        client.close()
+
+
+if __name__ == "__main__":
+    claude, codex = shutil.which("claude"), shutil.which("codex")
+    if not claude or not codex:
+        # The check is of the real CLIs, never of a stand-in: where they are not
+        # installed (the CI VM) it skips, as check-ci counts a skip (#1898).
+        missing = " and ".join(name for name, path in (("claude", claude), ("codex", codex)) if not path)
+        print("SKIP: %s not on PATH; this check runs the real CLIs only, no simulated pass" % missing)
+        raise SystemExit(77)
+    with tempfile.TemporaryDirectory(prefix="nova-agent-skills-") as directory:
+        check(Path(directory), claude, codex)

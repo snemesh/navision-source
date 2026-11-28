@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""A stand-in for `codex app-server` (0.164) that keeps Codex's own rules
+about an MCP server's question, as checked against the real one on
+2026-11-14 (`scripts/check-agentd-voiced`):
+
+- a granular approval policy is refused to a client that did not say
+  `experimentalApi` in `initialize`;
+- under `approvalPolicy: "never"` an MCP server's question is declined by
+  Codex itself and never reaches the client; under a granular policy with
+  `mcp_elicitations` it is passed on as `mcpServer/elicitation/request`.
+
+Each turn «sends» its message through a `tg` that asks first, and answers
+with what became of it: «sent: TEXT», «not confirmed», or «codex declined»
+(the question never left Codex). `codex login status` says it is signed
+in. What it was sent goes to FAKE_CODEX_LOG, a line each.
+
+A message «edit: PATH» asks to change files under PATH
+(`item/fileChange/requestApproval`), answered «ran: edit PATH» or «not run».
+A message «run: COMMAND» asks to run COMMAND instead
+(`item/commandExecution/requestApproval`, a task's permission card) and
+answers «ran: COMMAND» or «not run»; the service's task updates
+(«[обновления задач]…») are heard and answered «ok», asking nothing.
+
+A message «ask: TEXT» ends the turn saying TEXT («\\n» a new line): a
+question in words (#605); the next message is its answer, answered «got:
+MESSAGE [aloud]» when it came under NovaOS's mark of an answer said aloud,
+«got: MESSAGE [written]» otherwise, asking nothing.
+"""
+
+import json
+import os
+import sys
+
+LOG = os.environ.get("FAKE_CODEX_LOG")
+
+
+def out(msg):
+    sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main():
+    if sys.argv[1:3] == ["login", "status"]:
+        print("Logged in using ChatGPT")
+        return 0
+    if sys.argv[1:2] != ["app-server"]:
+        return 0
+    experimental, policy, asked, turns, asking = False, "never", {}, 0, False
+    for line in sys.stdin:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if LOG:
+            with open(LOG, "a") as f:
+                f.write(line if line.endswith("\n") else line + "\n")
+        mid, method, p = msg.get("id"), msg.get("method"), msg.get("params") or {}
+        ok = lambda result: out({"jsonrpc": "2.0", "id": mid, "result": result})  # noqa: E731
+        if method == "initialize":
+            experimental = bool((p.get("capabilities") or {}).get("experimentalApi"))
+            ok({})
+        elif method in ("thread/start", "thread/resume"):
+            policy = p.get("approvalPolicy", policy)
+            if isinstance(policy, dict) and not experimental:
+                out({"jsonrpc": "2.0", "id": mid, "error": {"code": -32600, "message": "askForApproval.granular requires experimentalApi capability"}})
+                continue
+            ok({"thread": {"id": p.get("threadId") or "th-fake"}, "model": "m", "cwd": p.get("cwd")})
+        elif method == "turn/start":
+            policy = p.get("approvalPolicy", policy)
+            turns += 1
+            turn, thread = "t%d" % turns, p.get("threadId")
+            whole = "".join(i.get("text", "") for i in p.get("input", []) if i.get("type") == "text")
+            text = whole.rsplit("\n", 1)[-1]
+            # An answer said aloud comes under NovaOS's mark (#605, review 626): told apart from the same words written.
+            aloud = "⟦NovaOS: ответ человека голосом" in whole
+            ok({"turn": {"id": turn}})
+            out({"method": "turn/started", "params": {"threadId": thread, "turn": {"id": turn}}})
+            if "[обновления задач]" in whole:
+                finish(thread, turn, "ok")
+                continue
+            if text.startswith("ask: "):
+                asking = True
+                finish(thread, turn, text[len("ask: "):].replace("\\n", "\n"))
+                continue
+            if asking:
+                asking = False
+                finish(thread, turn, "got: " + text + (" [aloud]" if aloud else " [written]"))
+                continue
+            if text.startswith("edit: "):
+                rid = "c%d" % turns
+                path = text[len("edit: "):]
+                asked[rid] = (thread, turn, "edit " + path)
+                out({"method": "item/fileChange/requestApproval", "id": rid, "params": {
+                    "threadId": thread, "turnId": turn, "itemId": "fc" + turn, "grantRoot": path}})
+                continue
+            if text.startswith("run: "):
+                rid = "c%d" % turns
+                asked[rid] = (thread, turn, text[len("run: "):])
+                out({"method": "item/commandExecution/requestApproval", "id": rid, "params": {
+                    "threadId": thread, "turnId": turn, "itemId": "cmd" + turn, "command": text[len("run: "):], "cwd": p.get("cwd")}})
+                continue
+            passes = isinstance(policy, dict) and policy.get("granular", {}).get("mcp_elicitations") or policy in ("untrusted", "on-request")
+            if not passes:
+                finish(thread, turn, "codex declined")
+                continue
+            rid = "q%d" % turns
+            asked[rid] = (thread, turn, text)
+            out({"method": "mcpServer/elicitation/request", "id": rid, "params": {
+                "threadId": thread, "turnId": turn, "serverName": "tg", "mode": "form", "_meta": None,
+                "message": "Отправить в «Избранное» от вашего имени?\n\n" + text,
+                "requestedSchema": {"type": "object", "properties": {"confirm": {"type": "boolean", "title": "Да, выполнить", "default": True}}, "required": []}}})
+        elif method is None and mid in asked and str(mid).startswith("c"):
+            thread, turn, command = asked.pop(mid)
+            yes = (msg.get("result") or {}).get("decision") in ("accept", "acceptForSession")
+            finish(thread, turn, "ran: " + command if yes else "not run")
+        elif method is None and mid in asked:
+            thread, turn, text = asked.pop(mid)
+            result = msg.get("result") or {}
+            yes = result.get("action") == "accept" and (result.get("content") or {}).get("confirm") is True
+            finish(thread, turn, "sent: " + text if yes else "not confirmed")
+        elif mid is not None and method:
+            ok({})
+    return 0
+
+
+def finish(thread, turn, said):
+    # As Codex does: the message completed before its turn — one never completed is given up (#1684).
+    item = {"type": "agentMessage", "id": "i" + turn, "text": said, "phase": "final_answer"}
+    out({"method": "item/started", "params": {"threadId": thread, "turnId": turn, "item": dict(item, text="")}})
+    out({"method": "item/agentMessage/delta", "params": {"threadId": thread, "turnId": turn, "itemId": item["id"], "delta": said}})
+    out({"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "item": item}})
+    out({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": turn, "status": "completed"}}})
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,17 @@
+[package]
+name = "nova-anim"
+description = "Spring animations for the NovaOS shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Serde for the types Remote Navision sends (docs/REMOTE.md); NovaOS itself
+# does not need it.
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[lints]
+workspace = true

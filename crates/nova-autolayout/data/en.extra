@@ -1,0 +1,23 @@
+# Words of a developer's day the subtitle lists lack: commands, protocols,
+# formats, products. Known English words from here on, so a word typed
+# right is never taken for Russian typed on the wrong layout («xfce» reads
+# «часу», «http» «реез»). One per line, lower case, Latin letters only.
+http https ftp ssh sftp tcp udp ip dns dhcp vpn url uri api apis sdk cli gui ui ux db sql nosql
+json yaml yml toml xml html css js ts jsx tsx csv pdf png jpg jpeg gif svg webp wav tar gz rar
+iso deb rpm apt dnf yum pacman snap flatpak npm npx pnpm yarn pip pipx conda cargo rustc rustup
+gcc clang llvm cmake make gdb lldb git svn cd ls ll la pwd mkdir rmdir rm mv cp cat grep egrep
+rg fd sed awk uniq wc xargs tee chmod chown chgrp sudo su scp rsync curl wget ping traceroute
+netstat ss ifconfig ps htop btop pkill killall df du lsblk umount fdisk systemctl journalctl
+dmesg uname whoami env printf exec nohup tmux vim nvim vi nano emacs bash zsh sh dash deno bun
+python ruby perl php java javac kotlin scala golang rust swift dart lua julia haskell docker
+podman kubectl kubernetes helm terraform ansible nginx apache redis kafka rabbitmq mongo mongodb
+postgres postgresql mysql mariadb sqlite elasticsearch grafana prometheus linux ubuntu debian
+fedora manjaro gentoo nixos macos ios ipados android wsl gnome kde xfce lxqt lxde cinnamon budgie
+sway hyprland niri wayland xwayland xorg smithay wlroots mesa vulkan opengl gles cuda rocm amd
+nvidia intel riscv cpu gpu ram ssd hdd nvme usb hdmi wifi bluetooth github gitlab bitbucket jira
+confluence slack figma notion trello asana discord telegram whatsapp viber gmail firefox chromium
+brave vivaldi thunderbird openai anthropic claude codex gpt chatgpt gemini ollama llm llms mcp
+rag todo fixme readme changelog src lib bin etc var tmp usr dev opt proc sys mnt repo repos pr
+prs ci devops qa okay lol btw imho afaik fyi asap tbd wip lgtm regex localhost sudoers fstab
+crontab cron systemd udev dbus pipewire pulseaudio alsa novaos vox soniox agno punto stdin stdout
+stderr async await impl struct enum const mut fn pub crate tokio serde npm config configs

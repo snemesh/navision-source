@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that GTK apps take NovaOS's look, against a headless NovaOS run
+with `--app-look` (as the session on the monitors is). Its folders are
+temporary and its interface settings go to GSettings' memory backend: the
+desktop's own are never touched.
+
+NovaOS writes its GTK theme under its look's name, and libadwaita's
+colours; GTK 3 (`scripts/gtk3_dialog.py`, a message dialog as Electron
+opens one, and a file chooser) and libadwaita (zenity) read them without a
+parsing error; `nova-gtk3-module` lays the message dialog out as NovaOS's
+own, its badge in the warning's colour at the top left; and an error box
+the app opened as not modal over its modal dialog (the GTK portal's «Failed
+to start Software» over «Open With…») answers its OK, which GTK's grab of
+the modal dialog would otherwise swallow; and the keyring's password
+prompt (gcr's) is laid out as a NovaOS dialog with no title row, its key in
+the accent's badge at the top left.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-gtk3-module --bins --lib
+    scripts/check-app-look [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP
+and NOVA_CTL name them. Needs a GPU render node and zenity.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_png import Png  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+MODULE = os.path.join(os.path.dirname(COMP), "libnova_gtk3_module.so")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-app-look-")
+os.makedirs(OUT, exist_ok=True)
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Desktop:
+    def __init__(self, theme):
+        self.socket = "wayland-applookcheck-%d" % os.getpid()
+        self.home = tempfile.mkdtemp(prefix="check-app-look-home-")
+        for d in ("config/nova", "data", "state"):
+            os.makedirs(os.path.join(self.home, d))
+        with open(os.path.join(self.home, "config", "nova", "settings.json"), "w") as f:
+            json.dump({"theme": theme, "accent": "violet"}, f)
+        env = {k: v for k, v in os.environ.items() if k not in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY", "GTK_MODULES", "GTK_THEME")}
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, GSETTINGS_BACKEND="memory",
+                   XDG_CONFIG_HOME=os.path.join(self.home, "config"), XDG_DATA_HOME=os.path.join(self.home, "data"),
+                   XDG_STATE_HOME=os.path.join(self.home, "state"))
+        self.log = open(os.path.join(OUT, "nova-comp-%s.log" % theme), "w")
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "1600x1000", "--scale", "1", "--app-look"], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket, GDK_BACKEND="wayland")
+        until = time.time() + 10
+        while not os.path.exists(os.path.join(RUNTIME, self.socket)):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        self.clients = []
+
+    def theme(self):
+        """The theme NovaOS wrote, once it is there."""
+        themes = os.path.join(self.home, "data", "themes")
+        until = time.time() + 10
+        while time.time() < until:
+            names = [n for n in os.listdir(themes)] if os.path.isdir(themes) else []
+            if names and os.path.exists(os.path.join(themes, names[0], "gtk-3.0", "gtk.css")):
+                return names
+            time.sleep(0.1)
+        return []
+
+    def run(self, name, args, **env):
+        out = open(os.path.join(OUT, name + ".log"), "w+")
+        p = subprocess.Popen(args, env=dict(self.env, **env), stdout=out, stderr=subprocess.STDOUT)
+        self.clients.append(p)
+        return out
+
+    def shot(self, name):
+        path = os.path.join(OUT, name + ".png")
+        subprocess.run([CTL, "screenshot", path], env=self.env, capture_output=True)
+        return Png(path)
+
+    def windows(self):
+        try:
+            return json.loads(subprocess.run([CTL, "windows", "--json"], env=self.env, capture_output=True, text=True).stdout)
+        except json.JSONDecodeError:
+            return []
+
+    def close(self):
+        for p in self.clients:
+            p.terminate()
+        self.comp.terminate()
+        self.comp.wait()
+
+
+def text(out):
+    out.flush()
+    with open(out.name) as f:
+        return f.read()
+
+
+def main():
+    if not os.path.exists(MODULE):
+        raise SystemExit("%s is not built: cargo build --release -p nova-gtk3-module" % MODULE)
+    for theme in ("light", "dark"):
+        print("NovaOS in %s writes its GTK look" % theme)
+        d = Desktop(theme)
+        try:
+            names = d.theme()
+            want = "NovaOS-%s-violet" % theme
+            check(names == [want], "one theme, named after the look: %s" % names)
+            adw = os.path.join(d.home, "config", "gtk-4.0", "gtk.css")
+            check(os.path.exists(adw) and "--accent-bg-color" in open(adw).read(), "and libadwaita's colours")
+
+            print("a GTK 3 message dialog in it")
+            out = d.run("gtk3-" + theme, [sys.executable, os.path.join(ROOT, "scripts", "gtk3_dialog.py"), "--title", "look"],
+                        GTK_THEME=want, GTK_MODULES=MODULE, NOVA_GTK_MODULE_DEBUG="1")
+            time.sleep(3)
+            log = text(out)
+            check("Theme parsing error" not in log, "GTK 3 parses the theme")
+            check("laying out a message dialog" in log, "the module lays the dialog out")
+            dialog = next((w for w in d.windows() if w["title"] == "look dialog"), None)
+            check(dialog is not None, "the dialog is shown")
+            if dialog:
+                f = dialog["frame"]
+                png = d.shot("dialog-" + theme)
+                # The badge: 22 px in and down from the corner, 48 px, the warning's orange.
+                badge = [png.rgba(int(f["x"] + x), int(f["y"] + y))[:3] for x in range(30, 80, 4) for y in range(30, 80, 4)]
+                check(any(r > 200 and 120 < g < 200 and b < 110 for r, g, b in badge), "its badge is at the top left in the warning's colour")
+            print("a GTK 3 file chooser and a libadwaita alert")
+            out = d.run("chooser-" + theme, [sys.executable, os.path.join(ROOT, "scripts", "gtk3_dialog.py"), "--title", "chooser", "--chooser"], GTK_THEME=want)
+            alert = d.run("alert-" + theme, ["zenity", "--question", "--title=look", "--text=Claude еще работает"],
+                          ADW_DEBUG_COLOR_SCHEME="prefer-dark" if theme == "dark" else "prefer-light")
+            time.sleep(3)
+            check("Theme parsing error" not in text(out), "GTK 3 parses the chooser's rules")
+            check("parsing error" not in text(alert).lower(), "GTK 4 parses libadwaita's colours")
+            d.shot("chooser-and-alert-" + theme)
+            for p in d.clients:
+                p.terminate()
+            d.clients.clear()
+            time.sleep(0.5)
+
+            print("the keyring's password prompt")
+            out = d.run("keyring-" + theme, [sys.executable, os.path.join(ROOT, "scripts", "gtk3_dialog.py"), "--title", "Unlock Keyring", "--keyring"],
+                        GTK_THEME=want, GTK_MODULES=MODULE, NOVA_GTK_MODULE_DEBUG="1")
+            time.sleep(3)
+            log = text(out)
+            check("laying out a password prompt" in log, "the module lays the prompt out")
+            check("the prompt's title row goes" in log, "with no title row")
+            prompt = next((w for w in d.windows() if w["title"] == "Unlock Keyring"), None)
+            check(prompt is not None, "the prompt is shown")
+            if prompt:
+                f = prompt["frame"]
+                png = d.shot("keyring-" + theme)
+                # The badge: 22 px in and down from the corner, 44 px, the violet accent.
+                badge = [png.rgba(int(f["x"] + x), int(f["y"] + y))[:3] for x in range(26, 66, 4) for y in range(26, 66, 4)]
+                check(any(b > 180 and r > 110 and g < 120 for r, g, b in badge), "its key is in the accent's badge at the top left")
+            for p in d.clients:
+                p.terminate()
+            d.clients.clear()
+            time.sleep(0.5)
+
+            print("an error box over a modal dialog")
+            out = d.run("nested-" + theme, [sys.executable, os.path.join(ROOT, "scripts", "gtk3_dialog.py"), "--title", "nest", "--nested"],
+                        GTK_THEME=want, GTK_MODULES=MODULE)
+            time.sleep(3)
+            box = next((w for w in d.windows() if w["title"] == "nest error"), None)
+            check(box is not None and box["focused"], "the box is shown with the keyboard")
+            if box:
+                f = box["frame"]
+                # Its only button, OK, at the bottom right as the module lays it out.
+                x, y = int(f["x"] + f["w"] - 60), int(f["y"] + f["h"] - 42)
+                subprocess.run([CTL, "pointer", str(x), str(y), "--click"], env=d.env, capture_output=True)
+                time.sleep(1)
+                check("closed" in text(out), "its OK closes it")
+        finally:
+            d.close()
+    print("frames and logs in", OUT)
+    if failures:
+        print("%d check(s) failed" % len(failures))
+        sys.exit(1)
+    print("all good")
+
+
+if __name__ == "__main__":
+    main()

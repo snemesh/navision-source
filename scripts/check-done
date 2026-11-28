@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""The done rule in CI (CLAUDE.md, «Как проверять изменение»): a pull
+request that changes what the user sees or touches says how it was seen
+working. A task closed on «it builds» is how the Dock's bugs reached the
+desktop.
+
+A change is visible when it changes code (not its tests) in VISIBLE: the
+shell, the apps, drawing, the theme, the compositor, the session. Such a
+pull request passes when it also brings
+
+  - a test: lines in a #[cfg(test)] module, a tests/ or examples/ file, a
+    scripts/check-* scenario or the CI baseline (docs/test-baseline/); or
+  - a «## Как проверено» section in its description that names how: a
+    `check-*` scenario, `nova-sandbox`, `/check-live` or the snapshots.
+
+    scripts/check-done BASE [BODY]   what HEAD changed since BASE; BODY: a
+                                     file with the description (CI passes
+                                     the pull request's)
+    scripts/check-done --test        its own tests
+
+Reads git and files only; takes a second.
+"""
+
+import os
+import re
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+# The walker that tells a Rust file's code from its tests, shared with check-hygiene.
+sys.path.insert(0, os.path.join(ROOT, "scripts", "hygiene.d"))
+import _files  # noqa: E402
+# What the user sees or touches.
+VISIBLE = re.compile(r"^(crates/(nova-shell-ui|nova-paint|nova-render|nova-theme|nova-app|nova-anim|nova-motion|nova-comp|nova-[a-z-]+-app)/|design/|session/)")
+# A test or a scenario that shows the change working.
+TESTS = re.compile(r"(^|/)(tests|examples|benches)/|^scripts/check-|^scripts/[a-z_]+_audit\.py$|^docs/test-baseline/")
+# How it was seen working, in the description.
+HOW = re.compile(r"check-[a-z0-9-]+|nova-sandbox|/check-live|снимк|screenshot", re.I)
+HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def git(*args):
+    return subprocess.run(["git", "-C", ROOT, *args], check=True, capture_output=True, text=True, errors="replace").stdout
+
+
+def test_lines(text):
+    """The numbers of the lines of a Rust file that are its tests': the
+    #[cfg(test)] module written in it, to the file's end, and the other
+    #[cfg(test)] items. A `#[cfg(test)] mod tests;` or `use` near the top
+    is such an item, and the code after it is code (hygiene.d/_files.py)."""
+    lines = text.splitlines()
+    code = {n for n, _ in _files.code_lines(lines)}
+    return {n for n in range(1, len(lines) + 1) if n not in code}
+
+
+def hunks(diff):
+    """(old start, old count, new start, new count) of each hunk of a -U0 diff."""
+    for line in diff.splitlines():
+        m = HUNK.match(line)
+        if m:
+            a, b, c, d = m.groups()
+            yield int(a), int(b or 1), int(c), int(d or 1)
+
+
+def split_change(path, diff, old, new):
+    """Whether the diff of `path` changes code and whether it changes tests:
+    a hunk's lines in the file's tests (`test_lines` of the new text, or of
+    the old one for what was only removed) are a test's, its other lines
+    that are not blank are code."""
+    if TESTS.search(path):
+        return False, True
+    if not path.endswith(".rs"):
+        return bool(diff.strip()), False
+    code = test = False
+    new_t, old_t = test_lines(new), test_lines(old)
+    new_l, old_l = new.splitlines(), old.splitlines()
+    for a, b, c, d in hunks(diff):
+        # The lines the hunk wrote, or, for what was only removed, took away.
+        start, count, tests, text = (c, d, new_t, new_l) if d else (a, b, old_t, old_l)
+        for n in range(start, start + count):
+            if n in tests:
+                test = True
+            elif n > len(text) or text[n - 1].strip():
+                code = True
+    return code, test
+
+
+def how_seen(body):
+    """The «Как проверено» section's text with its template comments taken out."""
+    body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+    m = re.search(r"^##+\s*Как проверено\s*$(.*?)(?=^##\s|\Z)", body, flags=re.M | re.S)
+    return m.group(1).strip() if m else ""
+
+
+def verdict(changes, body):
+    """`changes`: [(path, code, test)]. Returns the lines to print and whether it passes."""
+    visible = [p for p, code, _ in changes if code and VISIBLE.search(p)]
+    if not visible:
+        return ["check-done: nothing visible changes"], True
+    tests = [p for p, _, test in changes if test]
+    if tests:
+        return ["check-done: visible change, with tests: " + ", ".join(tests[:5])], True
+    how = how_seen(body)
+    if HOW.search(how):
+        return ["check-done: visible change, seen working: " + how.splitlines()[0][:120]], True
+    return [
+        "check-done: what the user sees changes (" + ", ".join(visible[:5]) + ")",
+        "but the pull request brings no test and its description no «## Как проверено» naming how it was seen working",
+        "(a check-* scenario, nova-sandbox, /check-live, snapshots). CLAUDE.md, «Как проверять изменение».",
+    ], False
+
+
+def changes_since(base):
+    out = []
+    for path in git("diff", "--name-only", "--no-renames", base, "HEAD").split():
+        diff = git("diff", "-U0", "--no-renames", base, "HEAD", "--", path)
+        old = subprocess.run(["git", "-C", ROOT, "show", f"{base}:{path}"], capture_output=True, text=True, errors="replace").stdout
+        new = subprocess.run(["git", "-C", ROOT, "show", f"HEAD:{path}"], capture_output=True, text=True, errors="replace").stdout
+        code, test = split_change(path, diff, old, new)
+        out.append((path, code, test))
+    return out
+
+
+def tests():
+    src = "fn a() {}\n\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n"
+    assert split_change("crates/nova-paint/src/x.rs", "@@ -1 +1 @@\n-fn b() {}\n+fn a() {}\n", src, src) == (True, False)
+    assert split_change("crates/nova-paint/src/x.rs", "@@ -5 +5 @@\n-    fn u() {}\n+    fn t() {}\n", src, src) == (False, True)
+    assert split_change("crates/nova-paint/src/x.rs", "@@ -1 +0,0 @@\n-fn b() {}\n", src, src) == (True, False)
+    assert split_change("crates/nova-paint/src/x.rs", "@@ -5,0 +6 @@\n+    fn u() {}\n", src, src) == (False, True)
+    # A test module kept in a file of its own, named near the top: the code after it is code (#2617).
+    early = "#[cfg(test)]\nmod tests;\n\npub fn draw() {}\npub fn paint() { red() }\n"
+    assert split_change("crates/nova-shell-ui/src/a.rs", "@@ -5 +5 @@\n-pub fn paint() { blue() }\n+pub fn paint() { red() }\n", early, early) == (True, False)
+    used = "#[cfg(test)]\nuse std::time::Instant;\n\npub fn paint() {}\n\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n"
+    assert split_change("crates/nova-paint/src/x.rs", "@@ -4 +4 @@\n-pub fn pain() {}\n+pub fn paint() {}\n", used, used) == (True, False)
+    assert split_change("crates/nova-paint/src/x.rs", "@@ -8 +8 @@\n-    fn u() {}\n+    fn t() {}\n", used, used) == (False, True)
+    assert split_change("crates/nova-paint/src/x.rs", "@@ -2 +2 @@\n-use std::time::Duration;\n+use std::time::Instant;\n", used, used) == (False, True)
+    # A new test module with the blank line before it is a test alone.
+    assert split_change("crates/nova-paint/src/x.rs", "@@ -4,0 +5,5 @@\n+\n+#[cfg(test)]\n+mod tests {\n+    fn t() {}\n+}\n", "", used) == (False, True)
+    assert split_change("scripts/check-dock", "+x", "", "x") == (False, True)
+    assert split_change("crates/nova-comp/tests/a.rs", "+x", "", "x") == (False, True)
+    assert verdict([("crates/nova-ipc/src/lib.rs", True, False)], "")[1]
+    assert not verdict([("crates/nova-shell-ui/src/a.rs", True, False)], "")[1]
+    assert verdict([("crates/nova-shell-ui/src/a.rs", True, False), ("crates/nova-shell-ui/src/b.rs", False, True)], "")[1]
+    assert verdict([("crates/nova-files-app/src/a.rs", True, False)], "## Как проверено\n\nscripts/check-files в песочнице\n")[1]
+    template = "## Как проверено\n\n<!-- check-*, nova-sandbox, /check-live, снимки -->\n\n## Доверенная база\n"
+    assert not verdict([("crates/nova-files-app/src/a.rs", True, False)], template)[1]
+    assert not verdict([("session/foot.ini", True, False)], "## Как проверено\n\nсобирается\n")[1]
+    print("check-done: all tests passed")
+
+
+def main():
+    if sys.argv[1:] == ["--test"]:
+        tests()
+        return 0
+    if len(sys.argv) not in (2, 3):
+        print(__doc__, file=sys.stderr)
+        return 2
+    body = ""
+    if len(sys.argv) == 3 and os.path.exists(sys.argv[2]):
+        with open(sys.argv[2], encoding="utf-8") as f:
+            body = f.read()
+    lines, ok = verdict(changes_since(sys.argv[1]), body)
+    print("\n".join(lines))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,20 @@
+[package]
+name = "nova-xdg-session"
+description = "xdg-session-management-v1 (wayland-protocols staging) and its draft xx-session-management-v1: the bindings wayland-protocols 0.32 does not generate yet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+client = ["dep:wayland-client", "wayland-protocols/client"]
+server = ["dep:wayland-server", "wayland-protocols/server"]
+
+[dependencies]
+wayland-backend = "0.3"
+wayland-scanner = "0.31"
+wayland-protocols = "0.32"
+wayland-client = { version = "0.31", optional = true }
+wayland-server = { version = "0.31", optional = true }
+
+[lints]
+workspace = true

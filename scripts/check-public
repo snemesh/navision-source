@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Nothing personal goes public: reads what scripts/publish-public is about
+to put in the public repository and fails on a finding (rules in
+scripts/public_audit.py, docs/INSTALL.md «Выкладка для всех»).
+
+    scripts/check-public PATH...      files, folders, *.tar.gz, *.dmg
+    scripts/check-public --tree       what a release and the site take from
+                                      this checkout (scripts/, session/,
+                                      design/, site/, public/) and the code
+                                      of crates/ the programs are built from
+    scripts/check-public --source     every tracked file of this checkout, as
+                                      the open sources take it — tests, comments,
+                                      docs and fixtures too — for what looks like
+                                      a key, a token or a password
+                                      (scripts/secret_shapes.py)
+    scripts/check-public --hash WORD  the line of a name for PERSONAL
+
+Every file is read whole, a program as its strings: LAN addresses, machine
+names, home folders, people's names and mail, keys and tokens, private
+repositories, debug info. An archive is read from inside (a tar.gz without
+unpacking, a dmg through 7z). A finding meant to be public is a row of
+scripts/public-allow with its reason.
+
+Exit 0: clean; 1: findings (each printed); 2: could not read something —
+then nothing is said to be clean.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import public_audit  # noqa: E402
+import secret_shapes  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# What a release takes from the checkout (scripts/install-base) and the site
+# takes (scripts/publish-public), plus the crates the programs are built of.
+TREE = ("scripts", "session", "design", "site", "public", "crates")
+# Never in a program: tests, examples, benches of the crates (scripts/tests/ ships, as all scripts/).
+NOT_SHIPPED = ("/tests/", "/examples/", "/benches/", "/fuzz/")
+
+
+# Pictures and fonts hold no text to read (the site's screenshots are looked at by eye).
+PICTURES = (".png", ".webp", ".jpg", ".jpeg", ".ico", ".icns", ".ttf", ".otf", ".woff", ".woff2", ".pdf", ".h264s")
+
+
+class Unreadable(Exception):
+    pass
+
+
+def files_in_tar(path):
+    """(inner path, bytes) of a tar's files, the top folder novaos-<sha>/ off;
+    and a finding-like note for members not owned by root."""
+    try:
+        with tarfile.open(path) as tar:
+            for m in tar:
+                inner = m.name.split("/", 1)[1] if "/" in m.name else m.name
+                if m.uid != 0 or m.uname not in ("", "root"):
+                    yield inner, None, f"владелец {m.uname or m.uid} вместо root"
+                if m.isfile():
+                    yield inner, tar.extractfile(m).read(), None
+    except (tarfile.TarError, OSError, EOFError) as e:
+        raise Unreadable(f"{path}: архив не читается: {e}")
+
+
+def files_in_dmg(path):
+    seven = shutil.which("7z") or shutil.which("7zz")
+    if not seven:
+        raise Unreadable(f"{path}: нужен 7z (apt install 7zip), иначе dmg не прочесть")
+    with tempfile.TemporaryDirectory(prefix="check-public-dmg-") as out:
+        r = subprocess.run([seven, "x", "-y", f"-o{out}", path], capture_output=True, text=True)
+        # 7z says «Dangerous link» about the Applications link in a dmg and exits 2: the files are out.
+        if r.returncode not in (0, 2) or not any(os.scandir(out)):
+            raise Unreadable(f"{path}: 7z не распаковал dmg: {r.stderr.strip()[-300:]}")
+        for inner, full in walk(out):
+            # The volume's own folder off: «Remote Navision/Remote Navision.app/…» → «Remote Navision.app/…».
+            parts = inner.split("/", 1)
+            if parts[0].startswith(("[", ".HFS+")) or (len(parts) > 1 and parts[1].startswith(("[", ".HFS+"))):
+                continue
+            yield (parts[1] if len(parts) > 1 else inner), read(full), None
+
+
+def walk(top):
+    for base, dirs, names in os.walk(top):
+        dirs.sort()
+        for name in sorted(names):
+            full = os.path.join(base, name)
+            if os.path.isfile(full) and not os.path.islink(full):
+                yield os.path.relpath(full, top), full
+
+
+def read(full):
+    with open(full, "rb") as f:
+        return f.read()
+
+
+def files_of(path):
+    """(inner path, bytes or None, note) of everything a PATH holds."""
+    name = os.path.basename(path.rstrip("/"))
+    if os.path.isdir(path):
+        for inner, full in walk(path):
+            yield from files_of_file(full, inner)
+    elif os.path.isfile(path):
+        yield from files_of_file(path, name)
+    else:
+        raise Unreadable(f"{path}: нет такого файла")
+
+
+def files_of_file(full, inner):
+    if full.endswith((".tar.gz", ".tgz", ".tar")):
+        yield inner, None, None  # the archive's name itself is scanned too
+        for sub, data, note in files_in_tar(full):
+            yield f"{inner}!{sub}", data, note
+    elif full.endswith(".dmg"):
+        yield inner, None, None
+        for sub, data, note in files_in_dmg(full):
+            yield f"{inner}!{sub}", data, note
+    else:
+        yield inner, read(full), None
+
+
+TEST_MOD = re.compile(r"^#\[cfg\(test\)\]\s*\n\s*(?:pub(?:\([\w:]+\))?\s+)?mod\s+(\w+)\s*;", re.M)
+
+
+def test_modules(root, paths):
+    """Files of modules declared `#[cfg(test)] mod name;`: in no program."""
+    out = set()
+    for path in paths:
+        if not path.endswith(".rs"):
+            continue
+        with open(os.path.join(root, path), encoding="utf-8", errors="replace") as f:
+            names = TEST_MOD.findall(f.read())
+        if not names:
+            continue
+        here = os.path.dirname(path)
+        stem = os.path.basename(path)[:-3]
+        # A module of foo.rs lives in foo/; of mod.rs, lib.rs or main.rs beside it.
+        base = here if stem in ("mod", "lib", "main") else os.path.join(here, stem)
+        for name in names:
+            out.add(os.path.join(base, name + ".rs"))
+            out.add(os.path.join(base, name) + "/")
+    return out
+
+
+def tree_files(root=ROOT):
+    """(path, bytes) of the checkout's files that ship: tracked by git, and new ones not yet
+    added (a local run sees what the pull request will bring)."""
+    r = subprocess.run(["git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *TREE],
+                       capture_output=True, check=True)
+    paths = [p for p in r.stdout.decode().split("\0") if p]
+    tests = test_modules(root, paths)
+    for path in paths:
+        if (path.startswith("crates/") and any(p in path for p in NOT_SHIPPED)) or path in tests or any(path.startswith(t) for t in tests if t.endswith("/")):
+            continue
+        # A crate's tests and its notes (*.md) are in no program; the agent's skills
+        # (crates/nova-agent/skills/, include_str!) are, Markdown as they are.
+        note = path.endswith(".md") and "/skills/" not in path
+        if path.startswith("crates/") and (path.endswith(("tests.rs", "_test.rs")) or note or "/test_" in path):
+            continue
+        full = os.path.join(root, path)
+        if path.endswith(PICTURES):
+            continue
+        if os.path.isfile(full) and not os.path.islink(full):
+            data = read(full)
+            if path.endswith(".rs"):
+                data = rust_code(data)
+            yield path, data
+
+
+def rust_code(data):
+    """What of a Rust file can end up in a program: its code without the
+    test module (written last, from #[cfg(test)]) and without whole-line
+    comments, which no build keeps."""
+    text = data.decode("utf-8", "replace")
+    at = text.find("\n#[cfg(test)]")
+    code = text if at < 0 else text[:at]
+    return "\n".join("" if line.lstrip().startswith("//") else line for line in code.split("\n"))
+
+
+def audit(items, allow):
+    """Findings not allowed, over (inner path, data, note) items."""
+    out = []
+    for inner, data, note in items:
+        # Allow rows name the path inside an archive: «scripts/get-novaos», not «novaos….tar.gz!scripts/…».
+        bare = inner.split("!", 1)[-1]
+        if note:
+            owner = public_audit.Finding("tar-owner", bare, -1, note, "")
+            owner.where = inner
+            out.append(owner)
+        found = public_audit.scan(bare, data) if data is not None else public_audit.scan(bare, b"")
+        for f in found:
+            f.where = inner
+            if not public_audit.allowed(f, allow):
+                out.append(f)
+    return out
+
+
+def tree_findings(root=ROOT, allow=None):
+    allow = public_audit.load_allow() if allow is None else allow
+    return audit(((p, d, None) for p, d in tree_files(root)), allow)
+
+
+def source(root, allow):
+    """The open sources hold nothing that reads as a key: 0 clean, 1 with each place printed
+    (the place and the rule, never the value: the output is a log others read)."""
+    found = secret_shapes.findings(root, allow)
+    for f, line in found:
+        print(f"{f.rule:<14} {f.path}:{line}: {secret_shapes.WHAT[f.rule]}, {len(f.text)} знаков")
+    if found:
+        print(f"check-public: {len(found)} мест читаются как ключ, токен или пароль — в открытых исходниках их нет. "
+              "Образец для теста собирают из частей (scripts/secret_shapes.py); чужой файл — строка в scripts/public-allow.",
+              file=sys.stderr)
+        return 1
+    print("check-public: ключей, токенов и паролей в исходниках не найдено")
+    return 0
+
+
+def main(argv):
+    if argv[:1] == ["--hash"] and len(argv) == 2:
+        print(f'"{public_audit.personal_hash(argv[1])}",  # sha256(word)[:16], public_audit.PERSONAL')
+        return 0
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    try:
+        allow = public_audit.load_allow()
+        if argv == ["--tree"]:
+            findings = tree_findings(ROOT, allow)
+        elif argv == ["--source"]:
+            return source(ROOT, allow)
+        else:
+            findings = []
+            for path in argv:
+                findings += audit(files_of(path), allow)
+    except (Unreadable, ValueError) as e:
+        print(f"check-public: {e}", file=sys.stderr)
+        return 2
+    for f in findings:
+        print(f)
+    if findings:
+        print(f"check-public: {len(findings)} находок — это не выкладывается. Убрать из кода или сборки; "
+              "если так и должно быть публично — строка в scripts/public-allow с причиной.", file=sys.stderr)
+        return 1
+    print("check-public: личного не найдено")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

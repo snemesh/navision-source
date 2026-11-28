@@ -1,0 +1,283 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: FSL-1.1-ALv2 -->
+<!-- Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com> -->
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>System Brain → Диспетчер · макет v2</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0}
+body{font:14px/1.45 Inter,system-ui,sans-serif;background:linear-gradient(135deg,#E9ECFA,#F7C6B5 55%,#C7CEF5);color:#1B1D2E;padding:20px 24px 60px;min-height:100vh}
+body.dark{background:linear-gradient(135deg,#0D0F1E,#2a2140 60%,#14223a);color:#ECEEFA}
+button,input,textarea,select{font:inherit;color:inherit}
+.bar{display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center;margin:0 auto 16px;max-width:1240px}
+.bar h1{font-size:18px;margin:0 12px 0 0}.bar label{font-size:13px;display:flex;gap:6px;align-items:center}
+.seg{display:inline-flex;background:rgba(30,30,80,.10);border-radius:999px;padding:2px}
+.seg button{border:0;background:none;padding:4px 12px;border-radius:999px;font-size:13px;cursor:pointer;white-space:nowrap}
+.seg button[aria-pressed=true]{background:#fff;box-shadow:0 1px 3px rgba(30,30,80,.18);font-weight:600}
+.dark .seg{background:rgba(255,255,255,.08)}.dark .seg button[aria-pressed=true]{background:#3b3f5c}
+.scen{display:flex;flex-wrap:wrap;gap:6px;max-width:1240px;margin:0 auto 18px}
+.scen button{border:1px solid rgba(40,40,110,.14);background:rgba(255,255,255,.55);border-radius:999px;padding:4px 11px;font-size:12.5px;cursor:pointer}
+.dark .scen button{background:rgba(22,24,40,.55);border-color:rgba(255,255,255,.12)}
+.scen button[aria-pressed=true]{background:#5B5BF0;color:#fff;border-color:#5B5BF0}
+.story{max-width:1240px;margin:0 auto 14px;font-size:13.5px;background:rgba(255,255,255,.6);border-radius:14px;padding:10px 14px}
+.dark .story{background:rgba(22,24,40,.6)}
+/* window */
+.win{--glass:rgba(248,249,255,.86);--tile:rgba(255,255,255,.80);--text:#1B1D2E;--t2:#5D6178;--t3:#8B8FA8;--line:rgba(27,29,46,.09);--hair:rgba(40,40,110,.10);--track:rgba(30,30,80,.08);--acc:#4B5DDF;--accs:rgba(91,93,240,.14);--ok:#2FA57C;--warn:#C9822A;--bad:#D84D63;--field:#fff;
+ margin:0 auto;max-width:1100px;background:var(--glass);border-radius:26px;box-shadow:0 30px 80px rgba(30,30,80,.25),0 0 0 1px rgba(255,255,255,.7) inset;display:grid;grid-template-columns:220px 1fr;overflow:hidden;color:var(--text);transition:max-width .25s}
+.dark .win{--glass:rgba(26,28,46,.90);--tile:rgba(255,255,255,.06);--text:#ECEEFA;--t2:#A3A8C3;--t3:#7C809A;--line:rgba(255,255,255,.08);--hair:rgba(255,255,255,.08);--track:rgba(255,255,255,.08);--acc:#8C9BFA;--accs:rgba(127,151,248,.22);--field:rgba(0,0,0,.22);--ok:#4CC99A;--warn:#E8A33D;--bad:#F07A8C;box-shadow:0 30px 80px rgba(0,0,0,.5),0 0 0 1px rgba(255,255,255,.08) inset}
+.narrow .win{max-width:640px;grid-template-columns:1fr}.narrow .side{display:none}
+.side{padding:14px 10px;background:var(--tile);margin:8px;border-radius:18px}
+.side input{width:100%;border:0;border-radius:9px;background:var(--track);padding:5px 9px;font-size:13px;margin-bottom:10px}
+.nav{display:flex;gap:9px;align-items:center;padding:6px 8px;border-radius:9px;font-size:14px;margin-bottom:2px}
+.nav i{width:22px;height:22px;border-radius:6px;display:inline-block;background:linear-gradient(#F2B8A0,#D9805F)}
+.nav.on{background:var(--accs);font-weight:600}.nav.on i{background:linear-gradient(#A890F2,#7255D8)}
+.main{padding:14px 22px 0;min-width:0;display:flex;flex-direction:column}
+.head{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+.head .ic{width:40px;height:40px;border-radius:11px;background:linear-gradient(#A890F2,#7255D8);flex:none}
+.head h2{margin:0;font-size:20px}.head p{margin:0;color:var(--t2);font-size:13px}
+.group{background:var(--tile);border:1px solid var(--hair);border-radius:14px;margin-bottom:18px;overflow:hidden}
+.row{display:flex;gap:12px;align-items:center;padding:10px 16px;min-height:44px}
+.row+.row{border-top:1px solid var(--line)}.row .tx{flex:1;min-width:0}
+.row b{font-weight:500;display:block}.row small{color:var(--t2);font-size:12.5px;display:block}
+.gt{font-size:13px;font-weight:600;margin:0 0 7px 2px;display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+.gt span{font-weight:400;color:var(--t2);font-size:12px}
+.foot{font-size:12px;color:var(--t2);margin:-11px 2px 18px}
+.pick{border:0;background:var(--track);border-radius:999px;padding:4px 12px;font-size:13px;font-weight:500;cursor:pointer;white-space:nowrap}
+.pick:after{content:" ⌄";color:var(--t2)}
+.btn{border:1px solid var(--hair);background:var(--field);border-radius:999px;padding:5px 13px;font-size:13px;cursor:pointer;white-space:nowrap}
+.btn.pri{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}.btn.pri[disabled]{opacity:.45}
+.btn.s{padding:3px 10px;font-size:12.5px}.btn.lnk{border:0;background:none;color:var(--acc);padding:3px 4px}
+.tabs{display:flex;gap:2px;background:var(--track);border-radius:999px;padding:2px;margin:0 0 16px;overflow-x:auto}
+.tabs button{flex:1;border:0;background:none;border-radius:999px;padding:5px 10px;font-size:13px;cursor:pointer;white-space:nowrap}
+.tabs button.on{background:var(--field);font-weight:600;box-shadow:0 1px 3px rgba(30,30,80,.15)}
+.tabs .n{font-size:11px;color:var(--t2);margin-left:4px}
+.narrow .tabs{display:none}.tabmenu{display:none}.narrow .tabmenu{display:flex;margin-bottom:14px}
+.tag{font-size:11.5px;border-radius:6px;padding:1px 7px;background:var(--track);color:var(--t2);white-space:nowrap}
+.tag.ok{background:rgba(47,165,124,.15);color:var(--ok)}.tag.warn{background:rgba(232,163,61,.17);color:var(--warn)}.tag.bad{background:rgba(229,86,107,.15);color:var(--bad)}.tag.acc{background:var(--accs);color:var(--acc)}
+.dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--ok)}.dot.warn{background:var(--warn)}.dot.bad{background:var(--bad)}.dot.off{background:var(--t3)}
+/* editor */
+.ed{border:1px solid var(--hair);background:var(--field);border-radius:12px;overflow:hidden}
+.ed:focus-within{box-shadow:0 0 0 3px var(--accs);border-color:var(--acc)}
+.ed textarea{display:block;width:100%;border:0;background:none;resize:vertical;padding:10px 12px;min-height:150px;max-height:420px;line-height:1.55;outline:none}
+.ed textarea::selection{background:var(--accs)}
+.edbar{display:flex;gap:8px;align-items:center;padding:5px 8px 5px 12px;border-top:1px solid var(--line);font-size:12px;color:var(--t2)}
+.edbar .sp{flex:1}
+.explain{font-size:12.5px;color:var(--t2);margin:0 2px 8px}
+.banner{display:flex;gap:12px;align-items:flex-start;border-radius:14px;padding:11px 14px;margin-bottom:16px;border:1px solid}
+.banner.warn{background:rgba(232,163,61,.12);border-color:rgba(232,163,61,.35)}.banner.bad{background:rgba(229,86,107,.10);border-color:rgba(229,86,107,.3)}.banner.info{background:var(--accs);border-color:transparent}
+.banner .tx{flex:1}.banner b{display:block}.banner small{display:block;color:var(--t2);font-size:12.5px;margin-top:2px}
+.banner .acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.locked textarea{color:var(--t2)}
+.stack{display:flex;flex-direction:column}
+.recipe{counter-reset:k}.recipe .row{padding:8px 16px;min-height:38px}
+.recipe .row:before{counter-increment:k;content:counter(k);font-size:11px;width:18px;height:18px;border-radius:50%;background:var(--track);color:var(--t2);display:grid;place-items:center;flex:none}
+.bytes{font-variant-numeric:tabular-nums;color:var(--t2);font-size:12px;white-space:nowrap}
+/* save bar */
+.save{position:sticky;bottom:0;margin:4px -22px 0;padding:12px 22px 14px;background:var(--glass);backdrop-filter:blur(20px);border-top:1px solid var(--line)}
+.save .what{font-size:12.5px;color:var(--t2);margin-bottom:7px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.save .line{display:flex;gap:8px;align-items:center}
+.save input{flex:1;min-width:0;border:1px solid var(--hair);background:var(--field);border-radius:10px;padding:7px 11px}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}
+.chip{border:1px dashed var(--hair);background:none;border-radius:999px;font-size:12px;padding:2px 9px;cursor:pointer;color:var(--t2)}
+.narrow .save .line{flex-wrap:wrap}.narrow .save input{flex-basis:100%}
+.sheet{border:1px solid var(--hair);background:var(--tile);border-radius:16px;padding:14px 16px;margin-bottom:18px;box-shadow:0 12px 30px rgba(30,30,80,.12)}
+.sheet h3{margin:0 0 4px;font-size:15px}
+.drop{border:1.5px dashed var(--hair);border-radius:12px;padding:16px;text-align:center;color:var(--t2);font-size:13px;margin:10px 0}
+.radio{display:flex;flex-direction:column;gap:2px;margin:6px 0 10px}
+.radio label{display:flex;gap:10px;align-items:flex-start;padding:7px 10px;border-radius:10px;cursor:pointer}
+.radio label.on{background:var(--accs)}.radio small{display:block;color:var(--t2);font-size:12px}
+.diff{font:12.5px/1.55 ui-monospace,monospace;background:var(--field);border:1px solid var(--hair);border-radius:10px;padding:8px 12px;margin:6px 0 10px;white-space:pre-wrap}
+.diff .a{color:var(--ok)}.diff .d{color:var(--bad);text-decoration:line-through}
+.ctx{position:absolute;background:var(--glass);border:1px solid var(--hair);border-radius:12px;padding:5px;box-shadow:0 12px 30px rgba(30,30,80,.22);font-size:13px;width:190px}
+.ctx div{padding:5px 10px;border-radius:7px;display:flex;justify-content:space-between}.ctx div:hover{background:var(--accs)}.ctx span{color:var(--t3)}
+.hide{display:none!important}
+.notes{max-width:1240px;margin:22px auto 0;background:rgba(255,255,255,.65);border-radius:16px;padding:14px 20px;font-size:13.5px}
+.dark .notes{background:rgba(22,24,40,.65)}.notes h3{margin:8px 0 6px;font-size:15px}.notes li{margin:3px 0}
+</style>
+<body>
+<div class="bar">
+  <h1>System Brain → Диспетчер · макет v2</h1>
+  <label>Тема <span class="seg" id="theme"><button aria-pressed="true" data-v="light">Светлая</button><button data-v="dark">Тёмная</button></span></label>
+  <label>Окно <span class="seg" id="width"><button aria-pressed="true" data-v="wide">Широкое</button><button data-v="narrow">Узкое (640)</button></span></label>
+</div>
+<div class="scen" id="scen"></div>
+<div class="story" id="story"></div>
+
+<div class="win" id="win">
+  <aside class="side">
+    <input placeholder="Поиск">
+    <div class="nav"><i></i>Агенты</div><div class="nav"><i></i>Роли</div>
+    <div class="nav on"><i></i>Диспетчер</div><div class="nav"><i></i>Контекст</div><div class="nav"><i></i>Лимиты</div>
+    <div class="nav" style="margin-top:12px"><i></i>Внешний вид</div><div class="nav"><i></i>Поведение</div><div class="nav"><i></i>Безопасность</div><div class="nav"><i></i>Голос</div>
+  </aside>
+  <section class="main" id="main"></section>
+</div>
+
+<div class="notes">
+<h3>Что меняется против текущей формы и почему</h3>
+<ul>
+<li><b>Состояние связи — первым.</b> Окно больше не показывает протокол. «Служба Помощника старее окна» объясняется словами, текст остаётся в поле, черновик хранится на диске до сохранения. Есть «Повторить» и «Перезапустить службу…» с честным предупреждением, сколько агентов это прервёт.</li>
+<li><b>Одно поле правил вместо двух.</b> «Инструкции только Диспетчеру» и «Дополнения к встроенному менеджеру» при запуске просто склеивались в один текст. Теперь это одно поле «Правила Диспетчера». Старый текст «дополнений» переносится в него при первом сохранении, без потерь.</li>
+<li><b>«Что получит Диспетчер»</b> — сборка по порядку: встроенная роль NovaOS (только чтение), общие правила, правила проекта, инструкции проекта, знания, навыки, подключения. У каждой части есть размер и кнопка «Показать».</li>
+<li><b>Нормальный редактор.</b> Выделение мышью (протягиванием, двойным и тройным щелчком, Shift+щелчком) и клавишами, ⌘A/C/X/V/Z, меню по правой кнопке, прокрутка длинного текста, поле растёт до 16 строк, «Открыть в Редакторе». Чинится для всех многострочных полей окна Настроек, а не только здесь.</li>
+<li><b>Одна строка сохранения внизу</b>: что изменено, причина с примером, готовые шаблоны и «Подставить по изменениям». Причина по-прежнему обязательна: из неё строится история.</li>
+<li><b>Знания</b> — честно: NovaOS не индексирует файлы, а передаёт Диспетчеру список путей, и он читает их сам. Видно, что найдено, существует ли, сколько .md и когда менялось. Отдельно — внешние базы (MCP), они приходят через «Подключения».</li>
+<li><b>Навыки</b> по области действия: только Диспетчеру, всем агентам проекта, вам везде, встроенные. «Добавить навык» — тот же установщик, что «Настроить» в Помощнике (папка, архив, git, каталог, проверка безопасности), плюс выбор, кому навык.</li>
+<li><b>Подключения</b> — существующие MCP-серверы и коннекторы. Готовые входы (Claude, Codex, Telegram, claude.ai) не повторяются. Можно отключить сервер для проекта и добавить новый через ту же форму, что в «Настроить».</li>
+</ul>
+<h3>Чего не будет (нет в системе — не рисуем)</h3>
+<ul><li>Индексации, «процента готовности базы», векторного поиска и метрик качества знаний.</li>
+<li>Выбора MCP-сервера отдельно для Диспетчера, а не для проекта: CLI так не умеет. Отключение работает на уровне проекта.</li>
+<li>Мгновенного применения к уже работающему Диспетчеру: правила вступают при его следующем запуске. Это видно в статусе, рядом есть «Начать заново» для Диспетчера проекта.</li></ul>
+</div>
+
+<script>
+const $=s=>document.querySelector(s);
+const RULES=`Следи за контекстом задач: зачем задача нужна системе и какую цель она закрывает.
+Проверяй качество выполнения по критерию готовности, а не по словам исполнителя.
+Перед решением ищи в интернете и в доступных базах знаний лучшие практики из области задачи и предлагай варианты.`;
+const PROJ=`Отвечать по-русски. Не запускать cargo fmt. Модули до 600 строк.`;
+let st={tab:'rules',scope:'proj',sc:'rules'};
+const scopes={def:'Все проекты · общие',sys:'Системный Диспетчер',proj:'Проект «NovaOS»'};
+const SC={
+ rules:{t:'Правила — обычная работа',d:'Проект «NovaOS». Одно поле правил, ниже — что получит Диспетчер. Выделите текст мышью: так будет и в NovaOS. Правая кнопка показывает меню.'},
+ old:{t:'Служба старее окна',d:'Ровно случай со скриншота: окно уже новое, а nova-agentd ещё старой версии и ждёт, пока закончат агенты. Текст не теряется и не исчезает из поля. Сохранить нельзя, и окно объясняет почему.'},
+ load:{t:'Загрузка и ошибка',d:'Служба не ответила или упала. Поля только для чтения, пока настройки не пришли. Если есть черновик с диска, он показан и будет сохранён после загрузки.'},
+ conflict:{t:'Правила изменили одновременно',d:'Пока вы печатали, Диспетчер сохранил правило через MCP. Ваш текст не затёрт: видна разница, можно выбрать.'},
+ saved:{t:'Сохранено, ждёт запуска',d:'Ревизия сохранена. Работающий Диспетчер проекта ещё на прошлой ревизии: применится при его следующем запуске или после «Начать заново».'},
+ know:{t:'Знания',d:'Что Диспетчер и агенты проекта читают перед работой. Два разных вида: файлы проекта и внешние базы (MCP).'},
+ skills:{t:'Навыки',d:'Навыки по области действия. «Добавить навык» открывает установщик из «Настроить» с выбором, кому навык.'},
+ addskill:{t:'Добавить навык',d:'Источник — папка, SKILL.md, архив, git, owner/repo@skill или поиск в каталоге. Перед установкой — проверка, что внутри. Потом — где лежит и когда Диспетчер его увидит.'},
+ conn:{t:'Подключения',d:'MCP-серверы и коннекторы, которые получит Диспетчер этого проекта. Существующие входы не повторяются.'},
+ ledger:{t:'Журнал целей',d:'Цели Диспетчера: что делаем, критерий готовности, статус, история. Возврат в работу — с причиной.'},
+ general:{t:'Общие правила (все проекты)',d:'Область «Все проекты». Знаний нет: они бывают только у проекта, и вкладка это объясняет.'},
+};
+function scen(){const box=$('#scen');box.innerHTML='';for(const k in SC){const b=document.createElement('button');b.textContent=SC[k].t;b.setAttribute('aria-pressed',st.sc==k);b.onclick=()=>{st.sc=k;st.tab={know:'know',skills:'skills',addskill:'skills',conn:'conn',ledger:'ledger'}[k]||'rules';st.scope=k=='general'?'def':'proj';render()};box.append(b)}}
+function seg(id,cb){$(id).querySelectorAll('button').forEach(b=>b.onclick=()=>{$(id).querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',x==b));cb(b.dataset.v)})}
+seg('#theme',v=>document.body.classList.toggle('dark',v=='dark'));
+seg('#width',v=>document.body.classList.toggle('narrow',v=='narrow'));
+const TABS=[['rules','Правила'],['know','Знания','5'],['skills','Навыки','9'],['conn','Подключения','4'],['ledger','Журнал','3']];
+function tabs(){return `<div class="tabs">${TABS.map(([k,n,c])=>`<button class="${st.tab==k?'on':''}" onclick="st.tab='${k}';st.sc={know:'know',skills:'skills',conn:'conn',ledger:'ledger'}['${k}']||'rules';render()">${n}${c?`<span class=n>${c}</span>`:''}</button>`).join('')}</div>
+<div class="tabmenu"><button class="pick">Раздел: ${TABS.find(t=>t[0]==st.tab)[1]}</button></div>`}
+function scopeCard(){
+ const about={def:'Общие правила для Диспетчеров всех проектов. Проект может их дополнить.',sys:'Диспетчер вне проектов: окно Помощника, система, общие задачи.',proj:'Диспетчер этого проекта. Общие правила учитываются, пока включено ниже.'}[st.scope];
+ return `<div class="group"><div class="row"><div class="tx"><b>Чей Диспетчер</b><small>${about}</small></div><button class="pick">${scopes[st.scope]}</button></div>
+ ${statusRow()}</div>`}
+function statusRow(){
+ const s={rules:['','Работает с вашими правилами','ревизия 7 · подтверждено при запуске сегодня в 21:50'],
+  saved:['warn','Сохранено — применится при следующем запуске','сохранена ревизия 8 · работающий Диспетчер на ревизии 7'],
+  old:['bad','Настройки недоступны','служба Помощника старой версии'],load:['off','Загружаю настройки…',''],conflict:['warn','Правила изменились, пока вы печатали','ревизия 8 от Диспетчера, 22:04'],
+ }[st.sc]||['','Работает с вашими правилами','ревизия 7 · подтверждено сегодня в 21:50'];
+ const act=st.sc=='saved'?'<button class="btn s">Начать Диспетчер заново…</button>':'';
+ return `<div class="row"><span class="dot ${s[0]}"></span><div class="tx"><b>${s[1]}</b><small>${s[2]}</small></div>${act}</div>`}
+function editor(id,text,ph,opts={}){
+ return `<div class="ed ${opts.locked?'locked':''}"><textarea id="${id}" rows="${opts.rows||6}" placeholder="${ph}" ${opts.locked?'readonly':''}>${text}</textarea>
+ <div class="edbar"><span>${opts.locked?'Только чтение, пока настройки не загружены':'Выделение мышью и клавишами · ⌘C ⌘V ⌘Z · правая кнопка — меню'}</span><span class=sp></span><span class="bytes">${text.length} знаков</span><button class="btn lnk">Открыть в Редакторе</button></div></div>`}
+function banners(){
+ if(st.sc=='old')return `<div class="banner bad"><div class="tx"><b>Служба Помощника старее этого окна — сохранить пока нельзя</b>
+ <small>Окно обновлено до версии от 15.11 20:29, а служба работает с 18:19 со старой версией, где настроек Диспетчера ещё нет. Новая версия уже установлена. Служба перейдёт на неё сама, когда закончат 16 работающих агентов.</small>
+ <small>Ваш текст сохранён как черновик на этом компьютере (22:03) и не пропадёт при закрытии окна.</small>
+ <div class="acts"><button class="btn s">Проверить снова</button><button class="btn s">Перезапустить службу сейчас…</button><button class="btn s lnk">Что прервёт перезапуск</button></div></div></div>`;
+ if(st.sc=='load')return `<div class="banner warn"><div class="tx"><b>Служба не ответила</b><small>Нет ответа от nova-agentd (сокет закрыт). Показан черновик от 22:03. Поля откроются для правки, когда настройки загрузятся.</small><div class="acts"><button class="btn s">Повторить</button><button class="btn s lnk">Журнал службы</button></div></div></div>`;
+ if(st.sc=='conflict')return `<div class="banner warn"><div class="tx"><b>Диспетчер сам изменил эти правила в 22:04, пока вы печатали</b><small>Ваш текст не потерян. Причина Диспетчера: «Добавил проверку CI перед поездом».</small>
+ <div class="diff"><span class="d">Перед решением ищи в интернете…</span>
+<span class="a">+ Перед поездом проверяй, что CI зелёный.</span></div>
+ <div class="acts"><button class="btn s pri">Объединить: их строка + мой текст</button><button class="btn s">Оставить мой</button><button class="btn s">Взять их</button></div></div></div>`;
+ return ''}
+function rules(){
+ const lock=st.sc=='old'||st.sc=='load';
+ const general=st.scope=='def';
+ return `${banners()}
+ ${general?'':`<div class="group"><div class="row"><div class="tx"><b>Учитывать общие правила</b><small>Общие правила всех проектов (2 абзаца) идут перед правилами проекта. <a href="#" style="color:var(--acc)">Показать</a></small></div><input type=checkbox checked style="width:34px;height:20px;accent-color:#4B5DDF"></div></div>`}
+ <div class="gt">Правила Диспетчера <span>${general?'для Диспетчеров всех проектов':'только для Диспетчера этого проекта'}</span></div>
+ <p class="explain">Как Диспетчеру вести работу: что проверять, когда спрашивать вас, как делить задачи, чем подтверждать готовность. Эти правила дописываются к его встроенной роли NovaOS. Исполнителям задач они не передаются.</p>
+ ${editor('rules',RULES,'Например: «Перед тем как принять задачу, проверяй, что критерий готовности выполнен, и прикладывай доказательство».',{locked:lock,rows:7})}
+ ${general?'':`<div class="gt" style="margin-top:20px">Инструкции проекта <span>получают все агенты проекта, включая Диспетчера</span></div>
+ <p class="explain">Соглашения проекта для всех агентов: язык, стиль кода, запреты. Сюда — то, что должен знать любой исполнитель, а не только Диспетчер.</p>
+ ${editor('proj',PROJ,'Например: «Отвечать по-русски. Тесты — рядом с модулем».',{locked:lock,rows:3})}`}
+ <div class="gt" style="margin-top:20px">Что получит Диспетчер при запуске <span>по порядку · 14,2 тыс. знаков</span></div>
+ <div class="group recipe">
+  <div class="row"><div class="tx"><b>Встроенная роль менеджера NovaOS</b><small>Как вести цели, задачи и журнал. Меняется только с обновлением NovaOS</small></div><span class="bytes">9 800</span><button class="btn s">Показать</button></div>
+  ${general?'':`<div class="row"><div class="tx"><b>Общие правила всех проектов</b><small>Ревизия 3 · включено</small></div><span class="bytes">640</span><button class="btn s">Показать</button></div>`}
+  <div class="row"><div class="tx"><b>Правила Диспетчера</b><small>${general?'Это поле':'Поле выше'}</small></div><span class="bytes">${RULES.length}</span></div>
+  ${general?'':`<div class="row"><div class="tx"><b>Инструкции проекта</b><small>Также у всех агентов проекта</small></div><span class="bytes">${PROJ.length}</span></div>
+  <div class="row"><div class="tx"><b>Знания: 5 источников</b><small>Список путей; читает сам, когда нужно</small></div><button class="btn s lnk" onclick="st.tab='know';st.sc='know';render()">Знания →</button></div>`}
+  <div class="row"><div class="tx"><b>Навыки: 9 · подключения: 4</b><small>Загружаются по необходимости</small></div><button class="btn s lnk" onclick="st.tab='skills';st.sc='skills';render()">Навыки →</button></div>
+ </div>
+ <div class="foot">Кнопка «Показать итоговый текст» откроет всю сборку целиком, как её увидит Диспетчер. <button class="btn s lnk">Показать итоговый текст</button> · <button class="btn s lnk">История правок (12)</button></div>
+ ${saveBar(lock)}`}
+function saveBar(lock){
+ const dirty=['rules','old','load','conflict','general'].includes(st.sc);
+ if(st.sc=='saved')return `<div class="save"><div class="what"><span class="dot"></span>Все изменения сохранены · ревизия 8 · причина: «Уточнение после ошибки: Диспетчер принял задачу без проверки CI»</div></div>`;
+ return `<div class="save"><div class="what"><span class="dot warn"></span>Не сохранено: правила Диспетчера (+2 строки)${lock?' · черновик хранится на этом компьютере':''}</div>
+ <div class="line"><input placeholder="Почему меняете — например: «Диспетчер принимал задачи без проверки CI»" ${lock?'disabled':''}>
+ <button class="btn" ${lock?'disabled':''}>Отменить правки</button><button class="btn pri" ${lock?'disabled':''}>Сохранить</button></div>
+ <div class="chips"><button class="chip">✦ Подставить по изменениям</button><button class="chip">Уточнение после ошибки: …</button><button class="chip">Новое правило работы: …</button><button class="chip">Убираю устаревшее: …</button><button class="chip">Переформулировал, смысл тот же</button></div></div>`}
+function know(){
+ if(st.scope!='proj')return `<p class="explain">Знания бывают только у проекта. Выберите проект вверху. Общие внешние базы (MCP) — во вкладке «Подключения».</p>`;
+ return `<p class="explain">Что Диспетчер и агенты проекта читают, чтобы понимать проект. NovaOS не копирует и не индексирует эти файлы. При запуске агент получает список путей и открывает нужное сам. Он же обновляет эти файлы, когда узнаёт новое.</p>
+ <div class="gt">Файлы проекта <span>~/projects/NovaOS</span></div>
+ <div class="group"><div class="row"><div class="tx"><b>Как выбирать</b><small>Автоматически: README, CLAUDE.md, AGENTS.md, ARCHITECTURE.md, docs/, adr/ и навыки проекта в корне</small></div><span class="seg"><button aria-pressed=true>Автоматически</button><button>Вручную</button></span></div>
+ ${[['CLAUDE.md','файл · 14 КБ · изменён сегодня 18:50'],['ARCHITECTURE.md','файл · 38 КБ · изменён 12.11'],['README.md','файл · 9 КБ · изменён 10.11'],['docs/','папка · 214 файлов .md · последний — сегодня 20:12'],['.claude/skills/novaos-dev/','папка навыка · 3 файла .md']].map(([p,s])=>`<div class="row"><span class="dot"></span><div class="tx"><b>${p}</b><small>${s}</small></div><button class="btn s">Открыть</button></div>`).join('')}
+ </div>
+ <div class="foot">Найдено при открытии вкладки, 22:01. <button class="btn s lnk">Найти заново</button> · <button class="btn s lnk">Перейти к ручному списку с этими путями</button></div>
+ <div class="gt">Ручной режим — как выглядит</div>
+ <div class="group"><div class="row"><span class="dot"></span><div class="tx"><b>docs/system-brain/</b><small>папка · 41 файл .md</small></div><button class="btn s">Открыть</button><button class="btn s">Убрать</button></div>
+ <div class="row"><span class="dot bad"></span><div class="tx"><b>docs/old-plan.md</b><small>не найден — Диспетчер получит путь, но прочитать не сможет</small></div><button class="btn s">Убрать</button></div>
+ <div class="row"><div class="tx"><small>Пустой список означает: не давать Диспетчеру файлы знаний</small></div><button class="btn s">Добавить файл или папку…</button></div></div>
+ <div class="gt">Внешние базы знаний <span>MCP-серверы, из вкладки «Подключения»</span></div>
+ <div class="group"><div class="row"><span class="dot"></span><div class="tx"><b>demo-knowledge</b><small>Коннектор claude.ai · вход есть · Диспетчер ищет в ней сам, инструментом search</small></div><span class="tag ok">Доступна</span></div>
+ <div class="row"><span class="dot off"></span><div class="tx"><b>Другие базы</b><small>Подключаются как MCP-сервер или коннектор claude.ai</small></div><button class="btn s" onclick="st.tab='conn';st.sc='conn';render()">Подключения →</button></div></div>
+ ${saveBar(false)}`}
+function skillRow(n,d,src,tags,acts='<button class="btn s">Открыть</button>'){return `<div class="row"><div class="tx"><b>${n}</b><small>${d}</small><small style="color:var(--t3)">${src}</small></div>${tags}${acts}</div>`}
+function skills(){
+ const add=st.sc=='addskill';
+ return `<p class="explain">Навык — папка с SKILL.md: инструкция, которую агент загружает сам, когда задача подходит. Здесь видно, кому какой навык доступен. Установка — тем же установщиком, что «Настроить» в Помощнике.</p>
+ ${add?addSheet():`<div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap"><button class="btn pri" onclick="st.sc='addskill';render()">Добавить навык…</button><button class="btn">Создать новый</button><button class="btn">Проверить доступность</button></div>`}
+ <div class="gt">Только Диспетчеру этого проекта <span>~/.local/share/nova/dispatcher/NovaOS/skills</span></div>
+ <div class="group">${skillRow('triage-ci','Разбирать красный CI до причины','установлен 15.11 из github.com/…/skills','<span class="tag ok">Claude ✓</span><span class="tag ok">Codex ✓</span>')}
+ ${add?skillRow('release-notes','Писать заметки к выпуску по журналу целей','установлен только что из owner/repo@release-notes','<span class="tag acc">Новый</span><span class="tag warn">Со следующего запуска</span>'):''}</div>
+ <div class="gt">Всем агентам проекта <span>.claude/skills в ~/projects/NovaOS</span></div>
+ <div class="group">${skillRow('novaos-dev','Как дорабатывать NovaOS в такт архитектуре','проект','<span class="tag ok">Claude ✓</span><span class="tag ok">Codex ✓</span>')}${skillRow('check-live','Проверить изменение глазами на свежей сборке','проект','<span class="tag ok">Claude ✓</span><span class="tag ok">Codex ✓</span>')}${skillRow('fan-out','Разбить задачу на параллельные сессии','проект','<span class="tag ok">Claude ✓</span><span class="tag ok">Codex ✓</span>')}</div>
+ <div class="gt">Вам везде <span>~/.claude/skills · ~/.agents/skills</span></div>
+ <div class="group">${skillRow('kb-save','Сохранить итоги в личную базу','~/.claude/skills','<span class="tag ok">Claude ✓</span><span class="tag ok">Codex ✓</span>')}${skillRow('tg-digest','Сводка групп Telegram','~/.claude/skills','<span class="tag ok">Claude ✓</span><span class="tag ok">Codex ✓</span>')}</div>
+ <div class="gt">Встроенные NovaOS <span>меняются с обновлением</span></div>
+ <div class="group">${skillRow('manager','Роль менеджера: цели, задачи, приёмка','пакет novaos · только Диспетчеру','<span class="tag">Только чтение</span>','<button class="btn s">Показать</button>')}</div>
+ <div class="foot">«Проверить доступность» готовит навыки так, как при запуске, и показывает, что увидит каждый CLI. Уже работающий Диспетчер получит новые навыки при следующем запуске.</div>`}
+function addSheet(){return `<div class="sheet"><h3>Добавить навык</h3><p class="explain" style="margin:0">Чужой навык — чужой код: перед установкой покажу, что внутри, и спрошу.</p>
+ <div class="drop">Перетащите папку, SKILL.md или архив (.zip, .skill, .tar.gz)<br>или <input style="width:70%;margin-top:8px;border:1px solid var(--hair);border-radius:9px;padding:6px 10px;background:var(--field)" value="owner/repo@release-notes"></div>
+ <div class="gt">Кому навык</div>
+ <div class="radio"><label class="on"><input type=radio checked name=to><div><b>Только Диспетчеру этого проекта</b><small>Исполнители задач его не увидят. Папка NovaOS, добавлена в источники Диспетчера</small></div></label>
+ <label><input type=radio name=to><div><b>Всем агентам проекта</b><small>.claude/skills в папке проекта — попадёт в git</small></div></label>
+ <label><input type=radio name=to><div><b>Мне везде</b><small>~/.claude/skills — все проекты и чаты</small></div></label></div>
+ <div class="group"><div class="row"><span class="dot"></span><div class="tx"><b>Проверка: release-notes</b><small>SKILL.md и 1 файл, без скриптов и сетевых вызовов</small></div><span class="tag ok">Безопасно</span></div></div>
+ <div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn" onclick="st.sc='skills';render()">Отмена</button><button class="btn">Найти в каталоге</button><button class="btn pri">Установить</button></div></div>`}
+function conn(){return `<p class="explain">Подключения — инструменты и данные извне: MCP-серверы и коннекторы. Диспетчер получает то же, что его CLI. Входы, которые уже есть (Claude, Codex, Telegram, claude.ai), здесь не повторяются: видно только, есть ли вход.</p>
+ <div class="gt">Доступно Диспетчеру этого проекта</div>
+ <div class="group">
+ <div class="row"><span class="dot"></span><div class="tx"><b>NovaOS</b><small>Встроенный: задачи, журнал целей, проекты, этот раздел. Всегда</small></div><span class="tag">Встроенный</span></div>
+ <div class="row"><span class="dot"></span><div class="tx"><b>Telegram (tg)</b><small>Коннектор NovaOS · вход как @demo · ответы — только с вашего «да»</small></div><span class="tag ok">Вход есть</span><input type=checkbox checked title="Включено в этом проекте" style="width:34px;height:20px;accent-color:#4B5DDF"></div>
+ <div class="row"><span class="dot"></span><div class="tx"><b>demo-knowledge</b><small>Коннектор claude.ai · личная база знаний · Claude ✓ · Codex — через свой config</small></div><span class="tag ok">Вход есть</span><input type=checkbox checked style="width:34px;height:20px;accent-color:#4B5DDF"></div>
+ <div class="row"><span class="dot warn"></span><div class="tx"><b>Gmail</b><small>Коннектор claude.ai · нужен вход: на claude.ai → Настройки → Коннекторы</small></div><span class="tag warn">Нет входа</span><button class="btn s">Открыть claude.ai</button></div>
+ </div>
+ <div class="foot">Переключатель отключает сервер для этого проекта — для Диспетчера и его задач (как disabledMcpServers в Claude). Отдельно только для Диспетчера CLI отключать не умеет.</div>
+ <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn pri">Добавить MCP-сервер…</button><button class="btn">Подключить Telegram…</button><button class="btn">Все подключения в «Настроить»</button></div>
+ <p class="explain" style="margin-top:10px">«Добавить MCP-сервер» — та же форма, что в Помощнике: команда или адрес, переменные, где действует (этот проект / мне везде). Вход через браузер для серверов с OAuth запускается там же.</p>`}
+function ledger(){return `<p class="explain">Цели, которые Диспетчер ведёт в этом проекте: что делаем, как поймём, что готово, и что решили по пути.</p>
+ <div class="group">${[['Настройки Диспетчера v2','В работе','Готово, когда: макет согласован, реализовано, установлено и проверено'],['Плавность против macOS','Достигнута','Принята 15.11 — «кадры не теряются на 4K»'],['Голосовой вход','Уточнение','Ждёт ответа: какой движок оставить']].map(([t,s,c])=>`<div class="row"><div class="tx"><b>${t}</b><small>${c}</small></div><span class="tag ${s=='Достигнута'?'ok':s=='Уточнение'?'warn':'acc'}">${s}</span><button class="btn s">Открыть чат</button><button class="btn s">Подробнее</button></div>`).join('')}</div>
+ <div class="foot">«Подробнее» — правка цели и критерия, история решений, «Вернуть в работу» с причиной.</div>`}
+function render(){
+ scen();$('#story').innerHTML=`<b>${SC[st.sc].t}.</b> ${SC[st.sc].d}`;
+ const body={rules,know,skills,conn,ledger}[st.tab]();
+ $('#main').innerHTML=`<div class="head"><div class="ic"></div><div><h2>Диспетчер</h2><p>Как ведёт проекты: правила, знания, навыки, подключения</p></div></div>${scopeCard()}${tabs()}<div class="stack">${body}</div><div style="height:16px"></div>`;
+ const ta=$('#rules');if(ta&&st.sc=='rules'){ta.focus();ta.setSelectionRange(63,140)}
+ if(ta)ta.oncontextmenu=e=>{e.preventDefault();document.querySelectorAll('.ctx').forEach(x=>x.remove());const m=document.createElement('div');m.className='ctx';m.style.left=e.pageX+'px';m.style.top=e.pageY+'px';m.innerHTML='<div>Вырезать<span>⌘X</span></div><div>Копировать<span>⌘C</span></div><div>Вставить<span>⌘V</span></div><div>Выделить всё<span>⌘A</span></div><div>Отменить<span>⌘Z</span></div>';document.body.append(m);setTimeout(()=>document.addEventListener('click',()=>m.remove(),{once:true}))};
+}
+const h=new URLSearchParams(location.hash.slice(1));
+if(h.get('theme')=='dark'){document.body.classList.add('dark');$('#theme').children[0].setAttribute('aria-pressed',false);$('#theme').children[1].setAttribute('aria-pressed',true)}
+if(h.get('w')=='narrow'){document.body.classList.add('narrow');$('#width').children[0].setAttribute('aria-pressed',false);$('#width').children[1].setAttribute('aria-pressed',true)}
+if(h.get('sc')){st.sc=h.get('sc');st.tab={know:'know',skills:'skills',addskill:'skills',conn:'conn',ledger:'ledger'}[st.sc]||'rules';st.scope=st.sc=='general'?'def':'proj'}
+render();
+</script>
+</body></html>

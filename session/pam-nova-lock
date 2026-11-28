@@ -1,0 +1,12 @@
+#%PAM-1.0
+# NovaOS's lock screen (crates/nova-auth, docs/adr/0003-login-window.md):
+# the session's user types their own password, which nova-auth checks as
+# that user — pam_unix through the setgid unix_chkpwd, no root. A locked
+# login keyring opens with the same password: pam_gnome_keyring's auth
+# phase unlocks it when the daemon runs (gkr-pam-module.c, unlock_keyring).
+# Installed as /etc/pam.d/nova-lock by scripts/install-greeter; without it
+# the lock screen checks through /etc/pam.d/login.
+auth     optional  pam_faildelay.so  delay=3000000
+@include common-auth
+auth     optional  pam_gnome_keyring.so
+@include common-account

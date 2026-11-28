@@ -1,0 +1,2158 @@
+{
+ "about": "Shapes of the control socket, nova-ctl and nova-mcp (scripts/check-ipc-surface): reply kinds, exit codes, keys and value types, never values.",
+ "cli": {
+  "accent": {
+   "argv": [
+    "accent"
+   ],
+   "exit": 0
+  },
+  "apps": {
+   "argv": [
+    "apps"
+   ],
+   "exit": 0
+  },
+  "autolayout": {
+   "argv": [
+    "autolayout"
+   ],
+   "exit": 0
+  },
+  "bad usage": {
+   "argv": [
+    "move"
+   ],
+   "exit": 1
+  },
+  "bar": {
+   "argv": [
+    "bar"
+   ],
+   "exit": 0
+  },
+  "close": {
+   "argv": [
+    "close"
+   ],
+   "exit": 0
+  },
+  "dock": {
+   "argv": [
+    "dock"
+   ],
+   "exit": 0
+  },
+  "focus": {
+   "argv": [
+    "focus"
+   ],
+   "exit": 0
+  },
+  "focus minimized": {
+   "argv": [
+    "focus"
+   ],
+   "exit": 0
+  },
+  "focus unknown id": {
+   "argv": [
+    "focus"
+   ],
+   "exit": 1
+  },
+  "fullscreen": {
+   "argv": [
+    "fullscreen"
+   ],
+   "exit": 0
+  },
+  "fullscreen back": {
+   "argv": [
+    "fullscreen"
+   ],
+   "exit": 0
+  },
+  "gesture": {
+   "argv": [
+    "gesture"
+   ],
+   "exit": 0
+  },
+  "glass": {
+   "argv": [
+    "glass"
+   ],
+   "exit": 0
+  },
+  "hits --json": {
+   "argv": [
+    "hits"
+   ],
+   "exit": 0,
+   "shape": {
+    "[]": {
+     "{}": {
+      "action": "string",
+      "h": "number",
+      "label": "string",
+      "role": "string",
+      "w": "number",
+      "x": "number",
+      "y": "number"
+     }
+    }
+   }
+  },
+  "maximize": {
+   "argv": [
+    "maximize"
+   ],
+   "exit": 0
+  },
+  "maximize back": {
+   "argv": [
+    "maximize"
+   ],
+   "exit": 0
+  },
+  "minimize": {
+   "argv": [
+    "minimize"
+   ],
+   "exit": 0
+  },
+  "move --output": {
+   "argv": [
+    "move"
+   ],
+   "exit": 0
+  },
+  "move --output back": {
+   "argv": [
+    "move"
+   ],
+   "exit": 0
+  },
+  "move --workspace": {
+   "argv": [
+    "move"
+   ],
+   "exit": 0
+  },
+  "move xy": {
+   "argv": [
+    "move"
+   ],
+   "exit": 0
+  },
+  "move xywh": {
+   "argv": [
+    "move"
+   ],
+   "exit": 0
+  },
+  "output": {
+   "argv": [
+    "output"
+   ],
+   "exit": 0
+  },
+  "output back": {
+   "argv": [
+    "output"
+   ],
+   "exit": 0
+  },
+  "output-add": {
+   "argv": [
+    "output-add"
+   ],
+   "exit": 0
+  },
+  "output-remove": {
+   "argv": [
+    "output-remove"
+   ],
+   "exit": 0
+  },
+  "outputs --json": {
+   "argv": [
+    "outputs"
+   ],
+   "exit": 0,
+   "shape": {
+    "[]": {
+     "{}": {
+      "active": "bool",
+      "height": "number",
+      "make": "string",
+      "model": "string",
+      "modes": {
+       "[]": {
+        "{}": {
+         "current": "bool",
+         "height": "number",
+         "preferred": "bool",
+         "refresh_mhz": "number",
+         "width": "number"
+        }
+       }
+      },
+      "name": "string",
+      "refresh_mhz": "number",
+      "scale": "number",
+      "serial": "string",
+      "vrr": "bool",
+      "width": "number",
+      "work_area": {
+       "{}": {
+        "h": "number",
+        "w": "number",
+        "x": "number",
+        "y": "number"
+       }
+      },
+      "workspace": "number",
+      "x": "number",
+      "y": "number"
+     }
+    }
+   }
+  },
+  "outputs --modes": {
+   "argv": [
+    "outputs"
+   ],
+   "exit": 0
+  },
+  "pointer": {
+   "argv": [
+    "pointer"
+   ],
+   "exit": 0
+  },
+  "pointer-at": {
+   "argv": [
+    "pointer-at"
+   ],
+   "exit": 0
+  },
+  "resize": {
+   "argv": [
+    "resize"
+   ],
+   "exit": 0
+  },
+  "screenshot": {
+   "argv": [
+    "screenshot"
+   ],
+   "exit": 0
+  },
+  "screenshot --region": {
+   "argv": [
+    "screenshot"
+   ],
+   "exit": 0
+  },
+  "screenshot --window": {
+   "argv": [
+    "screenshot"
+   ],
+   "exit": 0
+  },
+  "settle": {
+   "argv": [
+    "settle"
+   ],
+   "exit": 0
+  },
+  "shortcuts --json": {
+   "argv": [
+    "shortcuts"
+   ],
+   "exit": 0,
+   "shape": {
+    "[]": {
+     "{}": {
+      "action": "string",
+      "chords": {
+       "[]": "string"
+      },
+      "custom": "bool",
+      "fixed": "bool",
+      "label": "string",
+      "table": "string"
+     }
+    }
+   }
+  },
+  "shortcuts reset": {
+   "argv": [
+    "shortcuts"
+   ],
+   "exit": 0
+  },
+  "shortcuts set": {
+   "argv": [
+    "shortcuts"
+   ],
+   "exit": 0
+  },
+  "spawn": {
+   "argv": [
+    "spawn"
+   ],
+   "exit": 0
+  },
+  "theme": {
+   "argv": [
+    "theme"
+   ],
+   "exit": 0
+  },
+  "theme back": {
+   "argv": [
+    "theme"
+   ],
+   "exit": 0
+  },
+  "tile": {
+   "argv": [
+    "tile"
+   ],
+   "exit": 0
+  },
+  "tile back": {
+   "argv": [
+    "tile"
+   ],
+   "exit": 0
+  },
+  "unknown command": {
+   "argv": [
+    "zz-no-such-command"
+   ],
+   "exit": 1
+  },
+  "version": {
+   "argv": [
+    "version"
+   ],
+   "exit": 0
+  },
+  "wallpaper": {
+   "argv": [
+    "wallpaper"
+   ],
+   "exit": 0
+  },
+  "windows": {
+   "argv": [
+    "windows"
+   ],
+   "exit": 0
+  },
+  "windows --json": {
+   "argv": [
+    "windows"
+   ],
+   "exit": 0,
+   "shape": {
+    "[]": {
+     "{}": {
+      "app_id": "string",
+      "builtin": "bool",
+      "content": {
+       "{}": {
+        "h": "number",
+        "w": "number",
+        "x": "number",
+        "y": "number"
+       }
+      },
+      "focused": "bool",
+      "frame": {
+       "{}": {
+        "h": "number",
+        "w": "number",
+        "x": "number",
+        "y": "number"
+       }
+      },
+      "fullscreen": "bool",
+      "id": "number",
+      "maximized": "bool",
+      "minimized": "bool",
+      "output": "string",
+      "pid": "number",
+      "surface": {
+       "{}": {
+        "h": "number",
+        "w": "number",
+        "x": "number",
+        "y": "number"
+       }
+      },
+      "title": "string",
+      "workspace": "number"
+     }
+    }
+   }
+  },
+  "workspace": {
+   "argv": [
+    "workspace"
+   ],
+   "exit": 0
+  },
+  "workspace back": {
+   "argv": [
+    "workspace"
+   ],
+   "exit": 0
+  },
+  "workspaces --json": {
+   "argv": [
+    "workspaces"
+   ],
+   "exit": 0,
+   "shape": {
+    "[]": {
+     "{}": {
+      "active": "bool",
+      "output": "string",
+      "tiled": "bool",
+      "windows": {
+       "[]": "number"
+      },
+      "workspace": "number"
+     }
+    }
+   }
+  }
+ },
+ "events": {
+  "request after subscribe": {
+   "kind": "version"
+  },
+  "subscribe reply": {
+   "kind": "ok",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "types": {
+   "window_closed": {
+    "{}": {
+     "event": {
+      "{}": {
+       "id": "number",
+       "type": "string"
+      }
+     },
+     "kind": "string"
+    }
+   },
+   "window_focused": {
+    "{}": {
+     "event": {
+      "{}": {
+       "id": "number",
+       "type": "string"
+      }
+     },
+     "kind": "string"
+    }
+   },
+   "window_moved": {
+    "{}": {
+     "event": {
+      "{}": {
+       "id": "number",
+       "type": "string",
+       "workspace": "number"
+      }
+     },
+     "kind": "string"
+    }
+   },
+   "window_opened": {
+    "{}": {
+     "event": {
+      "{}": {
+       "type": "string",
+       "window": {
+        "{}": {
+         "app_id": "string",
+         "builtin": "bool",
+         "content": {
+          "{}": {
+           "h": "number",
+           "w": "number",
+           "x": "number",
+           "y": "number"
+          }
+         },
+         "focused": "bool",
+         "frame": {
+          "{}": {
+           "h": "number",
+           "w": "number",
+           "x": "number",
+           "y": "number"
+          }
+         },
+         "fullscreen": "bool",
+         "id": "number",
+         "maximized": "bool",
+         "minimized": "bool",
+         "output": "string",
+         "pid": "number",
+         "surface": {
+          "{}": {
+           "h": "number",
+           "w": "number",
+           "x": "number",
+           "y": "number"
+          }
+         },
+         "title": "string",
+         "workspace": "number"
+        }
+       }
+      }
+     },
+     "kind": "string"
+    }
+   },
+   "workspace_switched": {
+    "{}": {
+     "event": {
+      "{}": {
+       "type": "string",
+       "workspace": "number"
+      }
+     },
+     "kind": "string"
+    }
+   }
+  }
+ },
+ "mcp": {
+  "initialize": {
+   "{}": {
+    "capabilities": {
+     "{}": {
+      "tools": {
+       "{}": {}
+      }
+     }
+    },
+    "instructions": "string",
+    "protocolVersion": "string",
+    "serverInfo": {
+     "{}": {
+      "name": "string",
+      "title": "string",
+      "version": "string"
+     }
+    }
+   }
+  },
+  "tools": {
+   "apps": {
+    "props": [],
+    "required": []
+   },
+   "browser_close": {
+    "props": [],
+    "required": []
+   },
+   "browser_open": {
+    "props": [
+     "browser",
+     "url"
+    ],
+    "required": [
+     "url"
+    ]
+   },
+   "click": {
+    "props": [
+     "button",
+     "count",
+     "pace",
+     "profile",
+     "seed",
+     "target_h",
+     "target_w",
+     "x",
+     "y"
+    ],
+    "required": [
+     "x",
+     "y"
+    ]
+   },
+   "close_window": {
+    "props": [
+     "id"
+    ],
+    "required": [
+     "id"
+    ]
+   },
+   "copy_screenshot": {
+    "props": [
+     "path",
+     "text"
+    ],
+    "required": [
+     "path"
+    ]
+   },
+   "desk_close": {
+    "props": [],
+    "required": []
+   },
+   "desk_open": {
+    "props": [
+     "build",
+     "height",
+     "width"
+    ],
+    "required": []
+   },
+   "desk_status": {
+    "props": [],
+    "required": []
+   },
+   "desk_use": {
+    "props": [
+     "target"
+    ],
+    "required": [
+     "target"
+    ]
+   },
+   "drag": {
+    "props": [
+     "button",
+     "from_x",
+     "from_y",
+     "pace",
+     "profile",
+     "seed",
+     "to_x",
+     "to_y"
+    ],
+    "required": [
+     "from_x",
+     "from_y",
+     "to_x",
+     "to_y"
+    ]
+   },
+   "focus_window": {
+    "props": [
+     "id"
+    ],
+    "required": [
+     "id"
+    ]
+   },
+   "fullscreen_window": {
+    "props": [
+     "id"
+    ],
+    "required": [
+     "id"
+    ]
+   },
+   "hide_app": {
+    "props": [
+     "hidden",
+     "name"
+    ],
+    "required": [
+     "hidden",
+     "name"
+    ]
+   },
+   "launch_app": {
+    "props": [
+     "name"
+    ],
+    "required": [
+     "name"
+    ]
+   },
+   "mark_screenshot": {
+    "props": [
+     "copy",
+     "marks",
+     "max_size",
+     "open",
+     "path"
+    ],
+    "required": [
+     "marks"
+    ]
+   },
+   "maximize_window": {
+    "props": [
+     "id"
+    ],
+    "required": [
+     "id"
+    ]
+   },
+   "media": {
+    "props": [],
+    "required": []
+   },
+   "media_action": {
+    "props": [
+     "action",
+     "percent",
+     "player",
+     "seconds"
+    ],
+    "required": [
+     "action"
+    ]
+   },
+   "minimize_window": {
+    "props": [
+     "id"
+    ],
+    "required": [
+     "id"
+    ]
+   },
+   "move_window": {
+    "props": [
+     "desktop",
+     "id"
+    ],
+    "required": [
+     "desktop",
+     "id"
+    ]
+   },
+   "open_folder": {
+    "props": [
+     "path"
+    ],
+    "required": [
+     "path"
+    ]
+   },
+   "open_markup": {
+    "props": [
+     "ai_arrows",
+     "path"
+    ],
+    "required": [
+     "path"
+    ]
+   },
+   "outputs": {
+    "props": [],
+    "required": []
+   },
+   "pick_screenshot": {
+    "props": [
+     "max_size",
+     "mode",
+     "question"
+    ],
+    "required": []
+   },
+   "pointer_move": {
+    "props": [
+     "pace",
+     "profile",
+     "seed",
+     "target_h",
+     "target_w",
+     "x",
+     "y"
+    ],
+    "required": [
+     "x",
+     "y"
+    ]
+   },
+   "pointer_position": {
+    "props": [],
+    "required": []
+   },
+   "press_keys": {
+    "props": [
+     "combo",
+     "pace",
+     "profile",
+     "seed"
+    ],
+    "required": [
+     "combo"
+    ]
+   },
+   "projects": {
+    "props": [],
+    "required": []
+   },
+   "read_text": {
+    "props": [
+     "area",
+     "copy",
+     "path",
+     "words"
+    ],
+    "required": []
+   },
+   "remove_app": {
+    "props": [
+     "name"
+    ],
+    "required": [
+     "name"
+    ]
+   },
+   "run": {
+    "props": [
+     "command"
+    ],
+    "required": [
+     "command"
+    ]
+   },
+   "say": {
+    "props": [
+     "priority",
+     "text"
+    ],
+    "required": [
+     "text"
+    ]
+   },
+   "screenshot": {
+    "props": [
+     "area",
+     "cursor",
+     "frame",
+     "max_size",
+     "monitor",
+     "save",
+     "window"
+    ],
+    "required": []
+   },
+   "scroll": {
+    "props": [
+     "dx",
+     "dy",
+     "pace",
+     "profile",
+     "seed",
+     "smooth",
+     "x",
+     "y"
+    ],
+    "required": [
+     "x",
+     "y"
+    ]
+   },
+   "set_window_frame": {
+    "props": [
+     "h",
+     "id",
+     "w",
+     "x",
+     "y"
+    ],
+    "required": [
+     "h",
+     "id",
+     "w",
+     "x",
+     "y"
+    ]
+   },
+   "switch_desktop": {
+    "props": [
+     "desktop"
+    ],
+    "required": [
+     "desktop"
+    ]
+   },
+   "system_status": {
+    "props": [],
+    "required": []
+   },
+   "test_finish": {
+    "props": [
+     "summary",
+     "verdict"
+    ],
+    "required": []
+   },
+   "test_note": {
+    "props": [
+     "kind",
+     "text",
+     "x",
+     "y"
+    ],
+    "required": [
+     "kind",
+     "text"
+    ]
+   },
+   "test_start": {
+    "props": [
+     "app",
+     "capture",
+     "folder",
+     "goal",
+     "persona",
+     "video"
+    ],
+    "required": [
+     "goal"
+    ]
+   },
+   "test_status": {
+    "props": [],
+    "required": []
+   },
+   "test_step": {
+    "props": [
+     "name"
+    ],
+    "required": [
+     "name"
+    ]
+   },
+   "toggle_tiling": {
+    "props": [],
+    "required": []
+   },
+   "tray": {
+    "props": [],
+    "required": []
+   },
+   "tray_action": {
+    "props": [
+     "action",
+     "delta",
+     "horizontal",
+     "item",
+     "line"
+    ],
+    "required": [
+     "action",
+     "item"
+    ]
+   },
+   "type_text": {
+    "props": [
+     "pace",
+     "profile",
+     "seed",
+     "text"
+    ],
+    "required": [
+     "text"
+    ]
+   },
+   "ui_find": {
+    "props": [
+     "role",
+     "text",
+     "window_id"
+    ],
+    "required": []
+   },
+   "ui_focused": {
+    "props": [],
+    "required": []
+   },
+   "ui_tree": {
+    "props": [
+     "depth",
+     "max_nodes",
+     "window_id"
+    ],
+    "required": []
+   },
+   "voices": {
+    "props": [],
+    "required": []
+   },
+   "wait_settled": {
+    "props": [
+     "quiet_ms",
+     "timeout_ms"
+    ],
+    "required": []
+   },
+   "web_console": {
+    "props": [
+     "level",
+     "limit",
+     "since"
+    ],
+    "required": []
+   },
+   "web_network": {
+    "props": [
+     "failed_only",
+     "limit",
+     "since"
+    ],
+    "required": []
+   },
+   "web_page": {
+    "props": [],
+    "required": []
+   },
+   "windows": {
+    "props": [],
+    "required": []
+   }
+  }
+ },
+ "requests": {
+  "add_output": {
+   "fields": [
+    "mode"
+   ],
+   "kind": "outputs",
+   "op": "add_output",
+   "shape": {
+    "{}": {
+     "kind": "string",
+     "outputs": {
+      "[]": {
+       "{}": {
+        "active": "bool",
+        "height": "number",
+        "make": "string",
+        "model": "string",
+        "modes": {
+         "[]": {
+          "{}": {
+           "current": "bool",
+           "height": "number",
+           "preferred": "bool",
+           "refresh_mhz": "number",
+           "width": "number"
+          }
+         }
+        },
+        "name": "string",
+        "refresh_mhz": "number",
+        "scale": "number",
+        "serial": "string",
+        "vrr": "bool",
+        "width": "number",
+        "work_area": {
+         "{}": {
+          "h": "number",
+          "w": "number",
+          "x": "number",
+          "y": "number"
+         }
+        },
+        "workspace": "number",
+        "x": "number",
+        "y": "number"
+       }
+      }
+     }
+    }
+   }
+  },
+  "app_list": {
+   "fields": [],
+   "kind": "app_list",
+   "op": "app_list",
+   "shape": {
+    "{}": {
+     "apps": {
+      "[]": {
+       "{}": {
+        "file": "string",
+        "hidden": "bool",
+        "name": "string",
+        "package": {
+         "{}": {
+          "name": "string",
+          "origin": "string"
+         }
+        }
+       }
+      }
+     },
+     "kind": "string"
+    }
+   }
+  },
+  "apps": {
+   "fields": [],
+   "kind": "apps",
+   "op": "apps",
+   "shape": {
+    "{}": {
+     "apps": {
+      "[]": "string"
+     },
+     "kind": "string"
+    }
+   }
+  },
+  "close": {
+   "fields": [
+    "id"
+   ],
+   "kind": "ok",
+   "op": "close",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "command_bar close": {
+   "fields": [
+    "open"
+   ],
+   "kind": "command_bar",
+   "op": "command_bar",
+   "shape": {
+    "{}": {
+     "kind": "string",
+     "open": "bool",
+     "rows": {
+      "[]": null
+     },
+     "selected": "number",
+     "text": "string"
+    }
+   }
+  },
+  "command_bar open": {
+   "fields": [
+    "open"
+   ],
+   "kind": "command_bar",
+   "op": "command_bar",
+   "shape": {
+    "{}": {
+     "kind": "string",
+     "open": "bool",
+     "rows": {
+      "[]": {
+       "{}": {
+        "tag": "string",
+        "title": "string"
+       }
+      }
+     },
+     "selected": "number",
+     "text": "string"
+    }
+   }
+  },
+  "control close": {
+   "fields": [
+    "open"
+   ],
+   "kind": "ok",
+   "op": "control",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "control open": {
+   "fields": [
+    "open"
+   ],
+   "kind": "ok",
+   "op": "control",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "focus": {
+   "fields": [
+    "id"
+   ],
+   "kind": "ok",
+   "op": "focus",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "focus minimized": {
+   "fields": [
+    "id"
+   ],
+   "kind": "ok",
+   "op": "focus",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "focus unknown id": {
+   "fields": [
+    "id"
+   ],
+   "kind": "error",
+   "op": "focus",
+   "shape": {
+    "{}": {
+     "kind": "string",
+     "message": "string"
+    }
+   }
+  },
+  "focus_output": {
+   "fields": [
+    "output"
+   ],
+   "kind": "ok",
+   "op": "focus_output",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "focus_output back": {
+   "fields": [
+    "output"
+   ],
+   "kind": "ok",
+   "op": "focus_output",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "gesture": {
+   "fields": [
+    "gesture",
+    "pace"
+   ],
+   "kind": "gesture",
+   "op": "gesture",
+   "shape": {
+    "{}": {
+     "completed": "bool",
+     "kind": "string",
+     "pointer": {
+      "[]": "number"
+     }
+    }
+   }
+  },
+  "media": {
+   "fields": [],
+   "kind": "media",
+   "op": "media",
+   "shape": {
+    "{}": {
+     "kind": "string",
+     "on": "bool",
+     "players": {
+      "[]": null
+     }
+    }
+   }
+  },
+  "minimize": {
+   "fields": [
+    "id"
+   ],
+   "kind": "ok",
+   "op": "minimize",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "move_to_output": {
+   "fields": [
+    "id",
+    "output"
+   ],
+   "kind": "ok",
+   "op": "move_to_output",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "move_to_output back": {
+   "fields": [
+    "id",
+    "output"
+   ],
+   "kind": "ok",
+   "op": "move_to_output",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "move_to_workspace": {
+   "fields": [
+    "id",
+    "workspace"
+   ],
+   "kind": "ok",
+   "op": "move_to_workspace",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "open_settings": {
+   "fields": [
+    "section"
+   ],
+   "kind": "ok",
+   "op": "open_settings",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "open_settings unknown": {
+   "fields": [
+    "section"
+   ],
+   "kind": "error",
+   "op": "open_settings",
+   "shape": {
+    "{}": {
+     "kind": "string",
+     "message": "string"
+    }
+   }
+  },
+  "outputs": {
+   "fields": [],
+   "kind": "outputs",
+   "op": "outputs",
+   "shape": {
+    "{}": {
+     "kind": "string",
+     "outputs": {
+      "[]": {
+       "{}": {
+        "active": "bool",
+        "height": "number",
+        "make": "string",
+        "model": "string",
+        "modes": {
+         "[]": {
+          "{}": {
+           "current": "bool",
+           "height": "number",
+           "preferred": "bool",
+           "refresh_mhz": "number",
+           "width": "number"
+          }
+         }
+        },
+        "name": "string",
+        "refresh_mhz": "number",
+        "scale": "number",
+        "serial": "string",
+        "vrr": "bool",
+        "width": "number",
+        "work_area": {
+         "{}": {
+          "h": "number",
+          "w": "number",
+          "x": "number",
+          "y": "number"
+         }
+        },
+        "workspace": "number",
+        "x": "number",
+        "y": "number"
+       }
+      }
+     }
+    }
+   }
+  },
+  "pointer": {
+   "fields": [
+    "x",
+    "y"
+   ],
+   "kind": "ok",
+   "op": "pointer",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "pointer_position": {
+   "fields": [],
+   "kind": "pointer_position",
+   "op": "pointer_position",
+   "shape": {
+    "{}": {
+     "kind": "string",
+     "output": "string",
+     "x": "number",
+     "y": "number"
+    }
+   }
+  },
+  "remove_output": {
+   "fields": [
+    "output"
+   ],
+   "kind": "ok",
+   "op": "remove_output",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "reset_shortcut": {
+   "fields": [],
+   "kind": "ok",
+   "op": "reset_shortcut",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "screenshot inline": {
+   "fields": [
+    "max_size"
+   ],
+   "kind": "screenshot",
+   "op": "screenshot",
+   "shape": {
+    "{}": {
+     "height": "number",
+     "kind": "string",
+     "png": "string",
+     "width": "number"
+    }
+   }
+  },
+  "screenshot to file": {
+   "fields": [
+    "path"
+   ],
+   "kind": "screenshot",
+   "op": "screenshot",
+   "shape": {
+    "{}": {
+     "height": "number",
+     "kind": "string",
+     "path": "string",
+     "width": "number"
+    }
+   }
+  },
+  "screenshot window": {
+   "fields": [
+    "max_size",
+    "window"
+   ],
+   "kind": "screenshot",
+   "op": "screenshot",
+   "shape": {
+    "{}": {
+     "height": "number",
+     "kind": "string",
+     "png": "string",
+     "width": "number"
+    }
+   }
+  },
+  "set_accent": {
+   "fields": [
+    "accent"
+   ],
+   "kind": "ok",
+   "op": "set_accent",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "set_auto_layout": {
+   "fields": [
+    "auto"
+   ],
+   "kind": "ok",
+   "op": "set_auto_layout",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "set_bar": {
+   "fields": [
+    "bar"
+   ],
+   "kind": "ok",
+   "op": "set_bar",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "set_dock": {
+   "fields": [
+    "dock"
+   ],
+   "kind": "ok",
+   "op": "set_dock",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "set_frame": {
+   "fields": [
+    "frame",
+    "id"
+   ],
+   "kind": "ok",
+   "op": "set_frame",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "set_glass": {
+   "fields": [
+    "transparency"
+   ],
+   "kind": "ok",
+   "op": "set_glass",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "set_music_bar": {
+   "fields": [
+    "on"
+   ],
+   "kind": "ok",
+   "op": "set_music_bar",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "set_shortcut": {
+   "fields": [
+    "action",
+    "chords"
+   ],
+   "kind": "ok",
+   "op": "set_shortcut",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "set_theme": {
+   "fields": [
+    "theme"
+   ],
+   "kind": "ok",
+   "op": "set_theme",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "set_theme back": {
+   "fields": [
+    "theme"
+   ],
+   "kind": "ok",
+   "op": "set_theme",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "set_wallpaper": {
+   "fields": [
+    "wallpaper"
+   ],
+   "kind": "ok",
+   "op": "set_wallpaper",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "shell_hits": {
+   "fields": [],
+   "kind": "shell_hits",
+   "op": "shell_hits",
+   "shape": {
+    "{}": {
+     "hits": {
+      "[]": {
+       "{}": {
+        "action": "string",
+        "h": "number",
+        "label": "string",
+        "role": "string",
+        "w": "number",
+        "x": "number",
+        "y": "number"
+       }
+      }
+     },
+     "kind": "string"
+    }
+   }
+  },
+  "shortcuts": {
+   "fields": [],
+   "kind": "shortcuts",
+   "op": "shortcuts",
+   "shape": {
+    "{}": {
+     "kind": "string",
+     "shortcuts": {
+      "[]": {
+       "{}": {
+        "action": "string",
+        "chords": {
+         "[]": "string"
+        },
+        "custom": "bool",
+        "fixed": "bool",
+        "label": "string",
+        "table": "string"
+       }
+      }
+     }
+    }
+   }
+  },
+  "spawn": {
+   "fields": [
+    "command"
+   ],
+   "kind": "ok",
+   "op": "spawn",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "speech_status": {
+   "fields": [],
+   "kind": "speech_status",
+   "op": "speech_status",
+   "shape": {
+    "{}": {
+     "agents": "bool",
+     "engine": "string",
+     "kind": "string",
+     "language": "string",
+     "listening": "string",
+     "queued": {
+      "[]": null
+     },
+     "running": "bool",
+     "voice": "string"
+    }
+   }
+  },
+  "switch_workspace": {
+   "fields": [
+    "workspace"
+   ],
+   "kind": "ok",
+   "op": "switch_workspace",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "switch_workspace 0": {
+   "fields": [
+    "workspace"
+   ],
+   "kind": "error",
+   "op": "switch_workspace",
+   "shape": {
+    "{}": {
+     "kind": "string",
+     "message": "string"
+    }
+   }
+  },
+  "switch_workspace back": {
+   "fields": [
+    "workspace"
+   ],
+   "kind": "ok",
+   "op": "switch_workspace",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "system": {
+   "fields": [],
+   "kind": "system",
+   "op": "system",
+   "shape": {
+    "{}": {
+     "kind": "string",
+     "state": {
+      "{}": {
+       "batteries": {
+        "{}": {
+         "status": "string",
+         "value": {
+          "[]": {
+           "{}": {
+            "charge": "string",
+            "history": {
+             "[]": "number"
+            },
+            "kind": "string",
+            "minutes": "number",
+            "name": "string",
+            "percent": "number",
+            "system": "bool"
+           }
+          }
+         }
+        }
+       },
+       "bluetooth": {
+        "{}": {
+         "status": "string",
+         "value": {
+          "{}": {
+           "blocked": "bool",
+           "cabled": {
+            "[]": null
+           },
+           "connected": {
+            "[]": "string"
+           },
+           "devices": {
+            "[]": {
+             "{}": {
+              "address": "string",
+              "battery": "number",
+              "connected": "bool",
+              "kind": "string",
+              "maker": "string",
+              "name": "string",
+              "rssi": "null"
+             }
+            }
+           },
+           "discovering": "bool",
+           "name": "string",
+           "nameless": {
+            "[]": null
+           },
+           "nearby": {
+            "[]": null
+           },
+           "on": "bool",
+           "pairing": "null"
+          }
+         }
+        }
+       },
+       "brightness": {
+        "{}": {
+         "status": "string",
+         "value": {
+          "{}": {
+           "displays": {
+            "[]": "string"
+           },
+           "percent": "number"
+          }
+         }
+        }
+       },
+       "draw": {
+        "{}": {
+         "status": "string"
+        }
+       },
+       "media": {
+        "{}": {
+         "status": "string",
+         "value": {
+          "{}": {
+           "artist": "string",
+           "player": "string",
+           "playing": "bool",
+           "title": "string"
+          }
+         }
+        }
+       },
+       "packages": {
+        "{}": {
+         "status": "string",
+         "value": {
+          "{}": {
+           "removal": "null"
+          }
+         }
+        }
+       },
+       "profile": {
+        "{}": {
+         "status": "string",
+         "value": "string"
+        }
+       },
+       "sound": {
+        "{}": {
+         "status": "string",
+         "value": {
+          "{}": {
+           "muted": "bool",
+           "output": "string",
+           "outputs": {
+            "[]": {
+             "{}": {
+              "current": "bool",
+              "id": "number",
+              "kind": "string",
+              "name": "string"
+             }
+            }
+           },
+           "volume": "number"
+          }
+         }
+        }
+       },
+       "wifi": {
+        "{}": {
+         "status": "string",
+         "value": {
+          "{}": {
+           "blocked": "bool",
+           "can_join": "bool",
+           "joining": "null",
+           "known": {
+            "[]": {
+             "{}": {
+              "nearby": "bool",
+              "saved": "bool",
+              "ssid": "string"
+             }
+            }
+           },
+           "network": "string",
+           "networks": {
+            "[]": {
+             "{}": {
+              "connected": "bool",
+              "known": "bool",
+              "saved": "bool",
+              "secure": "bool",
+              "security": "string",
+              "signal": "number",
+              "ssid": "string"
+             }
+            }
+           },
+           "on": "bool",
+           "scanning": "bool"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "toggle_fullscreen": {
+   "fields": [
+    "id"
+   ],
+   "kind": "ok",
+   "op": "toggle_fullscreen",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "toggle_fullscreen back": {
+   "fields": [
+    "id"
+   ],
+   "kind": "ok",
+   "op": "toggle_fullscreen",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "toggle_maximize": {
+   "fields": [
+    "id"
+   ],
+   "kind": "ok",
+   "op": "toggle_maximize",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "toggle_maximize back": {
+   "fields": [
+    "id"
+   ],
+   "kind": "ok",
+   "op": "toggle_maximize",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "toggle_tiling": {
+   "fields": [],
+   "kind": "ok",
+   "op": "toggle_tiling",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "toggle_tiling back": {
+   "fields": [],
+   "kind": "ok",
+   "op": "toggle_tiling",
+   "shape": {
+    "{}": {
+     "kind": "string"
+    }
+   }
+  },
+  "tray": {
+   "fields": [],
+   "kind": "tray",
+   "op": "tray",
+   "shape": {
+    "{}": {
+     "items": {
+      "[]": null
+     },
+     "kind": "string"
+    }
+   }
+  },
+  "version": {
+   "fields": [],
+   "kind": "version",
+   "op": "version",
+   "shape": {
+    "{}": {
+     "compositor": "string",
+     "kind": "string",
+     "protocol": "number"
+    }
+   }
+  },
+  "voices": {
+   "fields": [],
+   "kind": "error",
+   "op": "voices",
+   "shape": {
+    "{}": {
+     "kind": "string",
+     "message": "string"
+    }
+   }
+  },
+  "wait_settled": {
+   "fields": [
+    "quiet_ms",
+    "timeout_ms"
+   ],
+   "kind": "settled",
+   "op": "wait_settled",
+   "shape": {
+    "{}": {
+     "kind": "string",
+     "settled": "bool",
+     "waited_ms": "number"
+    }
+   }
+  },
+  "windows": {
+   "fields": [],
+   "kind": "windows",
+   "op": "windows",
+   "shape": {
+    "{}": {
+     "kind": "string",
+     "windows": {
+      "[]": {
+       "{}": {
+        "app_id": "string",
+        "builtin": "bool",
+        "content": {
+         "{}": {
+          "h": "number",
+          "w": "number",
+          "x": "number",
+          "y": "number"
+         }
+        },
+        "focused": "bool",
+        "frame": {
+         "{}": {
+          "h": "number",
+          "w": "number",
+          "x": "number",
+          "y": "number"
+         }
+        },
+        "fullscreen": "bool",
+        "id": "number",
+        "maximized": "bool",
+        "minimized": "bool",
+        "output": "string",
+        "pid": "number",
+        "surface": {
+         "{}": {
+          "h": "number",
+          "w": "number",
+          "x": "number",
+          "y": "number"
+         }
+        },
+        "title": "string",
+        "workspace": "number"
+       }
+      }
+     }
+    }
+   }
+  },
+  "workspaces": {
+   "fields": [],
+   "kind": "workspaces",
+   "op": "workspaces",
+   "shape": {
+    "{}": {
+     "kind": "string",
+     "workspaces": {
+      "[]": {
+       "{}": {
+        "active": "bool",
+        "output": "string",
+        "tiled": "bool",
+        "windows": {
+         "[]": "number"
+        },
+        "workspace": "number"
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ "rules": {
+  "answers after errors": {
+   "kind": "version"
+  },
+  "not json": {
+   "kind": "error",
+   "shape": {
+    "{}": {
+     "kind": "string",
+     "message": "string"
+    }
+   }
+  },
+  "unknown field ignored": {
+   "kind": "windows",
+   "same_as_without": true
+  },
+  "unknown request": {
+   "kind": "error",
+   "shape": {
+    "{}": {
+     "kind": "string",
+     "message": "string"
+    }
+   }
+  }
+ }
+}

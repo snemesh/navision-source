@@ -1,0 +1,678 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check scripts/ci-train's decisions without GitHub: its GitHub calls are
+replaced, its git runs for real against a bare repository of its own.
+
+- a batch takes all that waits, however many; its title stays within GitHub's;
+- a pull request the errors of a red batch point at leaves it with
+  `train-red` and the rest are checked at once: the file and line rustc,
+  clippy, rustdoc, a failed test or check-hygiene name, traced to who wrote
+  it; a test's failure only once seen twice; unsure, the batch is halved;
+- a red batch runs its failed jobs once more before anyone is blamed;
+- a job that failed in setup (checkout, the toolchain, a lost runner) runs
+  again and blames nobody, a few times at most;
+- red twice, a batch is halved: a half of several is not retried, a single
+  pull request is, and leaves the train when red again;
+- main moved under a checked batch: main is merged into it, the commit names
+  the checked batch, and `base` gives that batch to ci-affected, so CI checks
+  only what main brought; when they do not merge, the batch is made again;
+- a pull request that merges with main but not with the batch waits;
+- the runs closing the train's pull request starts do not hide a batch's
+  verdict from main's CI (`tested`);
+- Remote Navision's red holds the batch, a Mac that has not taken it does not;
+- the next batch waits for the install job, not for the GPU's measure;
+- a green batch on its base moves main over the API;
+- `base` of any other pull request, or when unsure, is HEAD^1;
+- a batch red and then green on the same commit lands, and what was red gets
+  an issue `flaky` (a comment when it has one), named from the failed job's
+  log; a job that failed in setup names nothing;
+- a pull request leaves the train with a label that brings it back to its
+  author: `train-red` for red twice, `train-conflict` when it does not merge;
+  what is done already (`train` taken off by hand, the label given by a step
+  that failed later) is not done again, so the step does not fail on it.
+
+    scripts/check-ci-train [path/to/ci-train]
+"""
+
+import importlib.machinery
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "ci-train")
+FAILED = []
+
+
+def load():
+    loader = importlib.machinery.SourceFileLoader("ci_train", SCRIPT)
+    spec = importlib.util.spec_from_loader("ci_train", loader)
+    m = importlib.util.module_from_spec(spec)
+    loader.exec_module(m)
+    return m
+
+
+def check(name, ok, got=None):
+    print("%s %s" % ("ok  " if ok else "FAIL", name) + ("" if ok else ": %r" % (got,)))
+    if not ok:
+        FAILED.append(name)
+
+
+def git(*args, cwd):
+    return subprocess.run(("git",) + args, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+class Fake:
+    """GitHub as one test sees it, and what the step did to it."""
+
+    def __init__(self, m, prs, state, verdict, red=(), head="m" * 40, jobs=None, labels=("train",), said=()):
+        self.did, self.assembled, self.marked, self.refreshed = [], [], [], []
+        pr = {"number": 1009, "body": "x <!-- train %s --> y" % m.json.dumps(state), "headRefOid": "b" * 40}
+        state = dict(state, prs=prs)
+        pr["body"] = "x <!-- train %s --> y" % m.json.dumps(state)
+        m.train_pr = lambda: (pr, m.json.loads(m.MARK.search(pr["body"]).group(1)))
+        m.main_sha = lambda: head
+        m.gates = lambda sha: (verdict, list(red))
+        m.deploy_busy = lambda sha: "busy"
+        m.gate_runs = lambda sha: {}
+        m.waiting = lambda: []
+        m.act = lambda what, *args, cwd=None: self.did.append(args)
+        m.assemble = lambda numbers, base, tries=0, pr=None: self.assembled.append((numbers, base, tries)) or numbers
+        m.mark = lambda pr, st: self.marked.append(dict(st))
+        m.ghj = lambda *a: [{"body": b} for b in said] if "/comments" in a[1] else {"jobs": jobs or []}
+        m.labels = lambda n: list(labels)
+        self.m = m
+
+    def cmds(self, word):
+        return [a for a in self.did if word in " ".join(a)]
+
+
+def red_run(rid=1, name="Headless"):
+    return {"id": rid, "name": name, "html_url": "https://x/%d" % rid}
+
+
+def job(name, *failed):
+    return {"name": name, "conclusion": "failure", "steps": [{"name": s, "conclusion": "failure"} for s in failed]}
+
+
+def decisions():
+    m = load()
+    m.culprits = lambda pr, state, red: {}
+    f = Fake(m, [1, 2, 3, 4], {"base": "m" * 40, "tries": 0}, "red", [red_run()], jobs=[job("lane", "Scenarios")])
+    m.step()
+    check("red once: failed jobs run again", len(f.cmds("rerun")) == 1 and not f.assembled, f.did)
+    check("red once: the retry is marked", f.marked and f.marked[-1]["tries"] == 1, f.marked)
+
+    f = Fake(m, [1, 2, 3, 4], {"base": "m" * 40, "tries": 1}, "red", [red_run()],
+             jobs=[job("build and test", "Run dtolnay/rust-toolchain@master")])
+    m.step()
+    check("machine failed: run again, nobody halved", len(f.cmds("rerun")) == 1 and not f.assembled, f.did)
+    check("machine failed: counted apart from tries", f.marked and f.marked[-1]["machine"] == 1 and f.marked[-1]["tries"] == 1, f.marked)
+
+    f = Fake(m, [1, 2, 3, 4], {"base": "m" * 40, "tries": 1}, "red", [red_run()], jobs=[{"name": "lane", "conclusion": "failure", "steps": []}])
+    m.step()
+    check("a lost runner (no failed step) is the machine's", len(f.cmds("rerun")) == 1 and not f.assembled, f.did)
+
+    f = Fake(m, [1, 2, 3, 4], {"base": "m" * 40, "tries": 1, "machine": 2}, "red", [red_run()],
+             jobs=[job("build and test", "Run dtolnay/rust-toolchain@master")])
+    m.step()
+    check("machine failed too often: the batch is halved", f.assembled == [([1, 2], "m" * 40, 1)], f.assembled)
+
+    f = Fake(m, [1, 2, 3, 4], {"base": "m" * 40, "tries": 0}, "red", [red_run()], jobs=[job("build and test", "Build")])
+    m.step()
+    check("does not compile: halved at once, no retry", f.assembled == [([1, 2], "m" * 40, 1)] and not f.cmds("rerun"), (f.assembled, f.did))
+
+    f = Fake(m, [1, 2, 3, 4], {"base": "m" * 40, "tries": 0}, "red", [red_run()],
+             jobs=[job("headless quick (lane)", "Build (release, as the scenarios run it)")])
+    m.step()
+    check("the release does not build: halved at once", f.assembled == [([1, 2], "m" * 40, 1)] and not f.cmds("rerun"), (f.assembled, f.did))
+
+    f = Fake(m, [1, 2, 3, 4], {"base": "m" * 40, "tries": 0}, "red", [red_run()],
+             jobs=[job("build and test", "Test")])
+    m.step()
+    check("a red test is retried first (it can flake)", len(f.cmds("rerun")) == 1 and not f.assembled, f.did)
+
+    f = Fake(m, [1, 2, 3, 4], {"base": "m" * 40, "tries": 1}, "red", [red_run()], jobs=[job("lane", "Scenarios")])
+    m.step()
+    check("red twice: the first half, not retried", f.assembled == [([1, 2], "m" * 40, 1)] and not f.cmds("rerun"), (f.assembled, f.did))
+
+    f = Fake(m, [1, 2], {"base": "m" * 40, "tries": 1}, "red", [red_run()], jobs=[job("lane", "Scenarios")])
+    m.step()
+    check("a half of one is retried before it leaves", f.assembled == [([1], "m" * 40, 0)], f.assembled)
+
+    f = Fake(m, [7], {"base": "m" * 40, "tries": 1}, "red", [red_run()], jobs=[job("lane", "Scenarios")])
+    m.step()
+    check("one pull request red twice leaves the train with train-red",
+          f.cmds("labels/train") and f.cmds("labels[]=train-red") and f.cmds("close") and not f.assembled, f.did)
+
+    # 2026-11-17, #1843: `train` was taken off by hand before the step; DELETE
+    # answered 404, the step failed before closing the batch, the train stood.
+    f = Fake(m, [7], {"base": "m" * 40, "tries": 1}, "red", [red_run()], jobs=[job("lane", "Scenarios")], labels=())
+    m.step()
+    check("train already off: no DELETE, train-red given, the batch closed",
+          not f.cmds("DELETE") and f.cmds("labels[]=train-red") and f.cmds("close"), f.did)
+
+    # A step that failed after DELETE and ran again: only what is left is done.
+    f = Fake(m, [7], {"base": "m" * 40, "tries": 1}, "red", [red_run()], jobs=[job("lane", "Scenarios")], labels=("train-red",))
+    m.step()
+    check("train-red already there: not added twice, the batch closed",
+          not f.cmds("DELETE") and not f.cmds("labels[]=") and f.cmds("close"), f.did)
+    told = "Поезд: на этом PR пачка красная дважды ([Headless](https://x/1)). Почините и поставьте метку `train` снова."
+    f = Fake(m, [7], {"base": "m" * 40, "tries": 1}, "red", [red_run()], jobs=[job("lane", "Scenarios")], labels=(), said=(told,))
+    m.step()
+    check("told already: the comment is not posted again", not f.cmds("comment") and f.cmds("close"), f.did)
+
+    f = Fake(m, [1, 2], {"base": "m" * 40, "tries": 0}, "green")
+    m.step()
+    land = f.cmds("git/refs/heads/main")
+    check("green on its base: main moves over the API, no force",
+          len(land) == 1 and "sha=" + "b" * 40 in land[0] and "force=false" in land[0], f.did)
+
+    f = Fake(m, [1, 2], {"base": "o" * 40, "tries": 0}, "green")
+    m.refresh = lambda pr, st, head: f.refreshed.append(head) or True
+    m.step()
+    check("main moved: the checked batch is refreshed, not made again", f.refreshed == ["m" * 40] and not f.assembled, (f.refreshed, f.assembled))
+
+    m.refresh = lambda pr, st, head: False
+    f = Fake(m, [1, 2], {"base": "o" * 40, "tries": 0}, "green")
+    m.step()
+    check("main moved and does not merge: the batch is made again", f.assembled == [([1, 2], "m" * 40, 0)], f.assembled)
+
+
+def flaky():
+    m = load()
+    f = Fake(m, [3, 4], {"base": "m" * 40, "tries": 1}, "green")
+    m.gate_runs = lambda sha: {"Headless": {"id": 9, "name": "Headless", "html_url": "https://x/9", "run_attempt": 2},
+                               "CI": {"id": 8, "name": "CI", "html_url": "https://x/8", "run_attempt": 1}}
+    jobs = {"attempts/1/jobs": [job("headless quick (checks-b)", "Scenarios") | {"id": 51},
+                                job("headless quick (lane)", "Scenarios") | {"id": 52},
+                                job("build", "Run dtolnay/rust-toolchain@master") | {"id": 53}]}
+    logs = {51: "2026-11-11T01:59:58Z | check-capture | pass | fail | 16 | **падение** | FileNotFoundError |\n"
+                "2026-11-11T01:59:58Z | check-dock | pass | pass | 3 | |\n",
+            52: "2026-11-11T01:59:59Z | control.comp.reshaded_scene_mp | 0.46 | 0.61 | **хуже** |\n"}
+    issues = [{"number": 77, "title": "Флак: check-capture (Headless)"}, {"number": 78, "title": "Флак: check-capture (Headless) 2"}]
+
+    def ghj(*a):
+        if a[0] == "issue":
+            return issues
+        return {"jobs": next(v for k, v in jobs.items() if k in a[1])}
+    m.ghj = ghj
+    real = m.run
+    m.run = lambda *a, **k: type("R", (), {"stdout": logs.get(int(a[2].split("/")[-2]), "")})() if a[:2] == ("gh", "api") else real(*a, **k)
+    m.step()
+    m.run = real
+    made = [a for a in f.did if a[:3] == ("gh", "issue", "create")]
+    said = [a for a in f.did if a[:3] == ("gh", "issue", "comment")]
+    titles = [a[a.index("--title") + 1] for a in made]
+    check("flaky: a new issue for what has none", titles == ["Флак: control.comp.reshaded_scene_mp (Headless)"], titles)
+    check("flaky: labelled bug and flaky", made and "bug" in made[0] and "flaky" in made[0], made)
+    check("flaky: a comment on the issue it has (same title only)", [a[3] for a in said] == ["77"], said)
+    check("flaky: links the red attempt", said and "https://x/9/attempts/1" in said[0][-1], said)
+    check("flaky: the machine's failure names nothing", not any("build" in t for t in titles))
+    check("flaky: marked before it is reported, then lands",
+          f.marked and f.marked[0].get("flaky") and f.cmds("git/refs/heads/main"), (f.marked, f.did))
+
+    f = Fake(m, [3, 4], {"base": "m" * 40, "tries": 1, "flaky": True}, "green")
+    m.gate_runs = lambda sha: {"Headless": {"id": 9, "name": "Headless", "html_url": "https://x/9", "run_attempt": 2}}
+    m.ghj = lambda *a: (_ for _ in ()).throw(AssertionError("reported twice"))
+    m.step()
+    check("flaky: a step run again does not report twice", f.cmds("git/refs/heads/main") and not f.cmds("issue"), f.did)
+
+    f = Fake(m, [3, 4], {"base": "m" * 40, "tries": 1}, "green")
+    m.gate_runs = lambda sha: {"Headless": {"id": 9, "name": "Headless", "html_url": "https://x/9", "run_attempt": 2}}
+    m.ghj = lambda *a: (_ for _ in ()).throw(SystemExit("gh: 502"))
+    m.step()
+    check("flaky: GitHub failing does not hold the landing", f.cmds("git/refs/heads/main"), f.did)
+
+    f = Fake(m, [3, 4], {"base": "m" * 40, "tries": 1}, "green")
+    m.step()
+    check("a green half never retried is no flake", not f.marked and f.cmds("git/refs/heads/main"), (f.marked, f.did))
+
+
+def with_git(tmp):
+    """refresh and base against a bare repository."""
+    m = load()
+    bare, work = os.path.join(tmp, "origin.git"), os.path.join(tmp, "w")
+    git("init", "-q", "--bare", bare, cwd=tmp)
+    git("config", "uploadpack.allowAnySHA1InWant", "true", cwd=bare)
+    git("init", "-q", "-b", "main", work, cwd=tmp)
+    ident = ["-c", "user.name=T", "-c", "user.email=t@x"]
+
+    def commit(path, text, msg):
+        with open(os.path.join(work, path), "w") as fh:
+            fh.write(text)
+        git("add", path, cwd=work)
+        git(*ident, "commit", "-q", "-m", msg, cwd=work)
+        return git("rev-parse", "HEAD", cwd=work)
+
+    base = commit("a", "1\n", "base")
+    git("checkout", "-q", "-b", "train", cwd=work)
+    batch = commit("b", "batch\n", "Train: #1")
+    git("checkout", "-q", "main", cwd=work)
+    moved = commit("c", "main\n", "main moves")
+    git("push", "-q", bare, "main", "train", cwd=work)
+
+    m.URL = bare
+    marked = []
+    m.mark = lambda pr, st: marked.append(st)
+    pr = {"number": 5, "body": "", "headRefOid": batch}
+    ok = m.refresh(pr, {"prs": [1], "base": base, "tries": 1}, moved)
+    new = git("rev-parse", "train", cwd=bare)
+    parents = git("log", "-1", "--format=%P", new, cwd=bare).split()
+    msg = git("log", "-1", "--format=%B", new, cwd=bare)
+    check("refresh: train is the batch with main merged in", ok and parents == [batch, moved], parents)
+    check("refresh: its commit names the checked batch", "Train-checked: " + batch in msg, msg)
+    check("refresh: the state is on the new main, tries from nothing",
+          marked and marked[-1]["base"] == moved and marked[-1]["tries"] == 0, marked)
+
+    # CI's checkout of the train's pull request: GitHub's merge commit of main and train.
+    ci = os.path.join(tmp, "ci")
+    git("init", "-q", ci, cwd=tmp)
+    git("remote", "add", "origin", bare, cwd=ci)
+    git("fetch", "-q", "origin", "main", "train", cwd=ci)
+    git("checkout", "-q", "FETCH_HEAD", cwd=ci)
+    git("checkout", "-q", "origin/main", cwd=ci)
+    git(*ident, "merge", "-q", "--no-ff", "-m", "Merge", "origin/train", cwd=ci)
+    # The shallow checkout of actions/checkout (fetch-depth 2) has not the checked batch.
+    shallow = os.path.join(tmp, "shallow")
+    git("clone", "-q", "--depth=2", "file://" + ci, shallow, cwd=tmp)
+    git("remote", "set-url", "origin", bare, cwd=shallow)
+    os.chdir(shallow)
+    m.gates = lambda sha, **_: ("green" if sha == batch else "red", [])
+    os.environ["GITHUB_HEAD_REF"] = "train"
+    got = m.base()
+    check("base of the refreshed batch: the checked batch", got == batch, got)
+    changed = git("diff", "--name-only", got, "HEAD", cwd=shallow)
+    check("base: the diff is what main brought", changed == "c", changed)
+    m.gates = lambda sha, **_: ("red", [])
+    check("base: a checked batch that is not green checks the whole", m.base() == "HEAD^1")
+    m.gates = lambda sha, **_: (_ for _ in ()).throw(SystemExit("gh: 502"))
+    check("base: GitHub failing checks the whole", m.base() == "HEAD^1")
+    os.environ["GITHUB_HEAD_REF"] = "claude/x"
+    m.gates = lambda sha, **_: ("green", [])
+    check("base of any other pull request: HEAD^1, whatever its commits say", m.base() == "HEAD^1")
+    del os.environ["GITHUB_HEAD_REF"]
+
+    # main and the batch that do not merge.
+    git("checkout", "-q", "main", cwd=work)
+    clash = commit("b", "other\n", "main writes b too")
+    git("push", "-q", bare, "main", cwd=work)
+    before = git("rev-parse", "train", cwd=bare)
+    ok = m.refresh({"number": 5, "body": "", "headRefOid": new}, {"prs": [1], "base": moved}, clash)
+    check("refresh: a conflict leaves train as it was", not ok and git("rev-parse", "train", cwd=bare) == before)
+
+    # A batch of a pull request that merges and one that does not.
+    git("checkout", "-q", "-b", "p7", base, cwd=work)
+    commit("b", "p7\n", "p7 writes b")
+    git("push", "-q", bare, "HEAD:refs/pull/7/head", cwd=work)
+    git("checkout", "-q", "-b", "p8", base, cwd=work)
+    commit("d", "p8\n", "p8")
+    git("push", "-q", bare, "HEAD:refs/pull/8/head", cwd=work)
+    did = []
+    m.labels = lambda n: ["train"]
+    m.ghj = lambda *a: []
+    m.act = lambda what, *args, cwd=None: did.append(args) or (m.run(*args, cwd=cwd) if args[0] == "git" else None)
+    went = m.assemble([7, 8], clash)
+    check("a pull request that does not merge leaves with train-conflict",
+          went == [8] and any("labels[]=train-conflict" in a for a in did) and any("labels/train" in " ".join(a) for a in did), did)
+
+    # A red batch [7, 8] whose first half, #7, no longer merges with main (#2496):
+    # the train's pull request is closed and #8, which waits, goes on at once.
+    # Left open, every next step found the same red batch and did nothing.
+    state = {"prs": [7, 8], "base": base, "tries": 1}
+    train = {"number": 1009, "body": "<!-- train %s -->" % m.json.dumps(state), "headRefOid": new}
+    opened = []
+
+    def world(verdict):
+        del did[:]
+        m.train_pr = lambda: (None, None) if opened else (train, m.json.loads(m.MARK.search(train["body"]).group(1)))
+        m.main_sha = lambda: clash
+        m.gates = lambda sha: (verdict, [red_run()] if verdict == "red" else [])
+        m.machine_failed = m.code_failed = lambda red: None
+        m.deploy_busy = lambda sha: None
+        m.waiting = lambda: [{"number": 8}]
+
+    def act(what, *args, cwd=None):
+        did.append(args)
+        if args[:3] == ("gh", "pr", "create"):
+            opened.append(args)
+        return m.run(*args, cwd=cwd) if args[0] == "git" else None
+    m.act = act
+    world("red")
+    m.step()
+    closed = [a for a in did if a[:4] == ("gh", "pr", "close", "1009")]
+    check("a red batch whose half does not merge: the train's pull request is closed", len(closed) == 1, did)
+    check("and who waits goes on in the same step", len(opened) == 1 and "Поезд: #8" in opened[0], did)
+    # The same for a green batch main moved under, when nothing of it merges with the new main.
+    del opened[:]
+    train["body"] = "<!-- train %s -->" % m.json.dumps({"prs": [7], "base": base, "tries": 0})
+    world("green")
+    m.step()
+    closed = [a for a in did if a[:4] == ("gh", "pr", "close", "1009")]
+    check("a green batch that neither takes the new main nor is made again is closed", len(closed) == 1, did)
+    check("and never lands", not [a for a in did if "git/refs/heads/main" in " ".join(a)] and len(opened) == 1, did)
+
+
+def deployment_history():
+    m = load()
+    sha = "d" * 40
+    state = {"install": "completed", "ci": "completed", "present": True, "job": "in_progress"}
+    calls = []
+
+    def github(*args):
+        path = args[1]
+        calls.append(path)
+        if "/runs/5/jobs" in path:
+            return {"jobs": [{"name": "install", "status": state["job"]}, {"name": "gpu-hitch", "status": "queued"}]}
+        if "event=push" in path:
+            return {"workflow_runs": [{"name": "CI", "status": state["ci"], "conclusion": "success"}]}
+        if "/workflows/install.yml/runs?" in path:
+            return {"workflow_runs": ([{"id": 5, "name": m.INSTALL, "status": state["install"], "conclusion": "success"}]
+                                     if state["present"] else [])}
+        # More recent service events have pushed Install out of the general page.
+        return {"workflow_runs": [{"name": "Train", "status": "completed", "conclusion": "skipped"}] * 50}
+
+    m.ghj = github
+    check("completed install remains visible behind 50 service runs", m.deploy_busy(sha) is None)
+    check("install history is scoped to its workflow and main SHA",
+          any("/workflows/install.yml/runs?" in p and "head_sha=" + sha in p for p in calls), calls)
+    for status in ("queued", "in_progress"):
+        state["install"] = status
+        check("an install %s still holds the next batch" % status, m.deploy_busy(sha) == "the install of %s runs" % sha[:8])
+    state.update(install="in_progress", job="completed")
+    check("installed, the GPU's measure still running: the next batch goes", m.deploy_busy(sha) is None, m.deploy_busy(sha))
+    state["install"] = "completed"
+    state["present"] = False
+    check("the gap before Install appears still holds the next batch", "about to start" in (m.deploy_busy(sha) or ""))
+    state["ci"] = "in_progress"
+    check("main CI still holds the next batch", "CI of main" in (m.deploy_busy(sha) or ""))
+
+
+def whole_queue():
+    m = load()
+    got = []
+    m.deploy_busy = lambda sha: None
+    m.waiting = lambda: [{"number": n} for n in range(1, 121)]
+    m.assemble = lambda numbers, base, tries=0, pr=None: got.append(numbers)
+    m.others("m" * 40)
+    check("a batch takes all that waits, no cap", got == [list(range(1, 121))], got and len(got[0]))
+
+
+def verdicts():
+    """gate_runs, tested and gates over the runs GitHub lists, newest first."""
+    m = load()
+    listed = []
+    m.runs = lambda **q: list(listed)
+
+    def r(name, status, conclusion, rid):
+        return {"id": rid, "name": name, "status": status, "conclusion": conclusion, "html_url": "u%d" % rid}
+
+    ci, hl = r("CI", "completed", "success", 1), r("Headless", "completed", "success", 2)
+    # 2026-11-26, fd2293fd: main's CI asked while the runs of the closing batch were still queued.
+    listed[:] = [r("CI", "queued", None, 3), r("Headless", "completed", "skipped", 4), ci, hl]
+    check("closing the batch does not unmake its verdict", m.tested("s"), m.gates("s"))
+    listed[:] = [r("CI", "completed", "skipped", 3), r("Headless", "completed", "skipped", 4), ci, hl]
+    check("the skipped runs are not the batch's verdict", m.gate_runs("s")["CI"]["id"] == 1, m.gate_runs("s"))
+    listed[:] = [r("CI", "completed", "skipped", 3), r("CI", "completed", "failure", 1), hl]
+    check("nor do they turn a red batch green", not m.tested("s"))
+    listed[:] = [r("CI", "in_progress", None, 1), hl]
+    check("a batch still checked is waited for", m.gates("s")[0] == "wait" and not m.tested("s"))
+
+    listed[:] = [ci, hl, r("Remote Navision", "in_progress", None, 5)]
+    check("the Mac at work is waited for", m.gates("s")[0] == "wait")
+    check("main's CI does not wait for the Mac", m.tested("s"))
+    listed[:] = [ci, hl, r("Remote Navision", "queued", None, 5)]
+    check("a Mac that has not taken the job holds nothing", m.gates("s")[0] == "green", m.gates("s"))
+    listed[:] = [ci, hl, r("Remote Navision", "queued", None, 5) | {"run_attempt": 2}]
+    check("the Mac's job run again after a red is waited for", m.gates("s")[0] == "wait", m.gates("s"))
+    listed[:] = [r("CI", "completed", "skipped", 1), r("Headless", "completed", "skipped", 2)]
+    check("runs that were only skipped are no check of the tree", not m.tested("s"))
+    listed[:] = [ci, hl, r("Remote Navision", "completed", "failure", 5)]
+    verdict, red = m.gates("s")
+    check("the Mac's red holds the batch", verdict == "red" and [x["id"] for x in red] == [5], (verdict, red))
+    listed[:] = [ci, hl, r("Remote Navision", "completed", "cancelled", 5)]
+    check("a Mac's run cancelled is not a red", m.gates("s")[0] == "green")
+
+
+# Logs as GitHub gives them: a time stamp on each line, cargo's colours.
+CLIPPY_LOG = "\n".join("2026-11-26T21:32:39.9191621Z " + line for line in (
+    "##[group]Run cargo clippy",
+    "\x1b[0m\x1b[1m\x1b[33mwarning\x1b[0m: unused",
+    "  \x1b[1m\x1b[94m--> \x1b[0mcrates/nova-other/src/lib.rs:1:1",
+    "\x1b[1m\x1b[91merror\x1b[0m\x1b[1m: unresolved link to `on_act`\x1b[0m",
+    " \x1b[1m\x1b[94m--> \x1b[0mcrates/nova-eval/src/quick_replay.rs:6:44",
+    "note: the lint level is defined here",
+    " --> crates/nova-note/src/lib.rs:2:9",
+    "error[E0308]: mismatched types",
+    "   --> /home/runner/.cargo/registry/src/x/dep.rs:5:5",
+    "error: could not document `nova-eval`"))
+TEST_LOG = "\n".join((
+    "thread 'ok' panicked at crates/nova-quiet/src/lib.rs:3:3:",
+    "---- hub::tests::lands stdout ----",
+    "thread 'hub::tests::lands' (7) panicked at crates/nova-agentd/src/hub/tests.rs:41:9:",
+    "failures:",
+    "    hub::tests::lands"))
+HYGIENE_LOG = "\n".join((
+    "check-hygiene: длинных строк в crates/nova-voxd/src/jobs.rs стало 0, поправьте scripts/hygiene-long-lines",
+    "crates/nova-comp/src/ipc/mod.rs:12: #[allow] без причины в той же строке: #[allow(dead_code)]",
+    "crates/nova-files/src/ops.rs: 640 строк кода без тестов, больше 600",
+    "копия кода в разных крейтах: crates/a/src/x.rs:10-30, crates/b/src/y.rs:5-25 — вынести"))
+
+
+# As rustc prints it (the train's batch #2731, #2728 added a variant).
+E0004_LOG = "\n".join((
+    "error[E0004]: non-exhaustive patterns: `Request::CreateTask { .. }` not covered",
+    "   --> crates/nova-brain-app/examples/fake_agentd/main.rs:138:11",
+    "    |",
+    "138 |     match req {",
+    "    |           ^^^ pattern `Request::CreateTask { .. }` not covered",
+    "    |",
+    "note: `nova_agent::wire::Request` defined here",
+    "   --> crates/nova-agent/src/wire/mod.rs:40:1",
+    "    |",
+    " 40 | pub enum Request {",
+    "    | ^^^^^^^^^^^^^^^^",
+    "...",
+    " 64 |     CreateTask {",
+    "    |     ---------- not covered",
+    "    = note: the matched value is of type `Request`",
+    "545 ~         },",
+    "error: could not compile"))
+
+
+def broken_workflow():
+    m = load()
+    real = {"id": 1, "name": "Headless", "event": "pull_request", "status": "completed", "conclusion": "success", "html_url": "u1"}
+    unread = {"id": 2, "name": ".github/workflows/ci.yml", "event": "push", "status": "completed", "conclusion": "failure", "html_url": "u2"}
+    m.runs = lambda **q: [] if q.get("event") == "pull_request" else [unread, real]
+    verdict, red = m.gates("s")
+    check("a workflow GitHub cannot read is a red batch, not one still checked", verdict == "red" and red[0]["name"] == "CI", (verdict, red))
+    check("it is the code's, not run again", bool(m.code_failed(red)) and m.machine_failed(red) is None)
+    check("and main's CI does not take the batch for checked", not m.tested("s"))
+    asked = []
+    m.blame.wrote, keep = (lambda run, url, head, base, places: asked.extend(places) or {}), m.blame.wrote
+    m.culprits({"headRefOid": "h"}, {"base": "b", "prs": [1, 2]}, red)
+    m.blame.wrote = keep
+    check("the file itself is what is traced", asked == [(".github/workflows/ci.yml", None, True)], asked)
+
+
+def reading_logs():
+    m = load()
+    got = m.blame.named(E0004_LOG, ["Build (release)"])
+    check("a variant a match misses: the match, and the line that declares the variant",
+          got == [("crates/nova-brain-app/examples/fake_agentd/main.rs", 138, True), ("crates/nova-agent/src/wire/mod.rs", 64, False)], got)
+    got = m.blame.named(CLIPPY_LOG, ["Run cargo clippy $SCOPE"])
+    check("clippy, rustdoc: where each error is, not its notes, warnings or dependencies",
+          got == [("crates/nova-eval/src/quick_replay.rs", 6, True)], got)
+    got = m.blame.named(TEST_LOG, ["Test"])
+    check("tests: where a failed one panicked, held only to who wrote the line",
+          got == [("crates/nova-agentd/src/hub/tests.rs", 41, False)], got)
+    got = m.blame.named(HYGIENE_LOG, ["No copies of shared helpers, every allow with its reason"])
+    check("hygiene: its lines, a file without a line, both ends of a copy",
+          got == [("crates/nova-comp/src/ipc/mod.rs", 12, True), ("crates/nova-files/src/ops.rs", None, True),
+                  ("crates/a/src/x.rs", 10, True), ("crates/b/src/y.rs", 5, True)], got)
+    check("hygiene's lines are read only when it failed", m.blame.named(HYGIENE_LOG, ["Test"]) == [])
+
+
+def ejecting():
+    """A red batch whose errors point at some of it."""
+    m = load()
+    state = {"base": "m" * 40, "tries": 0}
+
+    f = Fake(m, [1, 2, 3, 4], state, "red", [red_run()], jobs=[job("clippy", "Run cargo clippy")])
+    m.culprits = lambda pr, st, red: {3: ["crates/x/src/lib.rs:6"]}
+    m.step()
+    check("an error in one's code: it leaves with train-red at once, no retry",
+          f.cmds("labels[]=train-red") and f.cmds("labels/train") and not f.cmds("rerun")
+          and all("/issues/3/" in " ".join(a) for a in f.cmds("labels")), f.did)
+    check("and the rest, all of it, is checked afresh", f.assembled == [([1, 2, 4], "m" * 40, 0)], f.assembled)
+    check("and it is told where", any("crates/x/src/lib.rs:6" in a[-1] for a in f.cmds("comment")), f.cmds("comment"))
+    check("the batch's pull request stays for the rest", not f.cmds("close"), f.did)
+
+    asked = []
+    f = Fake(m, [1, 2, 3, 4], state, "red", [red_run()], jobs=[job("build and test", "Test")])
+    m.culprits = lambda pr, st, red: asked.append(1) or {3: ["x"]}
+    m.step()
+    check("a red test is run again before it names anyone", len(f.cmds("rerun")) == 1 and not asked, f.did)
+
+    f = Fake(m, [1, 2, 3, 4], {"base": "m" * 40, "tries": 1}, "red", [red_run() | {"run_attempt": 2}],
+             jobs=[job("build and test", "Test")])
+    m.step()
+    check("red twice on this commit: the test's author leaves", f.assembled == [([1, 2, 4], "m" * 40, 0)], f.assembled)
+
+    del asked[:]
+    f = Fake(m, [1, 2, 3, 4], {"base": "m" * 40, "tries": 1}, "red", [red_run()], jobs=[job("build and test", "Test")])
+    m.culprits = lambda pr, st, red: asked.append(1) or {3: ["x"]}
+    m.step()
+    check("a half red in a test never seen twice is halved, nobody named", f.assembled == [([1, 2], "m" * 40, 1)] and not asked, f.assembled)
+
+    f = Fake(m, [1, 2, 3, 4], state, "red", [red_run()], jobs=[job("clippy", "Run cargo clippy")])
+    m.culprits = lambda pr, st, red: {}
+    m.step()
+    check("errors that point at nobody: halved as before", f.assembled == [([1, 2], "m" * 40, 1)], f.assembled)
+
+    # The real culprits: what it does with more than half named, and with logs it cannot get.
+    m = load()
+    m.ghj = lambda *a: {"jobs": [job("clippy", "Run cargo clippy") | {"id": 1}]}
+    m.job_log = lambda i: CLIPPY_LOG
+    pr, st = {"headRefOid": "h"}, {"base": "b", "prs": [1, 2, 3, 4]}
+    real = m.blame.wrote  # one module for every load: put back below
+    m.blame.wrote = lambda run, url, head, base, places: {4: ["a"], 2: ["b"]}
+    check("half of the batch may be named", list(m.culprits(pr, st, [red_run()])) == [2, 4])
+    m.blame.wrote = lambda run, url, head, base, places: {4: ["a"], 2: ["b"], 1: ["c"]}
+    check("more than half named is no finding", m.culprits(pr, st, [red_run()]) == {})
+    m.blame.wrote = lambda run, url, head, base, places: (_ for _ in ()).throw(SystemExit("gh: 502"))
+    check("a trace that fails halves instead of standing", m.culprits(pr, st, [red_run()]) == {})
+    read = []
+    m.blame.wrote = lambda run, url, head, base, places: {}
+    m.job_log = lambda i: read.append(i) or ""
+    m.ghj = lambda *a: {"jobs": [job("clippy", "Run cargo clippy") | {"id": 1}, job("build and test", "Test") | {"id": 2}]}
+    m.culprits(pr, st, [red_run()])
+    check("a test red once, beside a code error, names nobody: its log is not read", read == [1], read)
+    del read[:]
+    m.culprits(pr, st, [red_run() | {"run_attempt": 2}])
+    check("red again, the test's log is read too", read == [1, 2], read)
+    m.blame.wrote = real
+
+
+def with_batch(tmp):
+    """Who wrote a named line, and what waits instead of leaving: a real batch."""
+    m = load()
+    bare, work = os.path.join(tmp, "batch.git"), os.path.join(tmp, "bw")
+    git("init", "-q", "--bare", bare, cwd=tmp)
+    git("config", "uploadpack.allowAnySHA1InWant", "true", cwd=bare)
+    git("init", "-q", "-b", "main", work, cwd=tmp)
+    ident = ["-c", "user.name=T", "-c", "user.email=t@x"]
+
+    def commit(files, msg):
+        for path, text in files.items():
+            with open(os.path.join(work, path), "w") as fh:
+                fh.write(text)
+            git("add", path, cwd=work)
+        git(*ident, "commit", "-q", "-m", msg, cwd=work)
+        return git("rev-parse", "HEAD", cwd=work)
+
+    base = commit({"shared": "1\n2\n3\n4\n5\n6\n7\n8\n9\n", "other": "o\nsecond\n", "grown": "g\n"}, "base")
+
+    def pull(n, files):
+        git("checkout", "-q", "-B", "p%d" % n, base, cwd=work)
+        commit(files, "p%d" % n)
+        git("push", "-q", "-f", bare, "HEAD:refs/pull/%d/head" % n, cwd=work)
+
+    git("push", "-q", bare, "main", cwd=work)
+    pull(1, {"shared": "one\n2\n3\n4\n5\n6\n7\n8\n9\n", "a": "a1\na2\n"})
+    pull(2, {"shared": "1\n2\n3\n4\n5\n6\n7\n8\nnine\n"})
+    pull(3, {"other": "three\n"})
+    # Only adds to a file of main's, takes nothing out of it.
+    pull(5, {"grown": "g\nadded by five\n"})
+    # Merges with main, not with #1.
+    pull(4, {"a": "a of four\n"})
+    m.URL = bare
+    did = []
+    m.labels = lambda n: ["train"]
+    m.ghj = lambda *a: []
+    m.act = lambda what, *args, cwd=None: did.append(args) or (m.run(*args, cwd=cwd) if args[0] == "git" else None)
+    went = m.assemble([1, 2, 3, 4, 5], base)
+    check("a pull request that merges with main but not the batch is left out", went == [1, 2, 3, 5], went)
+    check("and waits: its label stays, nothing is said", not [a for a in did if "labels" in " ".join(a) or "comment" in a], did)
+    head = git("rev-parse", "train", cwd=bare)
+
+    def wrote(*places, by_file=True):
+        return m.blame.wrote(m.run, bare, head, base, [p + (by_file,) for p in places])
+
+    check("a line goes to who wrote it, though others changed the file",
+          wrote(("shared", 1)) == {1: ["shared:1"]} and wrote(("shared", 9)) == {2: ["shared:9"]}, wrote(("shared", 1), ("shared", 9)))
+    check("a line none wrote goes to the only one that changed the file and took something out",
+          wrote(("other", 7)) == {3: ["other:7"]}, wrote(("other", 7)))
+    check("one that only added to the file is not held for main's line", wrote(("grown", 1)) == {}, wrote(("grown", 1)))
+    check("but is for the line it added", wrote(("grown", 2)) == {5: ["grown:2"]}, wrote(("grown", 2)))
+    check("a test's panic on main's line names nobody", wrote(("other", 7), by_file=False) == {}, wrote(("other", 7), by_file=False))
+    check("a test's panic on a line one wrote names it", wrote(("shared", 1), by_file=False) == {1: ["shared:1"]})
+    check("a place every job named is said once", wrote(("shared", 1), ("shared", 1)) == {1: ["shared:1"]})
+    check("main's line in a file two changed goes to nobody", wrote(("shared", 5)) == {}, wrote(("shared", 5)))
+    check("a file with no line: its only author", wrote(("a", None)) == {1: ["a"]}, wrote(("a", None)))
+    check("a file nobody changed blames nobody", wrote(("nowhere", 3)) == {})
+
+    # More pull requests than a title holds.
+    for n in range(100, 150):
+        pull(n, {"f%d" % n: "x\n"})
+    del did[:]
+    m.act = lambda what, *args, cwd=None: did.append(args)
+    went = m.assemble(list(range(100, 150)), base)
+    created = [a for a in did if a[:3] == ("gh", "pr", "create")]
+    title = created[0][created[0].index("--title") + 1] if created else ""
+    body = created[0][created[0].index("--body") + 1] if created else ""
+    check("fifty in a batch: the title stays within GitHub's 256", title == "Поезд: 50 PR, #100 … #149", title)
+    check("and the body names every one", len(went) == 50 and all("#%d" % n in body for n in went), body[:200])
+
+
+def main():
+    whole_queue()
+    verdicts()
+    reading_logs()
+    broken_workflow()
+    ejecting()
+    deployment_history()
+    decisions()
+    flaky()
+    tmp = tempfile.mkdtemp(prefix="check-ci-train-")
+    cwd = os.getcwd()
+    try:
+        with_git(tmp)
+        os.chdir(cwd)
+        with_batch(tmp)
+    finally:
+        os.chdir(cwd)
+        shutil.rmtree(tmp, ignore_errors=True)
+    if FAILED:
+        print("check-ci-train: %d failed" % len(FAILED))
+        sys.exit(1)
+    print("check-ci-train: all passed")
+
+
+if __name__ == "__main__":
+    main()

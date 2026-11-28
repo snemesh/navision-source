@@ -1,0 +1,40 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Which paths of NovaOS's trusted base (scripts/tcb-paths, docs/ROOT.md stage
+# 3) a change touches: for the PR's description, so the review knows to look.
+# It informs and exits 0 either way.
+#
+#   scripts/check-tcb                  this branch against origin/main
+#   scripts/check-tcb BASE..HEAD       any range git diff takes (BASE...HEAD too)
+set -eu
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+LIST="$ROOT/scripts/tcb-paths"
+RANGE="${1:-origin/main...HEAD}"
+
+# Whether path $1 is in the trusted base: a folder covers what is under it.
+trusted() {
+    while IFS= read -r p; do
+        case "$p" in '' | '#'*) continue ;; esac
+        case "$p" in
+            */) case "$1" in "$p"*) return 0 ;; esac ;;
+            # shellcheck disable=SC2254 # the pattern is the point
+            *) case "$1" in $p) return 0 ;; esac ;;
+        esac
+    done <"$LIST"
+    return 1
+}
+
+changed=$(git -C "$ROOT" diff --name-only "$RANGE" --) || { echo "check-tcb: git diff $RANGE не сработал" >&2; exit 0; }
+hits=$(printf '%s\n' "$changed" | while IFS= read -r f; do
+    [ -n "$f" ] && trusted "$f" && echo "$f"
+done || true)
+
+if [ -z "$hits" ]; then
+    echo "Доверенную базу не трогает ($RANGE)."
+else
+    echo "Трогает доверенную базу ($RANGE) — скажите об этом в описании PR:"
+    printf '%s\n' "$hits" | sed 's/^/  /'
+fi
+exit 0

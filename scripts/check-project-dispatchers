@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that each project's dispatcher runs its own project's work and
+never another's (`crates/nova-agentd/src/hub/scope.rs`, `hub/door.rs`,
+`docs/brain-ui/projects.md`, «Чьи сессии видит Диспетчер проекта»): a
+nova-agentd of this checkout on a socket and state of its own (never the
+user's), three projects — A, B and N, whose folder lies inside A's — each
+dispatcher on `scripts/fake-acp-agent`, which calls the dispatcher's real
+tools (`nova-dispatch`, started as its child, as a real agent starts them).
+Through the service's socket and the dispatchers' tools:
+
+- B's dispatcher starts a task (start_task);
+- the user starts two chats in A — one joined to it («Новая задача в
+  проекте»), one only working in a worktree inside its folder — and one in
+  N's folder, inside A's;
+- A's dispatcher's `tasks` lists both of the user's chats in A, and
+  neither B's task nor N's chat (the deepest folder wins);
+- it reads one of them (task_status) and tells the other (tell_task),
+  which then answers;
+- B's task is refused to it: task_status, tell_task, close_task;
+- B's dispatcher sees its own task and nothing of A's;
+- the person writes to B's task themselves: B's dispatcher hears «человек
+  сам написал ей» ahead of the task's own line; the task's brief and the
+  dispatcher's own tell_task give no such line;
+- `tidy_project` of A archives one of the user's finished chats itself: the
+  card in its chat is answered at once, a record (#1959); the chat goes.
+
+    cargo build -p nova-agentd -p nova-mcp
+    scripts/check-project-dispatchers [--bin DIR] [OUT_DIR]
+
+DIR: where the binaries are (the newest complete debug or release build under $CARGO_TARGET_DIR or target).
+Needs python3 only: no GPU, no display, no subscription. Exit 0 passed, 1 failed.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_script(name):
+    """A script without the .py suffix as a module (its helpers, not its main)."""
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(SCRIPTS, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+# The service's link, a journal followed and the step's limit: those of check-brain-acp.
+acp = load_script("check-brain-acp")
+Fail, Link, Watch, kind, STEP, FAKE = acp.Fail, acp.Link, acp.Watch, acp.kind, acp.STEP, acp.FAKE
+
+
+# How the service's updates to a dispatcher begin, and its line of what a
+# person wrote to a task themselves (`crates/nova-agentd/src/words/tasks.rs`).
+UPDATES = "[обновления задач]"
+WROTE = "человек сам написал ей"
+# Turns of updates a dispatcher may take before the tool call the check asked for.
+UPDATE_TURNS = 3
+
+
+class Follow(Watch):
+    """A session's journal from now on: attached after every entry it
+    holds, so only what comes next is read."""
+
+    def __init__(self, path, sid):
+        self.link = Link(path)
+        self.sid, self.seen, self.backlog = sid, [], []
+        msg = self.link.ask({"op": "attach", "id": sid, "after": 1 << 40})
+        while msg.get("kind") != "attached":
+            msg = self.link.next()
+
+
+def main():
+    args = sys.argv[1:]
+    checks, failed = [], []
+
+    def check(name, ok, detail=""):
+        checks.append((name, ok, detail))
+        print(("ok    " if ok else "FAIL  ") + name + ("" if ok else ": " + detail), flush=True)
+        if not ok:
+            failed.append(name)
+
+    try:
+        bin_dir = acp.bins(args, required=("nova-agentd", "nova-dispatch"))
+    except Fail as e:
+        print(e)
+        return 1
+    if not os.path.exists(os.path.join(bin_dir, "nova-dispatch")):
+        print("build first: cargo build -p nova-agentd -p nova-mcp (no nova-dispatch in %s)" % bin_dir)
+        return 1
+    out = args[0] if args else tempfile.mkdtemp(prefix="check-project-dispatchers-")
+    os.makedirs(out, exist_ok=True)
+    # A short private folder: a socket path has 108 bytes at most.
+    run = tempfile.mkdtemp(prefix="npd-", dir="/tmp")
+    os.chmod(run, 0o700)
+    home = tempfile.mkdtemp(prefix="check-project-dispatchers-home-")
+    config, state, work = (os.path.join(home, d) for d in ("config", "state", "work"))
+    fa, fb = os.path.join(work, "a"), os.path.join(work, "b")
+    fn = os.path.join(fa, "nested")
+    tree = os.path.join(fa, ".nova", "worktrees", "s1")
+    for d in (os.path.join(config, "nova"), state, fb, fn, tree):
+        os.makedirs(d)
+    log = os.path.join(home, "fake-acp.log")
+    open(log, "w").close()
+    agents = {"github": "off", "agents": [
+        {"id": "fake-acp", "label": "Fake ACP", "command": shutil.which("python3"), "args": [FAKE], "env": {"FAKE_ACP_LOG": log},
+         "modes": {"auto": "yolo"}},
+    ]}
+    with open(os.path.join(config, "nova", "agents.json"), "w") as f:
+        json.dump(agents, f)
+    env = dict(os.environ, XDG_CONFIG_HOME=config, XDG_STATE_HOME=state, NOVA_AGENT_SOCKET=os.path.join(run, "agent.sock"))
+    sock = env["NOVA_AGENT_SOCKET"]
+    agents_dir = os.path.join(state, "agents")
+    service_log = open(os.path.join(out, "agentd.log"), "w")
+    service = None
+    try:
+        service = subprocess.Popen([os.path.join(bin_dir, "nova-agentd"), "--socket", sock, "--state", agents_dir],
+                                   env=env, stdout=service_log, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + STEP
+        while not os.path.exists(sock) and time.monotonic() < deadline and service.poll() is None:
+            time.sleep(0.05)
+        if not os.path.exists(sock):
+            raise Fail("nova-agentd did not start: see %s/agentd.log" % out)
+        link = Link(sock)
+        roles = {"dispatcher": {"provider": "fake-acp"}, "tasks": {"provider": "fake-acp"}}
+
+        def project(name, folder):
+            p = {"id": "", "name": name, "folders": [folder], "instructions": "", "roles": roles}
+            return link.ask({"op": "save_project", "project": p})["project"]["id"]
+
+        pa, pb, pn = project("А", fa), project("Б", fb), project("Вложенный", fn)
+        da = link.ask({"op": "dispatcher", "project": pa, "autonomy": "auto"})["id"]
+        db = link.ask({"op": "dispatcher", "project": pb, "autonomy": "auto"})["id"]
+
+        def tool(d, name, args=None):
+            """Dispatcher `d` calls its tool `name`: what the tool said."""
+            watch = Follow(sock, d)
+            link.ask({"op": "say", "id": d, "text": "tool dispatch %s %s" % (name, json.dumps(args or {}, ensure_ascii=False))})
+            # The service may wake the dispatcher with its updates meanwhile:
+            # that turn («echo: [обновления задач]») ends first, the tool's
+            # is the next (night 45154544362: every answer one turn late).
+            for _ in range(UPDATE_TURNS + 1):
+                start = len(watch.seen)
+                watch.until("%s by dispatcher %d" % (name, d), kind("turn_finished"))
+                said = "".join(e["data"]["delta"] for e in watch.seen[start:] if e["type"] == "text")
+                if not said.startswith("echo: [обновления задач]"):
+                    return said
+            return said
+
+        def updates_told():
+            """The messages of updates the fake agents were told, in order."""
+            told = []
+            for m in map(json.loads, open(log)):
+                if m.get("method") == "session/prompt":
+                    said = "".join(p.get("text", "") for p in m["params"]["prompt"]).rsplit("</instructions>", 1)[-1]
+                    if said.startswith(UPDATES):
+                        told.append(said)
+            return told
+
+        def chat(cwd, text="hello"):
+            cid = link.ask({"op": "create", "provider": "fake-acp", "cwd": cwd, "model": None, "autonomy": "auto"})["id"]
+            watch = Watch(sock, cid)
+            link.ask({"op": "say", "id": cid, "text": text})
+            watch.until("chat %d's answer" % cid, kind("turn_finished"))
+            return cid
+
+        said = tool(db, "start_task", {"task": "hello", "cwd": fb})
+        found = re.search(r"Started task (\d+)", said)
+        check("B's dispatcher starts a task", found is not None, said)
+        task_b = int(found.group(1)) if found else -1
+        joined = chat(home)
+        check("the user's chat joins project A", link.ask({"op": "join_project", "id": joined, "project": pa}).get("kind") == "ok")
+        in_tree = chat(tree)
+        in_nested = chat(fn)
+
+        listed = tool(da, "tasks")
+        ids = set(int(i) for i in re.findall(r"^(?:tool: )?(\d+) ", listed, re.M))
+        check("A's dispatcher lists the user's chats in A", {joined, in_tree} <= ids, listed)
+        check("…under the rest of the project's work", "The rest of this project's work" in listed, listed)
+        check("…and not B's task nor N's chat (the deepest folder wins)", task_b not in ids and in_nested not in ids, listed)
+
+        status = tool(da, "task_status", {"id": joined})
+        # A user's chat reads as one, not as A's task (ab6e16e1).
+        check("A reads the user's chat in A", status.startswith("tool: Chat %d" % joined), status)
+        watch = Follow(sock, in_tree)
+        told = tool(da, "tell_task", {"id": in_tree, "text": "как дела?"})
+        check("A tells the user's other chat in A", told.startswith("tool: Told task %d" % in_tree), told)
+        watch.until("the told chat's answer", kind("turn_finished"))
+        check("…which answers", "как дела?" in watch.text(), watch.text())
+
+        for name, a in [("task_status", {"id": task_b}), ("tell_task", {"id": task_b, "text": "x"}), ("close_task", {"id": task_b})]:
+            said = tool(da, name, a)
+            check("A is refused B's task: %s" % name, said.startswith("tool error:") and "dispatcher's door" in said, said)
+
+        theirs = tool(db, "tasks")
+        ids_b = set(int(i) for i in re.findall(r"^(?:tool: )?(\d+) ", theirs, re.M))
+        check("B's dispatcher sees its task and nothing of A's", task_b in ids_b and not ids_b & {joined, in_tree, in_nested}, theirs)
+
+        # A person opens B's task and answers it themselves (ad376b54b): its
+        # dispatcher hears «человек сам написал ей» ahead of the task's own
+        # line; the brief and the dispatcher's own words give no such line.
+        def lines_told():
+            return [l for t in updates_told() for l in t.split("\n")[1:]]
+
+        def next_update(watch, what):
+            watch.until(what, lambda e: e["type"] == "turn_finished" and UPDATES in watch.text())
+
+        heard = Follow(sock, db)
+        told = tool(db, "tell_task", {"id": task_b, "text": "слово Диспетчера"})
+        check("B's dispatcher tells its own task", told.startswith("tool: Told task %d" % task_b), told)
+        next_update(heard, "B's dispatcher's updates after its own words to its task")
+        check("…and hears the task's line of it", any(l.startswith("Задача %d" % task_b) for l in lines_told()), str(lines_told()))
+        check("the brief and the dispatcher's own words are not «the person wrote»", not any(WROTE in l for l in lines_told()), str(lines_told()))
+        before = len(lines_told())
+        heard = Follow(sock, db)
+        check("the person writes to B's task themselves", link.ask({"op": "say", "id": task_b, "text": "да, от человека"}).get("kind") == "ok")
+        next_update(heard, "B's dispatcher's updates after the person's words to its task")
+        own = re.compile(r"Задача %d( «[^»]*»)?: человек сам написал ей: «да, от человека»$" % task_b)
+        fresh = lines_told()[before:]
+        if not any(l.startswith("Задача %d" % task_b) and not own.match(l) for l in fresh):
+            # Told at once, before the task's turn ended: the task's line comes with the next updates.
+            next_update(heard, "the task's own line after the person's words")
+            fresh = lines_told()[before:]
+        said = [i for i, l in enumerate(fresh) if own.match(l)]
+        task_line = [i for i, l in enumerate(fresh) if l.startswith("Задача %d" % task_b) and not own.match(l)]
+        check("B's dispatcher hears «человек сам написал ей» with the words, once", len(said) == 1, str(fresh))
+        check("…ahead of the task's own line, which does not replace it", bool(said and task_line) and said[0] < task_line[0], str(fresh))
+
+        # A dispatcher archives by itself (#1959, 9b8fc451a): tidy_project
+        # puts the card in its chat, as a record, and answers it at once.
+        cards = Watch(sock, da)
+        tidy = tool(da, "tidy_project", {"archive": [joined]})
+        check("A's tidy_project archives the user's finished chat in A itself", "%d «" % joined in tidy and "You answered the card yourself" in tidy, tidy)
+        cards.until("the archive card in A's chat", lambda e: e["type"] == "approval" and e["data"]["id"].startswith("archive-"))
+        left = {s["id"] for s in link.ask({"op": "list"})["sessions"]}
+        check("…and it left the list", joined not in left and in_tree in left, str(sorted(left)))
+    except (Fail, StopIteration, KeyError, subprocess.TimeoutExpired, OSError, ValueError) as e:
+        check("ran to the end", False, repr(e))
+    finally:
+        if service:
+            service.send_signal(signal.SIGTERM)
+            try:
+                service.wait(STEP)
+            except subprocess.TimeoutExpired:
+                service.kill()
+                service.wait()
+        shutil.rmtree(run, ignore_errors=True)
+        if os.path.exists(log):
+            shutil.copy(log, os.path.join(out, "fake-acp.log"))
+        shutil.rmtree(home, ignore_errors=True)
+    with open(os.path.join(out, "report.md"), "w") as f:
+        f.write("# check-project-dispatchers\n\n" + "\n".join("- %s %s%s" % ("✓" if ok else "✗", n, "" if ok else ": " + d) for n, ok, d in checks) + "\n")
+    print("%d checks, %d failed; %s/report.md" % (len(checks), len(failed), out))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

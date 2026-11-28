@@ -1,0 +1,133 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# The password typed at login on the console unlocks the login keyring, as
+# it does on macOS and under GDM or SDDM (docs/adr/0002-keyring-login.md). Run
+# once, as root:
+#
+#   sudo scripts/install-keyring           add pam_gnome_keyring to /etc/pam.d/login
+#   sudo scripts/install-keyring remove    take it out again (the saved copy stays)
+#   scripts/install-keyring status        what is installed, without root
+#
+# Three optional lines (session/pam-nova-keyring) go to the end of
+# /etc/pam.d/login between markers, written beside it and renamed over it,
+# so a half-written file never exists. The file as it was is kept as
+# /etc/pam.d/login.before-nova-keyring. Optional lines cannot keep anyone
+# from logging in: a keyring that does not open stays locked and NovaOS asks
+# for its password on the desktop. Changing the login password with passwd
+# changes the keyring's too: pam_gnome_keyring is in common-password
+# already (libpam-gnome-keyring puts it there).
+set -eu
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+LOGIN=${NOVA_PAM_LOGIN:-/etc/pam.d/login}
+BACKUP="$LOGIN.before-nova-keyring"
+BLOCK="$ROOT/session/pam-nova-keyring"
+# Puts back a lost control socket before pam_gnome_keyring (pam_exec, root's).
+HELPER=${NOVA_KEYRING_HELPER:-/usr/local/libexec/nova-keyring-socket}
+BEGIN='# >>> NovaOS keyring (scripts/install-keyring) >>>'
+END='# <<< NovaOS keyring <<<'
+
+# pam_gnome_keyring.so where libpam looks for modules.
+module() {
+    for d in /usr/lib/*/security /lib/*/security /usr/lib/security /lib/security; do
+        [ -e "$d/pam_gnome_keyring.so" ] && { echo "$d/pam_gnome_keyring.so"; return 0; }
+    done
+    return 1
+}
+
+installed() {
+    grep -qxF "$BEGIN" "$LOGIN"
+}
+
+# $LOGIN without the block.
+without_block() {
+    awk -v b="$BEGIN" -v e="$END" '$0 == b { skip = 1 } !skip { print } $0 == e { skip = 0 }' "$LOGIN"
+}
+
+# Puts the text on stdin in place of $LOGIN: written beside it with its
+# owner and mode, flushed, then renamed over it.
+replace_login() {
+    tmp="$LOGIN.nova-new"
+    cat >"$tmp"
+    chown --reference="$LOGIN" "$tmp"
+    chmod --reference="$LOGIN" "$tmp"
+    sync "$tmp"
+    mv -f "$tmp" "$LOGIN"
+}
+
+status() {
+    if installed; then
+        echo "В $LOGIN: пароль входа отпирает связку ключей (блок NovaOS)."
+    else
+        echo "В $LOGIN блока NovaOS нет: пароль входа связку не отпирает."
+    fi
+    if m=$(module); then echo "Модуль: $m"; else echo "Модуля pam_gnome_keyring.so нет: sudo apt install libpam-gnome-keyring"; fi
+    if [ -x "$HELPER" ]; then echo "Потерянный управляющий сокет при входе возвращает $HELPER."; else echo "Нет $HELPER: потерянный управляющий сокет при входе не вернётся." >&2; fi
+    if systemctl --global is-enabled --quiet gnome-keyring-daemon.socket 2>/dev/null; then
+        echo "Демоном связки управляет systemd (gnome-keyring-daemon.socket): PAM отпирает его через управляющий сокет."
+    else
+        echo "gnome-keyring-daemon.socket не включён: PAM будет некого отпирать. systemctl --user enable gnome-keyring-daemon.socket" >&2
+    fi
+    if grep -Eq '^[[:space:]]*password.*pam_gnome_keyring\.so' /etc/pam.d/common-password 2>/dev/null; then
+        echo "Смена пароля (passwd) меняет и пароль связки: common-password."
+    else
+        echo "В common-password нет pam_gnome_keyring: после passwd пароль связки останется старым." >&2
+    fi
+}
+
+case "${1:-}" in
+    status) status; exit 0 ;;
+    '' | remove) ;;
+    *) sed -n '8,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+
+# NOVA_PAM_LOGIN (tests only): a copy of the file, no root needed.
+if [ "$(id -u)" -ne 0 ] && [ -z "${NOVA_PAM_LOGIN:-}" ]; then
+    echo "Нужны права root: sudo $0 ${1:-}" >&2
+    exit 1
+fi
+if [ ! -f "$LOGIN" ]; then
+    echo "Нет $LOGIN: вход на консоли идёт не через login(1), ставить некуда." >&2
+    exit 1
+fi
+
+if [ "${1:-}" = remove ]; then
+    if ! installed; then
+        echo "Блока NovaOS в $LOGIN нет: убирать нечего."
+        exit 0
+    fi
+    without_block | replace_login
+    if installed; then
+        echo "Блок не удалился: верните копию — cp $BACKUP $LOGIN" >&2
+        exit 1
+    fi
+    rm -f "$HELPER"
+    echo "Готово: пароль входа больше не отпирает связку ключей ($LOGIN)."
+    exit 0
+fi
+
+if ! module >/dev/null; then
+    echo "Нет модуля pam_gnome_keyring.so: sudo apt install libpam-gnome-keyring" >&2
+    exit 1
+fi
+# The file as it was before NovaOS ever touched it: saved once.
+[ -e "$BACKUP" ] || cp -p "$LOGIN" "$BACKUP"
+# The file as it is now, to go back to if the result looks wrong.
+PREV="$LOGIN.nova-prev"
+cp -p "$LOGIN" "$PREV"
+# The helper the block calls, root's, in place before the block names it.
+install -D -o "$(id -u)" -g "$(id -g)" -m 0755 "$ROOT/session/nova-keyring-socket" "$HELPER"
+# A block of an older install goes, the current one comes at the end.
+{ without_block; cat "$BLOCK"; } | replace_login
+
+# The new file is the old one plus the block, and nothing else was lost.
+if ! installed || [ "$(grep -cxF "$BEGIN" "$LOGIN")" -ne 1 ] || ! grep -q '^@include common-auth' "$LOGIN"; then
+    echo "Что-то пошло не так, возвращаю $LOGIN как был." >&2
+    mv -f "$PREV" "$LOGIN"
+    exit 1
+fi
+rm -f "$PREV"
+echo "Готово: при следующем входе на консоли пароль отопрёт связку ключей «login»."
+echo "Откат: sudo $0 remove (или cp $BACKUP $LOGIN)."
+status | tail -n +2

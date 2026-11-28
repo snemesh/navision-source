@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Who keeps the GPU busy: each process's own GPU time, from the DRM
+fdinfo the kernel keeps per client (`drm-engine-*`, ns of engine time;
+amdgpu, i915, xe, msm, panfrost), against the driver's busy share
+(amdgpu's `gpu_busy_percent`, sampled).
+
+    scripts/gpu-who [--for S] [--every S] [--top N] [--profile]
+
+Every `--every` seconds (5) for `--for` seconds (30): per process, the GPU
+ms it took per second on each engine, the busiest first; the busy share's
+mean and max over the same time. A Chromium or Electron program draws in
+its GPU process (`--type=gpu-process`), named so in the table.
+`--profile`: the compositor's statistics line of the period too
+(`nova-ctl profile`, switched on for the run and back as it was).
+
+`gpu_busy_percent` on an APU counts any engine awake and its clocks
+ramping: 90 % of it can be a few ms of work a second. The fdinfo times are
+the work itself.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+# How often the busy share is read: amdgpu updates it about this often, and
+# a mean over a 5 s step wants tens of samples; the reads cost microseconds.
+BUSY_EVERY = 0.1
+# nova-ctl answers from the compositor's loop at once; a wedged compositor
+# should not hang a measurement of it — the line then shows "-".
+CTL_TIMEOUT = 5
+
+
+def busy():
+    for card in sorted(os.listdir("/sys/class/drm")) if os.path.isdir("/sys/class/drm") else []:
+        try:
+            with open("/sys/class/drm/%s/device/gpu_busy_percent" % card) as f:
+                return int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def name(pid):
+    try:
+        with open("/proc/%s/comm" % pid) as f:
+            comm = f.read().strip()
+        with open("/proc/%s/cmdline" % pid, "rb") as f:
+            argv = f.read().split(b"\0")
+    except OSError:
+        return None
+    kind = next((a.decode(errors="replace")[7:] for a in argv if a.startswith(b"--type=")), None)
+    exe = os.path.basename(argv[0].decode(errors="replace")) if argv and argv[0] else comm
+    return "%s[%s]" % (exe, kind) if kind else exe
+
+
+def sample():
+    """{(pid, client id): {engine: ns}} and pid → name, for every DRM client."""
+    clients, names = {}, {}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        fdinfo = "/proc/%s/fdinfo" % pid
+        try:
+            fds = os.listdir(fdinfo)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                with open(os.path.join(fdinfo, fd)) as f:
+                    text = f.read()
+            except OSError:
+                continue
+            if "drm-client-id" not in text:
+                continue
+            fields = dict(l.split(":", 1) for l in text.splitlines() if ":" in l)
+            cid = fields.get("drm-client-id", "").strip()
+            engines = {}
+            for k, v in fields.items():
+                if k.startswith("drm-engine-") and not k.startswith("drm-engine-capacity"):
+                    try:
+                        engines[k[len("drm-engine-"):]] = int(v.split()[0])
+                    except (ValueError, IndexError):
+                        pass
+            # A client's fd may be dup'ed: one client id counts once.
+            clients[(pid, cid)] = engines
+            if pid not in names:
+                names[pid] = name(pid) or pid
+    return clients, names
+
+
+def ctl_profile(*args):
+    try:
+        out = subprocess.run(["nova-ctl", "profile", *args, "--json"], capture_output=True, text=True, timeout=CTL_TIMEOUT).stdout
+        return json.loads(out) if out.strip() else {}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--for", dest="total", type=float, default=30)
+    ap.add_argument("--every", type=float, default=5)
+    ap.add_argument("--top", type=int, default=8)
+    ap.add_argument("--profile", action="store_true")
+    a = ap.parse_args()
+    was_on = None
+    if a.profile:
+        was_on = ctl_profile().get("on", False)
+        ctl_profile("on")
+    totals, seconds = {}, 0.0
+    try:
+        prev, names = sample()
+        t_prev = time.monotonic()
+        end = t_prev + a.total
+        while time.monotonic() < end:
+            busies = []
+            until = time.monotonic() + a.every
+            while time.monotonic() < until:
+                b = busy()
+                if b is not None:
+                    busies.append(b)
+                time.sleep(BUSY_EVERY)
+            now, more = sample()
+            names.update(more)
+            t = time.monotonic()
+            dt = t - t_prev
+            per = {}
+            for key, engines in now.items():
+                old = prev.get(key, {})
+                for eng, ns in engines.items():
+                    d = ns - old.get(eng, ns if key not in prev else 0)
+                    if d > 0:
+                        per.setdefault((names.get(key[0], key[0]), key[0]), {}).setdefault(eng, 0)
+                        per[(names.get(key[0], key[0]), key[0])][eng] += d
+            prev, t_prev = now, t
+            seconds += dt
+            rows = sorted(per.items(), key=lambda kv: -sum(kv[1].values()))
+            line = "== %.1f s" % dt
+            if busies:
+                line += ", gpu_busy mean %.0f %% max %d %%" % (sum(busies) / len(busies), max(busies))
+            print(line)
+            for (n, pid), engines in rows[:a.top]:
+                ms = {e: ns / 1e6 / dt for e, ns in engines.items()}
+                print("  %-40s %7s  %s" % (n[:40], pid, ", ".join("%s %.2f ms/s" % (e, v) for e, v in sorted(ms.items(), key=lambda kv: -kv[1]) if v >= 0.01)))
+                tot = totals.setdefault(n, {})
+                for e, ns in engines.items():
+                    tot[e] = tot.get(e, 0) + ns
+            if a.profile:
+                print("  profile: %s" % (ctl_profile().get("last") or "-"))
+            sys.stdout.flush()
+        print("== total over %.1f s, GPU ms per second:" % seconds)
+        for n, engines in sorted(totals.items(), key=lambda kv: -sum(kv[1].values()))[:a.top]:
+            print("  %-40s %s" % (n[:40], ", ".join("%s %.2f" % (e, ns / 1e6 / seconds) for e, ns in sorted(engines.items(), key=lambda kv: -kv[1]))))
+    finally:
+        if a.profile and not was_on:
+            ctl_profile("off")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,7 @@
+# What whole rules of scripts/hygiene.d/ found in code they did not see before
+# #2616: a rule read a file up to its first #[cfg(test)] line, and a `use` or
+# `mod tests;` under one near the top hid the rest. `rule.py path n`: N failures
+# of that rule in that file stay known; the numbers only go down
+# (scripts/check-hygiene, past_debt).
+motion_clock.py crates/nova-settings-app/src/turn.rs 1
+wire_enums.py crates/nova-agent/src/dispatcher_settings/mod.rs 2

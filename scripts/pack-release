@@ -1,0 +1,75 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Pack the build in this checkout as a release anyone can install
+# (scripts/get-novaos, scripts/install-system --archive): CI does it on each
+# push to main, in Ubuntu 26.04 (scripts/ci-container), and publishes it as
+# the GitHub Release `latest-main`.
+#
+#   pack-release OUT_DIR
+#
+# The release is what scripts/install-base would install from this checkout
+# (it makes it, with --dry-run): scripts/, session/ and design/ from the
+# commit, every program of the workspace from target/release, RELEASE and
+# SHA256SUMS. Beside them goes `packages`: the Ubuntu packages whose
+# libraries the programs link, found with ldd and dpkg here, so the machine
+# it goes to installs the same. OUT_DIR gets
+#   novaos-<arch>.tar.gz          the folder novaos-<sha>/ with all of it
+#   novaos-<arch>.tar.gz.sha256   its sum, as sha256sum -c reads it
+#   install.sh                    scripts/get-novaos, the command that installs it
+# and the folder licenses/ (scripts/third-party-licenses) in the archive.
+# The checkout must be clean with HEAD at origin/main, as install-base wants.
+set -eu
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+[ $# -eq 1 ] || { sed -n '9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+mkdir -p "$1"
+OUT=$(cd "$1" && pwd)
+ARCH=$(uname -m)
+NAME="novaos-$ARCH.tar.gz"
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+"$ROOT/scripts/install-base" --dry-run "$work/base" "$ROOT" >/dev/null
+sha=$(sed -n 's/^sha=//p' "$work/base/current/RELEASE")
+rel="$work/novaos-$sha"
+mv "$(readlink -f "$work/base/current")" "$rel"
+# Where it was built says nothing on another machine.
+sed -i "s|^from=.*|from=ci|" "$rel/RELEASE"
+# NovaOS's licence and the notices of everything its programs carry inside:
+# the crates, and foot when its own build is in the release.
+vendor=
+[ ! -f "$rel/target/release/nova-foot" ] || vendor="--vendor vendor/foot"
+# shellcheck disable=SC2086 # one option and its folder, or nothing
+"$ROOT/scripts/third-party-licenses" "$rel/licenses" $vendor
+
+# The packages of the libraries every program links (the release's own aside).
+libs=$(for f in "$rel"/target/release/*; do
+    ldd "$f" 2>/dev/null | awk '/=> not found/ { print "MISSING " $1; next } /=> \// { print $3 } /^\t\// { print $1 }'
+done | sort -u)
+if printf '%s\n' "$libs" | grep -q '^MISSING'; then
+    printf 'pack-release: libraries not found:\n%s\n' "$(printf '%s\n' "$libs" | grep '^MISSING')" >&2
+    exit 1
+fi
+owners=
+for lib in $libs; do
+    case "$lib" in "$rel"/*) continue ;; esac
+    # usr-merge: dpkg may know the library under /usr or without it.
+    real=$(readlink -f "$lib")
+    pkg=
+    for p in "$lib" "$real" "/usr${lib#/usr}" "${lib#/usr}" "/usr${real#/usr}" "${real#/usr}"; do
+        pkg=$(dpkg -S "$p" 2>/dev/null | grep -v '^diversion ' | head -n 1 | cut -d: -f1) && [ -n "$pkg" ] && break
+    done
+    [ -n "$pkg" ] || { echo "pack-release: no package owns $lib" >&2; exit 1; }
+    owners="$owners
+$pkg"
+done
+{
+    echo "# The Ubuntu packages of the libraries NovaOS's programs link (scripts/pack-release)."
+    printf '%s\n' "$owners" | grep -v '^$' | sort -u
+} >"$rel/packages"
+
+tar -C "$work" --owner=0 --group=0 --numeric-owner -czf "$OUT/$NAME" "novaos-$sha"
+(cd "$OUT" && sha256sum "$NAME" >"$NAME.sha256")
+cp "$ROOT/scripts/get-novaos" "$OUT/install.sh"
+echo "$OUT/$NAME: NovaOS $sha, $(du -h "$OUT/$NAME" | cut -f1), $(($(wc -l <"$rel/packages") - 1)) packages of libraries"

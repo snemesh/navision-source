@@ -1,0 +1,69 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Build NovaOS's foot: foot 1.25.0 from vendor/foot with NovaOS's patch
+# (vendor/foot/NOVAOS-PATCH.md: a link under the pointer is underlined, a
+# click opens it). The terminal (scripts/nova-term) runs it; without it,
+# the system's foot.
+#
+#   scripts/build-foot            build into $CARGO_TARGET_DIR/foot (target/foot),
+#                                 the program as target/release/nova-foot
+#
+# scripts/promote runs it after cargo; scripts/install-base puts nova-foot
+# in the release beside NovaOS's own programs.
+# Needs meson, ninja and foot's libraries (Ubuntu):
+#   sudo apt install meson ninja-build libfcft-dev libpixman-1-dev \
+#       wayland-protocols libutf8proc-dev libfontconfig-dev \
+#       libxkbcommon-dev libwayland-dev libtllist-dev
+# Missing tools: says so and exits 0, so a build of the rest goes on and
+# the terminal stays on the system's foot.
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
+OUT="$TARGET/foot"
+
+for tool in meson ninja pkg-config; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "build-foot: $tool is not installed; the terminal stays on the system's foot" >&2
+        exit 0
+    fi
+done
+if ! pkg-config --exists fcft pixman-1 wayland-client xkbcommon fontconfig tllist wayland-protocols 2>/dev/null; then
+    echo "build-foot: foot's libraries are missing (see scripts/build-foot); the terminal stays on the system's foot" >&2
+    exit 0
+fi
+# foot 1.25 needs fcft 3.3 (Ubuntu 26.04); 24.04 has 3.1: its own foot then.
+if ! pkg-config --atleast-version=3.3 fcft; then
+    echo "build-foot: fcft $(pkg-config --modversion fcft) is older than foot 1.25 needs (3.3); the terminal stays on the system's foot" >&2
+    exit 0
+fi
+
+if [ ! -f "$OUT/build.ninja" ]; then
+    # No docs, terminfo or themes: the system's foot package has them, and
+    # NovaOS's colours come from session/foot.ini. Warnings are not errors,
+    # as in Debian's package: a newer glibc's const-correct memchr/strchr
+    # warns in foot 1.25.
+    # A setup cut off half way (a cancelled CI job) leaves a folder meson
+    # will not configure again: it goes, and meson's own words (on stdout)
+    # are shown when setup fails.
+    rm -rf "$OUT"
+    mkdir -p "$TARGET"
+    if ! meson setup "$OUT" "$ROOT/vendor/foot" --buildtype=release -Db_lto=true -Dwerror=false \
+        -Ddocs=disabled -Dterminfo=disabled -Dthemes=false -Dtests=false \
+        --wrap-mode=nodownload >"$TARGET/foot-setup.log" 2>&1; then
+        tail -40 "$TARGET/foot-setup.log" >&2
+        echo "build-foot: meson setup failed ($TARGET/foot-setup.log)" >&2
+        exit 1
+    fi
+fi
+# The compiler's chatter goes to a log, shown when the build fails.
+if ! ninja -C "$OUT" foot >"$OUT/build.log" 2>&1; then
+    tail -40 "$OUT/build.log" >&2
+    echo "build-foot: foot did not build ($OUT/build.log)" >&2
+    exit 1
+fi
+mkdir -p "$TARGET/release"
+install -m 755 "$OUT/foot" "$TARGET/release/nova-foot.new"
+mv -f "$TARGET/release/nova-foot.new" "$TARGET/release/nova-foot"
+echo "$TARGET/release/nova-foot"

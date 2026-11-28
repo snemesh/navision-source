@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check terminal tabs against a headless NovaOS of their own.
+
+1. Ctrl+Shift+T (⌘T in macOS mode) in a terminal opens a new one as a tab
+   of the same window: one window on the desktop, its tabs in the order
+   they came, the new one in the folder the first one's shell is in.
+2. Ctrl+Tab and Ctrl+Shift+Tab pick the next and the previous tab, round
+   the end.
+3. After NovaOS restarts (SIGTERM, as an update does) `nova-term --restore`
+   brings the terminals back as the same tabs of one window, in the same
+   order, the same tab shown.
+4. Closing the window's shown tab ends that tab's session only; the
+   others stay tabs of one window.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-keeper
+    scripts/check-terminal-tabs [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL and NOVA_KEEPER name them. Runtime, settings, state and terminal
+sessions live in folders of their own: the user's are never touched.
+Skips (77) without foot.
+"""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+KEEPER = os.environ.get("NOVA_KEEPER") or os.path.join(TARGET, "release", "nova-keeper")
+NOVA_TERM = os.path.join(ROOT, "scripts", "nova-term")
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-terminal-tabs-")
+os.makedirs(OUT, exist_ok=True)
+# The layout snapshot is written this long after the last change
+# (`session/layout_snapshot`, SETTLE), and once more on SIGTERM.
+SETTLE = 1.5
+# Evdev codes.
+CTRL, SHIFT, T, TAB = 29, 42, 20, 15
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def until(fn, secs=15):
+    end = time.time() + secs
+    while time.time() < end:
+        v = fn()
+        if v:
+            return v
+        time.sleep(0.1)  # between polls; `secs` is the real limit
+    return None
+
+
+class Desk:
+    """A headless NovaOS on its own runtime folder, settings and state."""
+
+    def __init__(self, env, n):
+        self.runtime = env["XDG_RUNTIME_DIR"]
+        socket = "wayland-tabs"
+        env = dict(env, NOVA_WAYLAND_SOCKET=socket)
+        self.env = dict(env, WAYLAND_DISPLAY=socket, NOVA_COMP_SOCKET=os.path.join(self.runtime, "nova", "comp-%s.sock" % socket))
+        self.log = open(os.path.join(OUT, "nova-comp-%d.log" % n), "w")
+        argv = [COMP, "--backend", "headless", "--size", "1600x1000", "--scale", "1", "--layout-snapshot", "--terminal", NOVA_TERM]
+        self.comp = subprocess.Popen(argv, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        if not until(lambda: self.ctl("version").returncode == 0 or self.comp.poll() is not None, 20) or self.comp.poll() is not None:
+            raise SystemExit("NovaOS did not start, see %s" % self.log.name)
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *map(str, args)], env=self.env, capture_output=True, text=True)
+
+    def json(self, what):
+        try:
+            return json.loads(self.ctl(what, "--json").stdout)
+        except json.JSONDecodeError:
+            return None
+
+    def terminals(self):
+        """Session → window, of the terminals NovaOS shows."""
+        return {w["app_id"][len("nova-term-"):]: w for w in self.json("windows") or [] if w["app_id"].startswith("nova-term-")}
+
+    def stacked(self):
+        """The windows on a workspace's stack: of each window with tabs, the shown one."""
+        return {i for ws in self.json("workspaces") or [] for i in ws["windows"]}
+
+    def keys(self, *codes):
+        self.ctl("keyboard", *codes)
+
+    def term(self, *args, cwd=None):
+        # nova-term starts the shell in $PWD.
+        env = dict(self.env, PWD=cwd) if cwd else self.env
+        return subprocess.Popen([NOVA_TERM, *args], env=env, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+    def stop(self):
+        self.comp.send_signal(signal.SIGTERM)
+        try:
+            # nova-comp writes its layout snapshot on SIGTERM and exits; one
+            # still running after this is hung and killed, so the run ends.
+            self.comp.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self.comp.kill()
+            self.comp.wait()
+
+
+def keeper(env, *args):
+    return subprocess.run([KEEPER, *map(str, args)], env=env, capture_output=True, text=True)
+
+
+def sessions(env):
+    """id → whether a terminal shows it, for the living sessions."""
+    out = {}
+    for line in keeper(env, "list").stdout.splitlines():
+        parts = line.split("\t")
+        out[parts[0]] = len(parts) > 1 and parts[1] == "shown"
+    return out
+
+
+def group(desk):
+    """The sessions of the one window with tabs, in tab order, and the shown one's."""
+    terms = desk.terminals()
+    by_id = {w["id"]: s for s, w in terms.items()}
+    tabbed = next((w for w in terms.values() if len(w.get("tabs", [])) > 1), None)
+    if not tabbed:
+        return [], None
+    order = [by_id.get(i) for i in tabbed["tabs"]]
+    shown = [by_id[i] for i in tabbed["tabs"] if i in desk.stacked() and i in by_id]
+    return order, shown[0] if len(shown) == 1 else None
+
+
+def new_tab(desk, of, want):
+    """Ctrl+Shift+T in session `of`'s window; the group once it has `want`
+    tabs and shows the new one (it waits behind until its terminal drew)."""
+    desk.ctl("focus", desk.terminals()[of]["id"])
+    time.sleep(0.3)
+    desk.keys("+%d" % CTRL, "+%d" % SHIFT, T, "-%d" % SHIFT, "-%d" % CTRL)
+    done = lambda g: g if len(g[0]) == want and None not in g[0] and g[1] == g[0][-1] else None
+    return until(lambda: done(group(desk))) or group(desk)
+
+
+def scenario(env, work):
+    print("New tabs:")
+    desk = Desk(env, 1)
+    try:
+        desk.term(cwd=work)
+        first = until(lambda: next(iter(desk.terminals()), None))
+        check(first is not None, "nova-term opens a window")
+        if not first:
+            return
+        order, shown = new_tab(desk, first, 2)
+        check(len(order) == 2 and order[0] == first and shown == order[1], "Ctrl+Shift+T: a second tab, shown: %s, %s" % (order, shown))
+        if len(order) < 2:
+            return
+        second = order[1]
+        folder = (keeper(env, "shell", second).stdout.split("\t") or [""])[0].strip()
+        check(os.path.realpath(folder) == os.path.realpath(work), "the new tab is in the first one's folder: %r" % folder)
+        order, shown = new_tab(desk, second, 3)
+        check(len(order) == 3 and shown == order[2], "a third tab, after the others: %s, %s" % (order, shown))
+        if len(order) < 3:
+            return
+        tabs = order
+        stacked = desk.stacked()
+        check(sum(desk.terminals()[s]["id"] in stacked for s in tabs) == 1, "one window on the desktop for the three")
+        desk.ctl("screenshot", os.path.join(OUT, "three-tabs.png"))
+
+        print("Picking tabs:")
+        desk.keys("+%d" % CTRL, TAB, "-%d" % CTRL)
+        check(until(lambda: group(desk)[1] == tabs[0], 5), "Ctrl+Tab past the last: the first")
+        desk.keys("+%d" % CTRL, "+%d" % SHIFT, TAB, "-%d" % SHIFT, "-%d" % CTRL)
+        check(until(lambda: group(desk)[1] == tabs[2], 5), "Ctrl+Shift+Tab before the first: the last")
+        desk.keys("+%d" % CTRL, "+%d" % SHIFT, TAB, "-%d" % SHIFT, "-%d" % CTRL)
+        check(until(lambda: group(desk)[1] == tabs[1], 5), "Ctrl+Shift+Tab: the middle one: %s" % (group(desk),))
+
+        print("After NovaOS restarts:")
+        time.sleep(SETTLE)
+        desk.stop()
+        check(until(lambda: all(not v for k, v in sessions(env).items() if k in tabs) and set(tabs) <= set(sessions(env)), 10), "the sessions are kept: %s" % sessions(env))
+        desk = Desk(env, 2)
+        desk.term("--restore")
+        back = until(lambda: (lambda g: g if len(g[0]) == 3 and g[1] else None)(group(desk)), 20) or group(desk)
+        check(back[0] == tabs, "the same tabs of one window, in order: %s" % (back[0],))
+        check(back[1] == tabs[1], "the same tab shown: %s" % back[1])
+        check(len(desk.terminals()) == 3 and sum(w["id"] in desk.stacked() for w in desk.terminals().values()) == 1, "one window on the desktop: %s" % sorted(desk.terminals()))
+        time.sleep(0.5)
+        desk.ctl("screenshot", os.path.join(OUT, "restored.png"))
+
+        print("Closing a tab:")
+        desk.ctl("close", desk.terminals()[tabs[1]]["id"])
+        check(until(lambda: tabs[1] not in sessions(env), 10), "its session ends")
+        rest = until(lambda: (lambda g: g if g[0] == [tabs[0], tabs[2]] and g[1] else None)(group(desk)), 10) or group(desk)
+        check(rest[0] == [tabs[0], tabs[2]] and rest[1] is not None, "the others stay tabs of one window: %s" % (rest,))
+        check(all(s in sessions(env) for s in (tabs[0], tabs[2])), "with their sessions")
+    finally:
+        desk.stop()
+
+
+def main():
+    if not shutil.which("foot"):
+        print("SKIP: foot is not installed")
+        sys.exit(77)
+    for path in (COMP, CTL, KEEPER):
+        if not os.path.exists(path):
+            raise SystemExit("%s is not built: cargo build --release -p nova-comp -p nova-ctl -p nova-keeper" % path)
+    home = tempfile.mkdtemp(prefix="check-terminal-tabs-home-")
+    runtime = tempfile.mkdtemp(prefix="ctt-", dir="/tmp")
+    os.chmod(runtime, 0o700)
+    work = os.path.join(home, "work folder")
+    for d in (os.path.join(home, "config", "nova"), os.path.join(home, "state"), work, os.path.join(runtime, "keep")):
+        os.makedirs(d, mode=0o700)
+    with open(os.path.join(home, "config", "nova", "settings.json"), "w") as f:
+        json.dump({"motion": False}, f)
+    # Started from a terminal in a NovaOS session, the environment names that
+    # session (its sockets, seat, held socket, terminal): none of it may
+    # reach the NovaOS of this check. Only the renderer's choice passes.
+    env = {k: v for k, v in os.environ.items()
+           if not (k.startswith("NOVA_") and k != "NOVA_SOFTWARE_RENDER") and k not in ("WAYLAND_DISPLAY", "DISPLAY", "SEATD_SOCK", "GTK_MODULES")}
+    env.update(XDG_RUNTIME_DIR=runtime, HOME=home, XDG_CONFIG_HOME=os.path.join(home, "config"), XDG_STATE_HOME=os.path.join(home, "state"),
+               NOVA_KEEPER=KEEPER, NOVA_KEEP_DIR=os.path.join(runtime, "keep"), PATH=os.path.dirname(KEEPER) + os.pathsep + os.environ.get("PATH", ""))
+    try:
+        scenario(env, work)
+    finally:
+        for session in sessions(env):
+            keeper(env, "kill", session)
+        shutil.rmtree(home, ignore_errors=True)
+        shutil.rmtree(runtime, ignore_errors=True)
+    print("\n%s (logs and frames in %s)" % ("FAILED: %d" % len(failures) if failures else "all ok", OUT))
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()

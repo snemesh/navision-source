@@ -1,0 +1,14 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# The chooser of xdg-desktop-portal-wlr (chooser_type=simple; nova-session
+# sets it up): NovaOS's own picker asks which monitor or window to share and
+# this prints «Monitor: NAME» or «Window: ID». Nothing when the user cancels:
+# the portal takes that as declined.
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+for ctl in "$ROOT/target/release/nova-ctl" "${NOVA_SAFE_DIR:-$HOME/.local/lib/nova/safe}/nova-ctl"; do
+    if [ -x "$ctl" ]; then
+        exec "$ctl" pick --portal
+    fi
+done
+exec nova-ctl pick --portal

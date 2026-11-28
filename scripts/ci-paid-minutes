@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Minutes of GitHub's own (paid) runners that the repository's jobs took.
+
+Every job of NovaOS runs on its own runners (docs/CI-VM.md, docs/CI-MAC.md);
+a job on GitHub's machines is a variable switched back, a new workflow with
+`runs-on: ubuntu-…`, or a runner that was off. Each costs money, and in
+November 2026 they spent the account's Actions budget unnoticed. This reads
+the jobs of a day and says which ran on GitHub's machines.
+
+    scripts/ci-paid-minutes [--day YYYY-MM-DD] [--alert]
+
+--day is a UTC day (default yesterday). The report goes to stdout (Markdown).
+--alert, when GitHub's machines took any minute or the day's bill for
+Actions is over DAY_ALERT_USD: a comment on the month's
+issue «Платные минуты GitHub Actions: YYYY-MM» (labels `bug`, `ci-cost`),
+made when missing, and the event to Помощник (`nova-ctl agent event issues`)
+where nova-ctl is installed. An issue the workflow token makes starts no
+workflow, so events.yml would not hand it over.
+
+GH_TOKEN with actions:read (and issues:write for --alert) is enough for the
+jobs. The money (the day's and the month's, by SKU) comes only from GitHub's
+billing API, which needs a token with the `user` scope (classic) or «Plan:
+read» (fine-grained): BILLING_TOKEN, else gh's own login on the machine
+(the build server's has `user` since 2026-11-13). Without one the report says so
+and prices the minutes by the list (no free minutes counted).
+"""
+
+import argparse
+import concurrent.futures
+import datetime as dt
+import glob
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+REPO = os.environ.get("GITHUB_REPOSITORY", "")
+OWNER = REPO.split("/")[0]
+# GitHub's list price per minute, USD (2026): what the November bill showed
+# for macOS (1472 min, 91 $), and Linux's 2-core and Windows' runners.
+PRICE = {"macOS": 0.062, "Linux": 0.006, "Windows": 0.010}
+# A run created this many days before the day still may have jobs that ended
+# on it (a queue of hours, a re-run): its jobs are read too.
+LOOKBACK_DAYS = 3
+LABELS = ["bug", "ci-cost"]
+# The day's bill for Actions above this says so even with no job on GitHub's
+# machines (storage, a job this script missed): cents of storage left over
+# are not worth an issue, a dollar is.
+DAY_ALERT_USD = 0.10
+TRIES = 4
+# Reads of the jobs at a time: ~300 runs a day, one request each.
+READERS = 6
+WORKFLOWS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".github", "workflows")
+
+
+def gh(args, token=None, data=None):
+    env = dict(os.environ)
+    if token:
+        env["GH_TOKEN"] = token
+    # GitHub answers a read in hundreds now and then with a 502/503: a few
+    # tries, seconds apart, before the day's report gives up.
+    for attempt in range(TRIES):
+        out = subprocess.run(["gh", "api", *args], env=env, input=data, capture_output=True, text=True)
+        if out.returncode == 0:
+            return out.stdout
+        if "HTTP 5" not in out.stderr or attempt == TRIES - 1:
+            break
+        time.sleep(5 * (attempt + 1))
+    raise RuntimeError("gh api %s: %s" % (" ".join(args), out.stderr.strip()))
+
+
+def pages(path, key):
+    """Every item of a paginated list (gh --paginate gives one JSON per page)."""
+    out = gh(["--paginate", path, "--jq", ".%s[]" % key])
+    return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+
+def when(s):
+    return dt.datetime.fromisoformat(s.replace("Z", "+00:00")) if s else None
+
+
+def os_of(labels):
+    names = " ".join(labels).lower()
+    if "macos" in names:
+        return "macOS"
+    if "windows" in names:
+        return "Windows"
+    return "Linux"
+
+
+def hosted(job):
+    """A job GitHub's machine ran (and billed): its runner group is GitHub's."""
+    return job.get("runner_group_name") == "GitHub Actions" or (job.get("runner_name") or "").startswith("GitHub Actions")
+
+
+def pinned_workflows():
+    """Names of the workflows whose every job names a self-hosted runner outright
+    (`runs-on: [self-hosted, …]`, no variable): GitHub's machines never take
+    them, and their runs (the train's, the events') are most of a day's."""
+    pinned = set()
+    for path in glob.glob(os.path.join(WORKFLOWS, "*.yml")):
+        name, ons = None, []
+        for line in open(path, encoding="utf-8"):
+            if line.startswith("name:"):
+                name = line.split(":", 1)[1].strip().strip('"')
+            elif line.strip().startswith("runs-on:"):
+                ons.append(line.split(":", 1)[1].strip())
+        if name and ons and all(o.startswith("[self-hosted") for o in ons):
+            pinned.add(name)
+    return pinned
+
+
+def jobs_of(run):
+    return run, pages("repos/%s/actions/runs/%d/jobs?per_page=100&filter=all" % (REPO, run["id"]), "jobs")
+
+
+def paid_jobs(day):
+    start = dt.datetime.combine(day, dt.time(), dt.timezone.utc)
+    end = start + dt.timedelta(days=1)
+    first = (day - dt.timedelta(days=LOOKBACK_DAYS)).isoformat()
+    runs = pages("repos/%s/actions/runs?per_page=100&created=%s..%s" % (REPO, first, day.isoformat()), "workflow_runs")
+    pinned = pinned_workflows()
+    runs = [r for r in runs if when(r["updated_at"]) >= start and r["conclusion"] != "skipped" and r["name"] not in pinned]
+    found = []
+    with concurrent.futures.ThreadPoolExecutor(READERS) as pool:
+        read = list(pool.map(jobs_of, runs))
+    for run, jobs in read:
+        for job in jobs:
+            a, b = when(job.get("started_at")), when(job.get("completed_at"))
+            if not hosted(job) or not a or not b or not start <= b < end:
+                continue
+            # GitHub bills every job up to the next whole minute.
+            minutes = max(1, math.ceil((b - a).total_seconds() / 60))
+            found.append({"workflow": run["name"], "job": job["name"], "os": os_of(job.get("labels") or []),
+                          "minutes": minutes, "url": job["html_url"], "event": run["event"]})
+    return found
+
+
+def billing_token():
+    """BILLING_TOKEN, else the token of gh's own login on this machine (on
+    the build server: `gh auth refresh -s user`, 2026-11-13), which the workflow's
+    GH_TOKEN would hide from `gh auth token`. Not a repository secret: a
+    token that may read the account would reach every pull request's workflow."""
+    token = os.environ.get("BILLING_TOKEN")
+    if token:
+        return token
+    env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+    out = subprocess.run(["gh", "auth", "token"], env=env, capture_output=True, text=True)
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def billed_month(day):
+    """Net USD of Actions in the month so far by SKU, or None without a token
+    that may read the account's bill."""
+    token = billing_token()
+    if not token:
+        return None
+    out = gh(["users/%s/settings/billing/usage?year=%d&month=%d" % (OWNER, day.year, day.month)], token=token)
+    items = json.loads(out).get("usageItems") or []
+    by_sku, today = {}, 0.0
+    for i in items:
+        if (i.get("product") or "").lower() == "actions":
+            if (i.get("date") or "").startswith(day.isoformat()):
+                today += i.get("netAmount") or 0
+            q, n = by_sku.get(i.get("sku") or "?", (0, 0))
+            by_sku[i.get("sku") or "?"] = (q + (i.get("quantity") or 0), n + (i.get("netAmount") or 0))
+    return by_sku, today
+
+
+def report(day, jobs, money):
+    lines = ["### Платные минуты GitHub Actions за %s" % day.isoformat(), ""]
+    if not jobs:
+        lines.append("Машины GitHub не взяли ни одной job: всё шло на своих раннерах.")
+    else:
+        by_os = {}
+        for j in jobs:
+            by_os[j["os"]] = by_os.get(j["os"], 0) + j["minutes"]
+        cost = sum(PRICE[o] * m for o, m in by_os.items())
+        lines.append("| Машина | Минут | Оценка, $ |")
+        lines.append("|---|---:|---:|")
+        for o, m in sorted(by_os.items()):
+            lines.append("| %s | %d | %.2f |" % (o, m, PRICE[o] * m))
+        lines += ["", "Оценка по прейскуранту, без бесплатных минут: **%.2f $**." % cost, "",
+                  "| Workflow | Job | Событие | Машина | Минут |", "|---|---|---|---|---:|"]
+        for j in sorted(jobs, key=lambda j: -j["minutes"])[:30]:
+            lines.append("| %s | [%s](%s) | %s | %s | %d |" % (j["workflow"], j["job"], j["url"], j["event"], j["os"], j["minutes"]))
+        lines += ["", "Почему на GitHub: переменная `CI_RUNS_ON`/`CI_RUNS_ON_HEADLESS`/`MAC_RUNS_ON` "
+                  "(`gh variable list`), `runs-on` без своего раннера или раннер был выключен "
+                  "(docs/CI-VM.md, docs/CI-MAC.md)."]
+    lines.append("")
+    if money is None:
+        lines.append("Счёт за месяц не прочитан: нужен токен со scope `user` (или fine-grained «Plan: read»): "
+                     "`gh auth refresh -s user` на сервере сборки.")
+    else:
+        by_sku, today = money
+        lines += ["По счёту GitHub на Actions за %s: **%.2f $**, за %s: **%.2f $**."
+                  % (day.isoformat(), today, day.strftime("%Y-%m"), sum(n for _, n in by_sku.values())),
+                  "", "| Статья | Количество | $ |", "|---|---:|---:|"]
+        lines += ["| %s | %.0f | %.2f |" % (sku, q, n) for sku, (q, n) in sorted(by_sku.items())]
+    return "\n".join(lines) + "\n"
+
+
+def alert(day, text):
+    month = day.strftime("%Y-%m")
+    title = "Платные минуты GitHub Actions: %s" % month
+    found = json.loads(gh(["-X", "GET", "search/issues", "-f",
+                           'q=repo:%s is:issue is:open in:title "%s"' % (REPO, title)]))["items"]
+    found = [i for i in found if i["title"] == title]
+    if found:
+        issue = found[0]
+        gh(["repos/%s/issues/%d/comments" % (REPO, issue["number"]), "-F", "body=@-"], data=text)
+        action = "labeled"
+    else:
+        body = ("Job на машинах GitHub платные, а все workflow NovaOS идут на своих раннерах "
+                "(docs/CI-VM.md, docs/CI-MAC.md). Этот issue держит `scripts/ci-paid-minutes` "
+                "(`.github/workflows/paid-minutes.yml`): раз в сутки комментарий, если GitHub "
+                "взял хоть минуту. Закрыть, когда причина убрана.\n\n" + text)
+        issue = json.loads(gh(["repos/%s/issues" % REPO, "-f", "title=" + title, "-F", "body=@-",
+                               *sum([["-f", "labels[]=" + label] for label in LABELS], [])], data=body))
+        action = "opened"
+    print("issue: %s" % issue["html_url"])
+    tell(issue, action, text)
+
+
+def tell(issue, action, text):
+    """The event to Помощник, as events.yml would hand GitHub's (docs/system-brain/own-llm.md)."""
+    ctl = "/usr/lib/novaos/current/target/release/nova-ctl"
+    if not os.access(ctl, os.X_OK):
+        return
+    issue = dict(issue, body=text)
+    payload = {"action": action, "issue": issue, "repository": {"full_name": REPO}}
+    if action == "labeled":
+        payload["label"] = {"name": "ci-cost"}
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(payload, f)
+    try:
+        if subprocess.run([ctl, "agent", "event", "issues", f.name]).returncode != 0:
+            print("::warning title=Помощник не получил событие::nova-ctl agent event issues failed")
+    finally:
+        os.unlink(f.name)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--day", type=dt.date.fromisoformat,
+                   default=dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=1))
+    p.add_argument("--alert", action="store_true")
+    a = p.parse_args()
+    jobs = paid_jobs(a.day)
+    try:
+        money = billed_month(a.day)
+    except RuntimeError as e:
+        print("::warning title=Счёт GitHub не прочитан::%s" % e, file=sys.stderr)
+        money = None
+    text = report(a.day, jobs, money)
+    sys.stdout.write(text)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a") as f:
+            f.write(text)
+    if a.alert and (jobs or (money is not None and money[1] > DAY_ALERT_USD)):
+        alert(a.day, text)
+
+
+if __name__ == "__main__":
+    main()

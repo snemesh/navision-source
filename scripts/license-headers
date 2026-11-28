@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Puts the licence header on every source file of ours, and checks that none
+lacks it. NovaOS is FSL-1.1-ALv2 (decided 25.11; LICENSE, the licence fields
+of Cargo.toml and the README are another work's, not this script's).
+
+  scripts/license-headers           add the header where it is missing (and
+                                    replace an old one of ours)
+  scripts/license-headers --check   write nothing; exit 1 and name every file
+                                    without the header
+  scripts/license-headers --skipped print every candidate left out, and why
+
+The header is two comment lines in the file's own syntax, after the lines that
+must stay first (a `#!` shebang, an `<?xml` prolog, a `<!doctype`), before the
+rest of the file: `//` for .rs, .wgsl and .js; `#` for .py, .sh and extension-
+less scripts with a python or shell shebang; `<!-- … -->` for .html.
+
+Left out: what scripts/license-headers-skip names (vendor/, target/, a file the
+build writes), a generated file (a `@generated`, `Code generated` or `DO NOT
+EDIT` marker in its first lines), a binary or a non-UTF-8 file, and a file that
+carries another licence or copyright: it stays as it is and is named. A file
+with our header already is not touched, so a second run changes nothing.
+Line endings, the BOM, the file mode and the rest of the text stay as they are.
+
+Reads `git ls-files`: a file must be committed (or added) to be looked at.
+"""
+
+import fnmatch
+import os
+import re
+import subprocess
+import sys
+
+# The licence and whose copyright it is: one constant each, here and nowhere
+# else. scripts/hygiene.d/license_headers.py reads them from this script.
+LICENSE_ID = "FSL-1.1-ALv2"
+HOLDER = "Sergey Nemesh <snemesh@gmail.com>"
+YEAR = "2026"
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+SKIP_LIST = os.path.join(ROOT, "scripts", "license-headers-skip")
+
+SLASH, HASH, HTML = "slash", "hash", "html"
+# Our source files by extension, with the comment syntax of each.
+BY_EXT = {".rs": SLASH, ".wgsl": SLASH, ".js": SLASH, ".py": HASH, ".sh": HASH, ".html": HTML}
+# A file without an extension is a script when its shebang runs one of these.
+SHEBANG = re.compile(r"^#!.*\b(python3?|sh|bash)\b")
+# Lines that stay in front of the header, in this order (at most one of each).
+FIRST = {
+    SLASH: [r"#!(?!\[)"],
+    HASH: [r"#!", r"#.*coding[:=]"],
+    HTML: [r"<\?xml", r"(?i)<!doctype"],
+}
+# A generated file says so in its first lines.
+GENERATED = re.compile(r"@generated|Code generated|DO NOT EDIT")
+GENERATED_LINES = 3
+# How far past the first lines a licence or copyright of another is looked for.
+WINDOW = 12
+# A line that is a licence or copyright line (ours or another's).
+MARK = re.compile(r"^(//|#|<!--)\s?(SPDX-License-Identifier:|Copyright\b)")
+# A line of ours: the SPDX line or the copyright line, with any identifier
+# or year (an old one is replaced).
+OURS = re.compile(
+    r"^(//|#|<!--)\s?(SPDX-License-Identifier: \S+|Copyright \(c\) \d{4} " + re.escape(HOLDER) + r")( -->)?\s*$"
+)
+
+# What the script does with a file.
+ADD, UPDATE, OK, FOREIGN, SKIP = "add", "update", "ok", "foreign", "skip"
+
+
+def header(style):
+    """The two lines of the header in the comment syntax of `style`."""
+    spdx = f"SPDX-License-Identifier: {LICENSE_ID}"
+    copy = f"Copyright (c) {YEAR} {HOLDER}"
+    if style == HTML:
+        return [f"<!-- {spdx} -->", f"<!-- {copy} -->"]
+    lead = "//" if style == SLASH else "#"
+    return [f"{lead} {spdx}", f"{lead} {copy}"]
+
+
+def style_for(path, first_line):
+    """The comment syntax of a file of ours, or None when it is not one of them."""
+    ext = os.path.splitext(path)[1]
+    if ext in BY_EXT:
+        return BY_EXT[ext]
+    if ext == "" and SHEBANG.match(first_line):
+        return HASH
+    return None
+
+
+def skip_rules(root):
+    """[(pattern, why)] from scripts/license-headers-skip: `pattern  # why` a line."""
+    try:
+        with open(os.path.join(root, "scripts", "license-headers-skip"), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    rules = []
+    for line in lines:
+        pattern, _, why = line.partition("#")
+        pattern = pattern.strip()
+        if pattern:
+            rules.append((pattern, why.strip()))
+    return rules
+
+
+def skip_reason(path, rules):
+    for pattern, why in rules:
+        if fnmatch.fnmatchcase(path, pattern) or (pattern.endswith("/") and path.startswith(pattern)):
+            return f"список исключений ({pattern}){': ' + why if why else ''}"
+    return None
+
+
+def plan(path, data, style):
+    """(status, why, new bytes or None) for one file of ours: `data` is its content."""
+    if b"\0" in data[:8000]:
+        return SKIP, "двоичный файл", None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return SKIP, "не UTF-8", None
+    bom = ""
+    if text.startswith("﻿"):
+        bom, text = "﻿", text[1:]
+    if not text:
+        return SKIP, "пустой файл", None
+    raw = text.split("\n")
+    if any(GENERATED.search(line) for line in raw[:GENERATED_LINES]):
+        return SKIP, "сгенерированный файл (маркер в первых строках)", None
+    # Lines keep their CR when the file is CRLF; the header gets the same ending.
+    end = "\r" if raw[0].endswith("\r") else ""
+    cmp = [line.rstrip("\r") for line in raw]
+
+    keep = 0
+    for pattern in FIRST[style]:
+        if keep < len(cmp) and re.match(pattern, cmp[keep]):
+            keep += 1
+    want = header(style)
+    window = cmp[keep:keep + WINDOW]
+    marks = [i for i, line in enumerate(window) if MARK.match(line)]
+
+    if not marks:
+        lines = raw[:keep] + [h + end for h in want] + raw[keep:]
+        status, why = ADD, "нет заголовка"
+    elif marks == [0, 1] and window[0] == want[0] and window[1] == want[1]:
+        return OK, "", None
+    elif all(OURS.match(window[i]) for i in marks):
+        drop = {keep + i for i in marks}
+        kept = [line for j, line in enumerate(raw) if j not in drop]
+        lines = kept[:keep] + [h + end for h in want] + kept[keep:]
+        status, why = UPDATE, "старый заголовок — заменить на текущий"
+    else:
+        return FOREIGN, "чужая лицензия или копирайт — оставлен как есть", None
+    return status, why, (bom + "\n".join(lines)).encode("utf-8")
+
+
+def tracked(root):
+    out = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True).stdout
+    return [p for p in out.decode("utf-8").split("\0") if p]
+
+
+def scan(root, paths=None):
+    """[(path, status, why, new bytes)] for the files of ours among `paths`
+    (default: git ls-files). Writes nothing."""
+    rules = skip_rules(root)
+    results = []
+    for path in paths if paths is not None else tracked(root):
+        full = os.path.join(root, path)
+        if os.path.islink(full) or not os.path.isfile(full):
+            continue
+        ext = os.path.splitext(path)[1]
+        if ext in BY_EXT:
+            style = BY_EXT[ext]
+        elif ext == "":
+            with open(full, "rb") as f:
+                first = f.readline(300).decode("utf-8", "replace").rstrip("\r\n")
+            style = style_for(path, first)
+            if style is None:
+                continue
+        else:
+            continue
+        why = skip_reason(path, rules)
+        if why:
+            results.append((path, SKIP, why, None))
+            continue
+        with open(full, "rb") as f:
+            data = f.read()
+        status, why, new = plan(path, data, style)
+        results.append((path, status, why, new))
+    return results
+
+
+def check_messages(root, paths=None):
+    """Failures for scripts/check-hygiene: the files without our header or with an old one."""
+    bad = []
+    for path, status, why, _ in scan(root, paths):
+        if status == ADD:
+            bad.append(f"{path}: нет заголовка лицензии ({LICENSE_ID}) — запустите scripts/license-headers")
+        elif status == UPDATE:
+            bad.append(f"{path}: заголовок лицензии устарел — запустите scripts/license-headers")
+    return bad
+
+
+def main(argv, root=ROOT):
+    results = scan(root)
+    if "--skipped" in argv:
+        for path, status, why, _ in results:
+            if status in (SKIP, FOREIGN):
+                print(f"{path}: {why}")
+        return 0
+    if "--check" in argv:
+        bad = [(path, status) for path, status, _, _ in results if status in (ADD, UPDATE)]
+        for path, status in bad:
+            print(f"{path}: {'нет заголовка' if status == ADD else 'заголовок устарел'} (scripts/license-headers)")
+        if bad:
+            print(f"license-headers: {len(bad)} файлов без заголовка {LICENSE_ID}", file=sys.stderr)
+            return 1
+        return 0
+    counts = {ADD: 0, UPDATE: 0, OK: 0, FOREIGN: 0, SKIP: 0}
+    for path, status, why, new in results:
+        counts[status] += 1
+        if status in (ADD, UPDATE):
+            with open(os.path.join(root, path), "wb") as f:
+                f.write(new)
+        elif status == FOREIGN:
+            print(f"оставлен чужой заголовок: {path}")
+    print(f"license-headers: добавлено {counts[ADD]}, заменено {counts[UPDATE]}, уже есть {counts[OK]}, "
+          f"чужой заголовок {counts[FOREIGN]}, пропущено {counts[SKIP]} (--skipped — почему)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

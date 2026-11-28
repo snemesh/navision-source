@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check screen recordings of the control socket (`record`,
+`stop_recording`; `crates/nova-comp/src/screen/record/`) against headless NovaOS.
+
+Each run starts its own `nova-comp --backend headless` on a socket of its
+own (the desktop on the monitor is never touched). With a still wallpaper:
+
+- a recording on a connection of its own: the first frame at once, none
+  while nothing changes, frames while a window moves and the virtual
+  pointer goes around, at most `fps_max` a second, none again once all is
+  still; frames while the agent's hands move the pointer (with the halo)
+  and none once the halo is gone; `stop_recording` answers with the
+  summary once the frames are written: the frames are in the folder,
+  times increase, the first is whole and the others mostly small parts;
+- a recording whose connection closes ends by itself (its summary is
+  written);
+- `nova-ctl record start` (detached: it outlives nova-ctl) and `nova-ctl
+  record stop`, which also makes player.html and session.apng: the APNG
+  has every frame.
+
+With star dust and drifting waves on, a wallpaper that changes by itself
+makes no frames, and a window that moves still does.
+
+    cargo build --release -p nova-comp -p nova-ctl
+    scripts/check-record [OUT_DIR]
+
+Recordings and the logs stay in OUT_DIR (a temporary directory by default).
+The binaries come from $CARGO_TARGET_DIR (else target/). Needs a GPU render
+node and foot.
+"""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="record-")
+os.makedirs(OUT, exist_ok=True)
+# The compositor of the run under way ([`run`]).
+SOCKET = None
+ENV = None
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Conn:
+    """A control socket connection kept open: a recording lives with it."""
+
+    def __init__(self):
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.settimeout(60)
+        self.s.connect(os.path.join(RUNTIME, "nova", "comp-%s.sock" % SOCKET))
+        self.buf = b""
+
+    def ask(self, req):
+        self.s.sendall((json.dumps(req) + "\n").encode())
+        while b"\n" not in self.buf:
+            chunk = self.s.recv(1 << 20)
+            if not chunk:
+                raise SystemExit("the compositor closed the connection")
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(line)
+
+    def close(self):
+        self.s.close()
+
+
+def ctl(*args):
+    p = subprocess.run([CTL, *args], env=ENV, capture_output=True, text=True, timeout=90)
+    return p.returncode, (p.stdout + p.stderr).strip()
+
+
+def frames(path):
+    """The entries of a frames folder's index."""
+    try:
+        with open(os.path.join(path, "frames.jsonl")) as f:
+            return [json.loads(line) for line in f if line.strip()]
+    except FileNotFoundError:
+        return []
+
+
+def apng_frames(path):
+    """acTL's frame count and the number of fcTL chunks of an APNG."""
+    data = open(path, "rb").read()
+    pos, actl, fctl = 8, None, 0
+    while pos < len(data):
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        kind = data[pos + 4:pos + 8]
+        if kind == b"acTL":
+            actl = int.from_bytes(data[pos + 8:pos + 12], "big")
+        elif kind == b"fcTL":
+            fctl += 1
+        pos += 12 + length
+    return actl, fctl
+
+
+def entries_are_sound(name, es, size):
+    check(len(es) > 0 and es[0].get("key") is True, "%s: the first frame is whole" % name)
+    check(all(b["t"] > a["t"] for a, b in zip(es, es[1:])), "%s: times increase (%s)" % (name, [e["t"] for e in es][:12]))
+    w, h = size
+    inside = all(e["x"] + e["w"] <= w and e["y"] + e["h"] <= h for e in es)
+    check(inside, "%s: every part lies within the %dx%d picture" % (name, w, h))
+    parts = [e for e in es if not e.get("key")]
+    small = [e for e in parts if e["w"] * e["h"] < w * h // 2]
+    check(not parts or len(small) >= len(parts) // 2, "%s: most changed parts are small (%d of %d)" % (name, len(small), len(parts)))
+
+
+def windows():
+    c = Conn()
+    try:
+        return c.ask({"op": "windows"})["windows"]
+    finally:
+        c.close()
+
+
+def wait_for_foot():
+    until = time.time() + 15
+    while time.time() < until:
+        foot = [w for w in windows() if w["app_id"] == "foot"]
+        if foot:
+            return foot[0]
+        time.sleep(0.2)
+    return None
+
+
+def steady_minute(seconds):
+    """Wait so that the top bar's clock does not turn over in the next `seconds`."""
+    while time.localtime().tm_sec > 59 - seconds:
+        time.sleep(0.5)
+
+
+def recording(foot):
+    print("a recording takes frames only when the screen changes, at most fps_max a second")
+    path = os.path.join(OUT, "rec")
+    steady_minute(20)
+    c = Conn()
+    r = c.ask({"op": "record", "path": path, "fps_max": 8, "max_size": 1280})
+    check(r.get("kind") == "recording", "the recording started: %s" % r)
+    if r.get("kind") != "recording":
+        return
+    rid = r["id"]
+    time.sleep(1.0)
+    first = len(frames(path))
+    check(first == 1, "the first frame came at once, alone: %d" % first)
+    time.sleep(2.5)
+    idle = len(frames(path))
+    check(idle == first, "nothing changed, no frame: %d → %d" % (first, idle))
+    # The window goes round and the pointer follows it for 2 s.
+    t0 = time.time()
+    for i in range(20):
+        x, y = 200 + 30 * i, 150 + 12 * i
+        ctl("move", str(foot["id"]), str(x), str(y))
+        ctl("pointer", str(x + 100), str(y + 100))
+        time.sleep(0.1)
+    moving = time.time() - t0
+    time.sleep(0.8)
+    moved = len(frames(path))
+    gained = moved - idle
+    check(gained >= 5, "frames while the window moved: %d in %.1f s" % (gained, moving))
+    check(gained <= 8 * (moving + 0.8) + 2, "no more than 8 a second: %d in %.1f s" % (gained, moving + 0.8))
+    time.sleep(2.5)
+    still = len(frames(path))
+    check(still == moved, "still again, no frame: %d → %d" % (moved, still))
+    # The agent's hands: the pointer goes with the halo, which then fades.
+    code, out = ctl("gesture", json.dumps({"kind": "move", "to": {"x": 1500, "y": 800}}), "--pace", "fast", "--seed", "3")
+    check(code == 0, "the agent moved the pointer: %s" % out)
+    hands = len(frames(path))
+    check(hands > still, "frames while the agent moved the pointer: %d → %d" % (still, hands))
+    time.sleep(2.5)
+    faded = len(frames(path))
+    check(faded > hands, "frames while the halo faded: %d → %d" % (hands, faded))
+    time.sleep(2.0)
+    gone = len(frames(path))
+    check(gone == faded, "the halo gone, no frame: %d → %d" % (faded, gone))
+    reply = c.ask({"op": "stop_recording", "id": rid})
+    check(reply.get("kind") == "recorded", "stop_recording answered with the summary: %s" % reply)
+    es = frames(path)
+    check(reply.get("frames") == len(es), "the summary counts the frames written (%s, %d)" % (reply.get("frames"), len(es)))
+    check(reply.get("dropped", 0) == 0, "no frame dropped: %s" % reply.get("dropped"))
+    check((reply.get("width"), reply.get("height")) == (1280, 720), "frames at 1280x720: %sx%s" % (reply.get("width"), reply.get("height")))
+    check(all(os.path.exists(os.path.join(path, e["file"])) for e in es), "every frame is in the folder")
+    check(os.path.exists(os.path.join(path, "recording.json")), "recording.json is written")
+    entries_are_sound("rec", es, (1280, 720))
+    again = c.ask({"op": "stop_recording", "id": rid})
+    check(again.get("kind") == "recorded" and again.get("frames") == reply.get("frames"), "asked again, the same summary")
+    c.close()
+
+
+def client_gone():
+    print("a recording ends when its connection closes")
+    path = os.path.join(OUT, "gone")
+    c = Conn()
+    r = c.ask({"op": "record", "path": path})
+    check(r.get("kind") == "recording", "started: %s" % r)
+    time.sleep(0.5)
+    c.close()
+    until = time.time() + 10
+    while time.time() < until and not os.path.exists(os.path.join(path, "recording.json")):
+        time.sleep(0.1)
+    try:
+        summary = json.load(open(os.path.join(path, "recording.json")))
+    except FileNotFoundError:
+        summary = {}
+    check("client went away" in (summary.get("stopped") or ""), "it ended with its client: %s" % summary.get("stopped"))
+
+
+def detached(foot):
+    print("nova-ctl record start / stop: detached, then a player and an APNG")
+    path = os.path.join(OUT, "ctl")
+    code, out = ctl("record", "start", "--fps", "4", "--size", "960", path)
+    check(code == 0 and out.isdigit(), "nova-ctl record start printed the id: %s" % out)
+    if code != 0:
+        return
+    time.sleep(0.6)
+    for i in range(8):
+        ctl("move", str(foot["id"]), str(500 - 40 * i), str(300 - 20 * i))
+        time.sleep(0.15)
+    time.sleep(0.5)
+    code, stop = ctl("record", "stop", out)
+    check(code == 0, "nova-ctl record stop: %s" % stop.replace("\n", " | "))
+    es = frames(path)
+    check(len(es) >= 3, "frames were written after nova-ctl exited: %d" % len(es))
+    entries_are_sound("ctl", es, (960, 540))
+    player = os.path.join(path, "player.html")
+    page = open(player).read() if os.path.exists(player) else ""
+    check("frame-" in page and "<canvas" in page, "player.html lists the frames")
+    apng = os.path.join(path, "session.apng")
+    if os.path.exists(apng):
+        actl, fctl = apng_frames(apng)
+        check(actl == len(es) == fctl, "session.apng has every frame (acTL %s, fcTL %d, frames %d)" % (actl, fctl, len(es)))
+    else:
+        check(False, "session.apng was made")
+
+
+def twinkling(foot):
+    print("a wallpaper twinkling and drifting by itself makes no frames; a window moving does")
+    path = os.path.join(OUT, "twinkle")
+    steady_minute(12)
+    c = Conn()
+    r = c.ask({"op": "record", "path": path})
+    check(r.get("kind") == "recording", "started: %s" % r)
+    time.sleep(1.0)
+    first = len(frames(path))
+    time.sleep(3.0)
+    idle = len(frames(path))
+    check(first == 1 and idle == first, "the first frame, then none while the stars twinkle: %d → %d" % (first, idle))
+    for i in range(5):
+        ctl("move", str(foot["id"]), str(300 + 40 * i), "200")
+        time.sleep(0.2)
+    time.sleep(0.5)
+    moved = len(frames(path))
+    check(moved >= idle + 3, "frames while the window moved: %d → %d" % (idle, moved))
+    time.sleep(2.5)
+    still = len(frames(path))
+    check(still == moved, "still again (the stars twinkling), no frame: %d → %d" % (moved, still))
+    reply = c.ask({"op": "stop_recording", "id": r["id"]})
+    check(reply.get("kind") == "recorded" and reply.get("frames") == still, "stopped: %s" % {k: v for k, v in reply.items() if k != "path"})
+    c.close()
+
+
+def run(name, settings, scenarios):
+    """One headless NovaOS with `settings` and foot in it, the scenarios on it."""
+    global SOCKET, ENV
+    conf = tempfile.mkdtemp(prefix="record-conf-")
+    os.makedirs(os.path.join(conf, "config", "nova"))
+    os.makedirs(os.path.join(conf, "state"))
+    with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+        json.dump(settings, f)
+    SOCKET = "wayland-reccheck-%d-%s" % (os.getpid(), name)
+    ENV = dict(os.environ, NOVA_WAYLAND_SOCKET=SOCKET, WAYLAND_DISPLAY=SOCKET,
+               XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+    ENV.pop("NOVA_COMP_SOCKET", None)
+    log = open(os.path.join(OUT, "comp-%s.log" % name), "w")
+    comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "1920x1080", "--scale", "1"], env=ENV, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        until = time.time() + 10
+        while not os.path.exists(os.path.join(RUNTIME, "nova", "comp-%s.sock" % SOCKET)):
+            if time.time() > until or comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % log.name)
+            time.sleep(0.05)
+        subprocess.Popen(["foot"], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        foot = wait_for_foot()
+        check(foot is not None, "foot's window is there")
+        if foot:
+            ctl("move", str(foot["id"]), "200", "150", "700", "450")
+            time.sleep(1.0)
+            for scenario in scenarios:
+                scenario(foot)
+    finally:
+        comp.terminate()
+        try:
+            comp.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            comp.kill()
+        log.close()
+
+
+def main():
+    for path in (COMP, CTL):
+        if not os.access(path, os.X_OK):
+            raise SystemExit("%s is not built: cargo build --release -p nova-comp -p nova-ctl" % path)
+    # Light at any hour: the default theme follows the clock.
+    run("still", {"dust": False, "motion": False, "theme": "light"}, [recording, lambda _: client_gone(), detached])
+    run("twinkle", {"dust": True, "motion": True, "theme": "light"}, [twinkling])
+    print("recordings and the logs in", OUT)
+    if failures:
+        print("%d check(s) failed" % len(failures))
+        sys.exit(1)
+    print("all checks passed")
+
+
+main()

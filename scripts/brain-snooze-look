@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Frames of «Отложить» and of «/btw → Вернуть в чат» in the Помощник on a
+headless NovaOS with `fake_agentd --dispatcher`: a side question's card with
+«Вернуть в чат», the card folded once it is brought back, the next message
+with the side question under it; a chat's menu with «Отложить», its menu
+of times, «Своё время…» typed, the sidebar without the chat, and «Задачи»
+with the chat among «Отложено». Each in the light and the dark theme.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/brain-snooze-look [--themes light,dark] OUT_DIR
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1), dbus-run-session and
+gdbus.
+"""
+
+import os
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import Desk, own_session_bus, wait_for  # noqa: E402
+
+DESK = (1700, 1000)
+WINDOW = (30, 40, 1640, 940)
+
+
+def node(nodes, pred):
+    return next((n for n in nodes if pred(n)), None)
+
+
+def scene(theme, out):
+    from brain_desk import Brain
+    home = tempfile.mkdtemp(prefix="brain-snooze-")
+    env = {"HOME": home, "NOVA_LANG": "ru"}
+    with Desk("bz%d%s" % (os.getpid(), theme[0]), out, size=DESK, settings={"theme": theme, "dust": False}, env=env) as d:
+        b = Brain(d, extra=["--dispatcher"])
+        if not b.open(["--session", "1"]):
+            raise SystemExit("the window did not open")
+        b.place(*WINDOW)
+        win = b.window()["id"]
+
+        def shot(name):
+            d.ctl("pointer", 1500, 950)
+            d.settle()
+            d.shot("%s-%s" % (name, theme), "--window", win, "--frame")
+
+        def press(pred, what, right=False):
+            n = node(b.nodes(), pred)
+            if n is None:
+                print("  no %s: %s" % (what, [(x.name, x.role) for x in b.nodes()][-40:]))
+                return False
+            if right:
+                d.ctl("pointer", int(n.centre[0]), int(n.centre[1]), "--right-click")
+            else:
+                d.click(*n.centre)
+            d.settle()
+            return True
+
+        # 1. «/btw»: the answer's card, «Вернуть в чат» on it.
+        if press(lambda n: n.role.endswith("text") or n.name == "Сообщение", "the composer"):
+            d.type("/btw а что такое PTY и зачем он терминалу?")
+            d.keys("Return")
+            wait_for(lambda: any(n.name == "Вернуть в чат" for n in b.nodes()), 10)
+            shot("s1-btw")
+            # 2. Brought back: the card folds to its head and what will happen.
+            press(lambda n: n.name == "Вернуть в чат", "«Вернуть в чат»")
+            shot("s2-carried")
+            # 3. The next message takes it: the side question under the bubble.
+            press(lambda n: n.role.endswith("text") or n.name == "Сообщение", "the composer")
+            d.type("Тогда опиши это в README терминала")
+            d.keys("Return")
+            time.sleep(2)
+            shot("s3-brought")
+        # 4. The chat's menu with «Отложить».
+        row = node(b.nodes(), lambda n: n.name.startswith("Почини тест копирования"))
+        if row:
+            press(lambda n: n.name.startswith("Почини тест копирования"), "a chat's row", right=True)
+            wait_for(lambda: any(n.name == "Отложить" for n in b.nodes()), 10)
+            shot("s4-chat-menu")
+            # 5. Its times.
+            press(lambda n: n.name == "Отложить", "«Отложить»")
+            wait_for(lambda: any(n.name == "Своё время…" for n in b.nodes()), 10)
+            shot("s5-snooze-menu")
+            # 6. «Своё время…»: typed, it says when the chat comes back.
+            press(lambda n: n.name == "Своё время…", "«Своё время…»")
+            d.type("завтра 10:00")
+            shot("s6-custom")
+            # 7. Away: the sidebar goes on without it.
+            d.keys("Return")
+            time.sleep(1)
+            shot("s7-snoozed")
+        # 8. «Задачи»: «Отложено» chosen, the chat there with when it is back.
+        if press(lambda n: n.name == "Задачи" and "button" in n.role, "«Задачи»"):
+            time.sleep(1)
+            if press(lambda n: n.name.startswith("Отложено"), "«Отложено»"):
+                shot("s8-tasks-snoozed")
+            print("  rows: %s" % [n.name for n in b.nodes() if "«" in n.name][:20])
+
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = args[0] if args else tempfile.mkdtemp(prefix="brain-snooze-look-")
+    own_session_bus()
+    for t in themes:
+        scene(t, out)
+    print(out)
+
+
+if __name__ == "__main__":
+    main()

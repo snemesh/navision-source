@@ -1,0 +1,104 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# System Brain's agent service (nova-agentd) as a systemd user unit.
+#
+# The service holds the Claude Code and Codex sessions apart from the NovaOS
+# windows: it runs under the user's systemd, not in the desktop session, so
+# a restart of NovaOS stops none of their work. nova-session starts it.
+#
+#   nova-agentd           start it unless it is running
+#   nova-agentd restart   pick up a new build; sessions go on where they were
+#   nova-agentd stop
+#   nova-agentd status
+#   nova-agentd log
+#   nova-agentd path      the PATH the agents get
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="${NOVA_AGENTD:-$ROOT/target/release/nova-agentd}"
+UNIT=nova-agentd
+
+start() {
+    if [ ! -x "$BIN" ]; then
+        echo "nova-agentd is not built: run  cargo build --release  in $ROOT" >&2
+        exit 1
+    fi
+    systemctl --user is-active --quiet "$UNIT" && return 0
+    systemctl --user reset-failed "$UNIT" 2>/dev/null || true
+    # MemoryLow: when memory is short the kernel takes it from others before
+    # the agents (no MemoryMax: their work gets what it needs). A systemd
+    # that does not know the property gets the unit without it.
+    run_unit -p MemoryLow=1G 2>/dev/null || {
+        systemctl --user reset-failed "$UNIT" 2>/dev/null || true
+        run_unit
+    }
+}
+
+# The agents' PATH: the user's login one, as ~/.profile makes it — the user
+# manager's lacks ~/.local/bin (where the agent CLIs install) and the tools'
+# folders (~/.cargo/bin, ~/go/bin), and Claude Code runs a plugin's language
+# server (rust-analyzer) from its PATH. Read anew from ~/.profile, not taken
+# from whoever restarts the service (an agent's shell, the install runner);
+# ~/.local/bin first, never a folder of the runtime dir (the root broker's
+# sudo shim: nova-agentd gives it only to the agents it may).
+agents_path() {
+    login=$(env -i HOME="$HOME" USER="${USER:-}" LOGNAME="${LOGNAME:-}" sh -lc 'printf "%s\n" "$PATH"' 2>/dev/null </dev/null | tail -n 1) || login=
+    runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    out="$HOME/.local/bin"
+    set -f
+    old_ifs=$IFS
+    IFS=:
+    for d in $login /usr/local/bin /usr/bin /bin; do
+        case "$d" in
+        "" | "$runtime" | "$runtime"/*) continue ;;
+        esac
+        case ":$out:" in
+        *":$d:"*) ;;
+        *) out="$out:$d" ;;
+        esac
+    done
+    IFS=$old_ifs
+    set +f
+    printf '%s\n' "$out"
+}
+
+# Where Claude Code keeps its temporary files goes along when the session
+# that starts the service has it (CLAUDE_CODE_TMPDIR, e.g. a disk of its own
+# instead of /tmp, which is RAM with a per-user quota).
+#
+# The service listens in the login's runtime folder, where the session looks
+# for it, named here rather than taken from the user's systemd: its
+# environment is anyone's to change (dbus-update-activation-environment on the
+# session bus reaches it), and a test's temporary XDG_RUNTIME_DIR there once put
+# the restarted service on a socket nobody looked at (#2141).
+run_unit() {
+    if [ -n "${CLAUDE_CODE_TMPDIR:-}" ]; then
+        set -- "$@" --setenv=CLAUDE_CODE_TMPDIR="$CLAUDE_CODE_TMPDIR"
+    fi
+    login_runtime="/run/user/$(id -u)"
+    if [ -d "$login_runtime" ]; then
+        set -- "$@" --setenv=XDG_RUNTIME_DIR="$login_runtime"
+    fi
+    systemd-run --user --quiet --unit="$UNIT" --description="NovaOS System Brain agents" \
+        --collect -p Restart=on-failure -p RestartSec=2 \
+        -p StartLimitIntervalSec=60 -p StartLimitBurst=5 "$@" \
+        --setenv=PATH="$(agents_path)" \
+        "$BIN"
+}
+
+case "${1:-start}" in
+start) start ;;
+restart)
+    systemctl --user stop "$UNIT" 2>/dev/null || true
+    start
+    ;;
+stop) systemctl --user stop "$UNIT" ;;
+status) systemctl --user status --no-pager "$UNIT" ;;
+path) agents_path ;;
+log) journalctl --user -u "$UNIT" -n 50 --no-pager ;;
+*)
+    sed -n '4,15p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

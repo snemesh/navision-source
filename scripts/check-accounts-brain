@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""A sign-in made from Settings → Аккаунты is the Помощник's too: its own
+window of settings («Агенты») shows it without a second sign-in.
+
+On a headless NovaOS of its own with fake `claude` and `codex` CLIs that
+are signed out until their login command runs (a file in the check's
+folder says so, as the real ones keep a credentials file):
+- Аккаунты shows Claude Code signed out, and «Агенты» of the Помощник's
+  window has its Claude row waiting for «Войти»;
+- the login Аккаунты starts («Войти» → `claude auth login`, run here as
+  the terminal it opens would run it) signs the CLI in;
+- Аккаунты and «Агенты», left open, show Claude Code signed in and the
+  Claude row with no «Войти» — nothing more was done: they follow the login
+  files the CLIs write (`.claude/.credentials.json`, `.codex/auth.json`);
+- the same for Codex once Аккаунты has a Codex row (`codex` in its model;
+  until then that part says so and is skipped), with `codex login`.
+Telegram signs in through the Помощник's own «Подключить» (the tg MCP
+server, a real account): `docs/test-plan/settings-v2.md`, live part.
+
+    cargo build --release --workspace --bins
+    scripts/check-accounts-brain [OUT_DIR]
+
+Needs a GPU render node; never touches the desktop on the monitor.
+"""
+
+import os
+import shutil
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import Checks, Desk, need, wait_for  # noqa: E402
+import settings_inventory as inv  # noqa: E402
+
+SETTINGS = {"theme": "light", "dust": False, "motion": False, "welcomed": True}
+
+
+def fake_clis(folder, home):
+    """`claude` and `codex` signed in once their login ran: each writes its
+    login file where the real one keeps it in `home` (`.claude/.credentials.json`,
+    `.codex/auth.json`), so the pages see it the way they see a real sign-in:
+    by following those files (`nova-comp/src/agent/logins.rs`), not by being
+    opened again. Their folders are not made beforehand: a first sign-in
+    makes them, as the real CLIs do."""
+    bin_dir = os.path.join(folder, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    claude_login = os.path.join(home, ".claude", ".credentials.json")
+    codex_login = os.path.join(home, ".codex", "auth.json")
+    claude = """#!/bin/sh
+case "$1 $2" in
+"auth status") if [ -e %(l)s ]; then echo '{"loggedIn":true,"authMethod":"claude.ai","email":"check@example.com","subscriptionType":"max"}'; exit 0; fi
+  echo '{"loggedIn":false}'; exit 1;;
+"auth login") mkdir -p "$(dirname %(l)s)" && echo '{}' > %(l)s; exit 0;;
+esac
+exit 1
+""" % {"l": claude_login}
+    codex = """#!/bin/sh
+case "$1 $2" in
+"login status") if [ -e %(l)s ]; then echo "Logged in using ChatGPT" >&2; exit 0; fi
+  echo "Not logged in" >&2; exit 1;;
+"login ") mkdir -p "$(dirname %(l)s)" && echo '{}' > %(l)s; exit 0;;
+"login --device-auth") mkdir -p "$(dirname %(l)s)" && echo '{}' > %(l)s; exit 0;;
+esac
+exit 1
+""" % {"l": codex_login}
+    for name, body in (("claude", claude), ("codex", codex)):
+        path = os.path.join(bin_dir, name)
+        with open(path, "w") as f:
+            f.write(body)
+        os.chmod(path, 0o755)
+    return bin_dir
+
+
+def accounts(conn):
+    return inv.model_of(conn, "accounts") or {}
+
+
+def agent_row(conn, title):
+    m = inv.model_of(conn, "agents") or {}
+    return next((r for r in m.get("rows", []) if r.get("title") == title), None)
+
+
+def signed_in(row, account):
+    """`row` when it says the CLI is signed in as `account`: no «Войти» and
+    the account in its line (a row still being checked has neither)."""
+    return row if row and row.get("sign_in") is False and account in row.get("line", "") else None
+
+
+def claude_state(m):
+    c = m.get("claude")
+    return c if isinstance(c, str) else next(iter(c or {}), None)
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="accounts-brain-")
+    need(inv.APP, "nova-settings")
+    checks = Checks()
+    # A HOME of its own: the subscriptions «Агенты» lists live under HOME,
+    # and the user's own must neither show here nor be touched. Made anew
+    # each run: a run again into the same folder (check-settings-v2 runs a
+    # failed check once more) must start signed out too.
+    home = os.path.join(out, "home")
+    shutil.rmtree(home, ignore_errors=True)
+    os.makedirs(home)
+    bin_dir = fake_clis(out, home)
+    env = {"PATH": bin_dir + os.pathsep + os.environ.get("PATH", ""), "NOVA_SYSD_FAKE": "", "HOME": home}
+    with Desk("ab%d" % os.getpid(), out, size=inv.SIZE, settings=SETTINGS, env=env) as d:
+        conn = inv.Conn(d)
+        inv.show(d, conn, "settings", "nova-settings", "accounts")
+        out_state = wait_for(lambda: (lambda s: s if s not in (None, "Checking") else None)(claude_state(accounts(conn))))
+        checks.check(out_state == "SignedOut", "Аккаунты: Claude Code signed out to start (%s)" % out_state)
+        inv.show(d, conn, "assistant", "nova-assistant-settings", "agents")
+        row = wait_for(lambda: (lambda r: r if r and r.get("status") not in ("", "Проверяю…") else None)(agent_row(conn, "Claude")))
+        checks.check(bool(row) and row.get("sign_in") is True, "Агенты: the Claude row waits for «Войти»: %s" % row)
+        d.shot("signed-out")
+
+        # «Войти» of Аккаунты runs `claude auth login` in a terminal: the
+        # command itself is what signs the CLI in.
+        code, text = d.finish([os.path.join(bin_dir, "claude"), "auth", "login"], "claude-login")
+        checks.check(code == 0, "claude auth login signs in: %s %s" % (code, text.strip()))
+
+        # Both pages stay open: they see the new login file by themselves.
+        got = wait_for(lambda: claude_state(accounts(conn)) == "SignedIn")
+        checks.check(bool(got), "Аккаунты, still open: Claude Code signed in (%s)" % claude_state(accounts(conn)))
+        row = wait_for(lambda: signed_in(agent_row(conn, "Claude"), "check@example.com"))
+        checks.check(bool(row), "Агенты: the Claude row is signed in with no second sign-in: %s" % agent_row(conn, "Claude"))
+        d.shot("signed-in")
+
+        if "codex" not in accounts(conn):
+            print("  skip  Codex in Аккаунты: no `codex` in its model yet (thread «О системе и Аккаунты»)")
+        else:
+            code, text = d.finish([os.path.join(bin_dir, "codex"), "login"], "codex-login")
+            checks.check(code == 0, "codex login signs in: %s %s" % (code, text.strip()))
+            got = wait_for(lambda: "Signed" in str(accounts(conn).get("codex")) and "Out" not in str(accounts(conn).get("codex")))
+            checks.check(bool(got), "Аккаунты: Codex signed in (%s)" % accounts(conn).get("codex"))
+            row = wait_for(lambda: signed_in(agent_row(conn, "Codex"), "ChatGPT"))
+            checks.check(bool(row), "Агенты: the Codex row is signed in too: %s" % agent_row(conn, "Codex"))
+        conn.close()
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

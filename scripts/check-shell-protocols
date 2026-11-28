@@ -1,0 +1,720 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the protocols that let other programs be part of the desktop
+(wlr-layer-shell, ext-session-lock, ext-foreign-toplevel-list and
+wlr-foreign-toplevel-management), that a sandboxed client
+(wp-security-context-v1) sees none of the privileged globals, that the
+agent folder serves a Wayland socket sandboxed the same way and a control
+socket that refuses what agents may not do, that a script piping many
+requests has them all answered, and that an app gets the clipboard
+however late it asks, against headless NovaOS instances.
+
+Each scenario starts its own `nova-comp --backend headless` on a socket of
+its own (the desktop on the monitor is never touched), runs the test
+clients of `crates/nova-comp/examples/{shell_client,sandbox_client,wl_clipboard}.rs`
+and foot against it, and checks the screenshot, the control socket and what
+the clients heard.
+
+    cargo build --release -p nova-comp --example shell_client --example sandbox_client --example wl_clipboard
+    scripts/check-shell-protocols [OUT_DIR]
+
+Screenshots stay in OUT_DIR (a temporary directory by default). The
+binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+SHELL_CLIENT, SANDBOX_CLIENT and WL_CLIPBOARD name them. Needs a GPU render
+node and foot.
+"""
+
+import glob
+import json
+import os
+import socket
+import struct
+import shutil
+import subprocess
+import sys
+import tempfile
+import zlib
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+from headless_wait import Stuck, idle, until  # noqa: E402
+
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CLIENT = os.environ.get("SHELL_CLIENT") or os.path.join(TARGET, "release", "examples", "shell_client")
+SANDBOX = os.environ.get("SANDBOX_CLIENT") or os.path.join(TARGET, "release", "examples", "sandbox_client")
+CLIPBOARD = os.environ.get("WL_CLIPBOARD") or os.path.join(TARGET, "release", "examples", "wl_clipboard")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+SCALE = 2
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="shell-protocols-")
+os.makedirs(OUT, exist_ok=True)
+CONF = tempfile.mkdtemp(prefix="shell-protocols-conf-")
+os.makedirs(os.path.join(CONF, "config", "nova"))
+os.makedirs(os.path.join(CONF, "state"))
+with open(os.path.join(CONF, "config", "nova", "settings.json"), "w") as f:
+    # Still wallpaper: screenshots of different runs compare pixel by pixel.
+    json.dump({"dust": False, "motion": False}, f)
+
+failures = []
+# How long wl_clipboard's test clients live (`--for`, seconds): far past
+# what a step takes on a loaded machine; the check ends them when it has
+# what it waits for, so this only ends a client a stopped check left.
+CLIENT_LIFE = 600
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Run:
+    """One headless NovaOS: its clients started and driven on the events
+    the scenario waits for (`headless_wait.py`), its own frame read back
+    once the desk went quiet, then stopped as a session stops it."""
+
+    def __init__(self, name, extra=(), socket=None):
+        self.name = name
+        self.socket = socket or "wayland-shellcheck-%d-%s" % (os.getpid(), name)
+        self.shot = os.path.join(OUT, name + ".png")
+        env = dict(os.environ)
+        env.pop("NOVA_COMP_SOCKET", None)
+        env.pop("WAYLAND_DISPLAY", None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(CONF, "config"), XDG_STATE_HOME=os.path.join(CONF, "state"))
+        self.log = open(os.path.join(OUT, name + ".log"), "w")
+        args = [COMP, "--backend", "headless", "--size", "1920x1080", "--scale", str(SCALE), *extra]
+        self.comp = subprocess.Popen(args, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.clients = []
+        self.apps = []
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        try:
+            until(lambda: os.path.exists(self.control()) and self.answers(), "%s: nova-comp to answer" % name, waiting_on=[self.comp])
+        except Stuck as e:
+            raise SystemExit("%s: nova-comp did not start (%s), see %s.log" % (name, e, os.path.join(OUT, name)))
+
+    def control(self):
+        return os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket)
+
+    def answers(self):
+        try:
+            return self.ipc("version").get("kind") == "version"
+        except OSError:
+            return False
+
+    def client(self, *args, program=CLIENT, env=None, ends=False):
+        """A test client, its output to a file; `ends`: it ends by itself
+        (`--for`, an unlock), and `finish` waits for that. Commands go to
+        its stdin (`tell`)."""
+        log = os.path.join(OUT, "%s-%d.txt" % (self.name, len(self.clients)))
+        with open(log, "w") as out:
+            p = subprocess.Popen([program, *args], env=dict(self.env, **(env or {})), stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT, text=True)
+        p.log, p.ends = log, ends
+        self.clients.append(p)
+        return p
+
+    def tell(self, p, command):
+        """A command to a client's stdin (shell_client --stdin); a client
+        gone already is said so, and the check reads what it printed."""
+        try:
+            p.stdin.write(command + "\n")
+            p.stdin.flush()
+        except BrokenPipeError:
+            print("  info  %s: the client exited before «%s»" % (self.name, command))
+
+    def said(self, p, prefix):
+        """Until client `p` says a line starting with `prefix`; None (the
+        reason printed) when it exits first or the desk goes quiet."""
+        try:
+            return until(lambda: lines(open(p.log).read(), prefix), "%s: a client to say «%s»" % (self.name, prefix), waiting_on=[self.comp, p])
+        except Stuck as e:
+            print("  wait  %s" % e)
+            return None
+
+    def gone(self, p):
+        """Until client `p` exits by itself."""
+        try:
+            until(lambda: p.poll() is not None, "%s: a client to exit" % self.name, waiting_on=[self.comp])
+        except Stuck as e:
+            print("  wait  %s" % e)
+
+    def spawn(self, *argv):
+        p = subprocess.Popen(list(argv), env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.apps.append(p)
+        return p
+
+    def window(self, app_id):
+        """Until a window of `app_id` drew itself; it, else None."""
+        def drawn():
+            return next((w for w in self.ipc("windows").get("windows", []) if w["app_id"] == app_id and w.get("drawn")), None)
+        try:
+            return until(drawn, "%s: a window of %s" % (self.name, app_id), waiting_on=[self.comp])
+        except Stuck as e:
+            print("  wait  %s" % e)
+            return None
+
+    def settle(self):
+        """Until what the last step started is over: the desk went quiet."""
+        try:
+            idle(waiting_on=[self.comp])
+        except Stuck as e:
+            print("  wait  %s" % e)
+
+    def lock_mark(self):
+        """NovaOS's mark that the session is locked (lock/mark.rs)."""
+        return os.path.join(RUNTIME, "nova", "comp-%s.locked" % self.socket)
+
+    def ipc(self, op):
+        """One request, its reply: the compositor answers, or closes the socket when it exits."""
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(self.control())
+        s.sendall((json.dumps({"op": op}) + "\n").encode())
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        s.close()
+        return json.loads(data) if data else {}
+
+    def finish(self):
+        """The clients that end by themselves ended, the desk quiet, its
+        own frame read back (to `shot`), then NovaOS stopped (SIGTERM) and
+        the rest of the clients; returns what each test client printed,
+        in the order they were started."""
+        for p in self.clients:
+            if p.ends:
+                self.gone(p)
+        if self.comp.poll() is None:
+            self.settle()
+            taken = subprocess.run([CTL, "scanout", self.shot], env=self.env, capture_output=True, text=True)
+            if taken.returncode != 0:
+                print("  frame %s not read back: %s" % (self.name, (taken.stderr or taken.stdout).strip()))
+            self.comp.terminate()
+        try:
+            until(lambda: self.comp.poll() is not None, "%s: nova-comp to exit on SIGTERM" % self.name)
+        except Stuck as e:
+            print("  wait  %s; killed" % e)
+            self.comp.kill()
+            self.comp.wait()
+        outputs = []
+        for p in self.apps + self.clients:
+            if p.poll() is None:
+                p.terminate()
+            p.wait()
+        for p in self.clients:
+            with open(p.log, errors="replace") as f:
+                outputs.append(f.read())
+        self.log.close()
+        return outputs
+
+
+class Png:
+    """The rows of an RGBA screenshot that are asked for (nova-comp's PNGs
+    use the Sub filter, so a row decodes on its own)."""
+
+    def __init__(self, path):
+        data = open(path, "rb").read()
+        assert data[:8] == b"\x89PNG\r\n\x1a\n", path
+        pos, idat = 8, []
+        while pos < len(data):
+            length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+            body = data[pos + 8:pos + 8 + length]
+            pos += 12 + length
+            if kind == b"IHDR":
+                self.w, self.h, depth, color = struct.unpack(">IIBB", body[:10])
+                assert (depth, color) == (8, 6), "RGBA8 expected"
+            elif kind == b"IDAT":
+                idat.append(body)
+        self.raw = zlib.decompress(b"".join(idat))
+        self.stride = self.w * 4
+        self.rows = {}
+
+    def row(self, y):
+        if y in self.rows:
+            return self.rows[y]
+        start = y * (self.stride + 1)
+        kind = self.raw[start]
+        line = bytearray(self.raw[start + 1:start + 1 + self.stride])
+        if kind == 1:
+            for i in range(4, self.stride):
+                line[i] = (line[i] + line[i - 4]) & 0xFF
+        elif kind != 0:
+            raise ValueError("row filter %d: only None and Sub are decoded" % kind)
+        self.rows[y] = line
+        return line
+
+    def px(self, x, y):
+        """RGB at logical (x, y)."""
+        line = self.row(int(y * SCALE))
+        i = int(x * SCALE) * 4
+        return tuple(line[i:i + 3])
+
+
+def near(rgb, hexcolor, tolerance=6):
+    want = ((hexcolor >> 16) & 0xFF, (hexcolor >> 8) & 0xFF, hexcolor & 0xFF)
+    return all(abs(a - b) <= tolerance for a, b in zip(rgb, want))
+
+
+def lines(out, prefix):
+    return [line for line in out.splitlines() if line.startswith(prefix)]
+
+
+def plain():
+    print("plain desktop (baseline)")
+    run = Run("plain")
+    run.settle()
+    outputs = run.ipc("outputs")["outputs"][0]
+    run.finish()
+    return outputs["work_area"], Png(run.shot)
+
+
+def panel(base_area):
+    print("top panel with an exclusive zone, its popup, a maximized foot")
+    run = Run("panel")
+    layer = run.client("layer", "--layer", "top", "--anchor", "top,left,right", "--size", "0x40", "--exclusive", "40",
+                       "--color", "C02828", "--popup", "--namespace", "panel")
+    run.said(layer, "popup configure")
+    run.spawn("foot")
+    bar = run.client("toplevels", "--stdin")
+    run.window("foot")
+    run.said(bar, "wlr done")
+    run.tell(bar, "act maximize foot")
+    run.said(bar, "act maximize foot")
+    run.settle()
+    area = run.ipc("outputs")["outputs"][0]["work_area"]
+    windows = run.ipc("windows")["windows"]
+    panel_out, bar_out = run.finish()
+    check(area["y"] == base_area["y"] + 40 and area["h"] == base_area["h"] - 40, "the work area starts 40 px lower: %s" % area)
+    foot = [w for w in windows if w["app_id"] == "foot"]
+    check(bool(foot) and foot[0]["maximized"] and foot[0]["frame"]["y"] == area["y"], "foot is maximized under the panel: %s" % (foot[0]["frame"] if foot else None))
+    check(any("app_id=foot" in l and "maximized" in l.split("state=")[-1] for l in lines(bar_out, "wlr done")), "the taskbar maximized foot and saw it")
+    check(lines(panel_out, "layer configure 1920x40") != [], "the panel was configured 1920x40")
+    check(lines(panel_out, "popup configure") != [], "its popup was configured")
+    img = Png(run.shot)
+    check(near(img.px(100, 20), 0xC02828), "the panel is drawn at the top: %s" % (img.px(100, 20),))
+    check(near(img.px(30, 150), 0xE0A030), "its popup is over the window and NovaOS's top bar: %s" % (img.px(30, 150),))
+
+
+def background(base):
+    print("background layer replacing the wallpaper")
+    run = Run("background")
+    layer = run.client("layer", "--layer", "background", "--anchor", "top,bottom,left,right", "--exclusive", "-1", "--color", "208040", "--namespace", "wallpaper")
+    run.said(layer, "layer configure")
+    run.finish()
+    img = Png(run.shot)
+    for at in [(300, 600), (1600, 300), (1500, 900)]:
+        check(near(img.px(*at), 0x208040), "wallpaper at %s is the program's: %s" % (at, img.px(*at)))
+    check(not near(img.px(24, 25), 0x208040), "NovaOS's top bar is drawn over it")
+    check(img.px(300, 600) != base.px(300, 600), "and NovaOS's own wallpaper is gone")
+
+
+def overlay():
+    # Settings are an app's window now (nova-settings), under the top
+    # layer as every window: only the overlay's place over the top layer.
+    print("overlay over the top layer")
+    run = Run("overlay")
+    top = run.client("layer", "--layer", "top", "--size", "800x500", "--color", "30A030", "--namespace", "top")
+    over = run.client("layer", "--layer", "overlay", "--size", "600x300", "--color", "3050D0", "--namespace", "overlay")
+    run.said(top, "layer configure")
+    run.said(over, "layer configure")
+    run.finish()
+    img = Png(run.shot)
+    check(near(img.px(700, 420), 0x3050D0), "the overlay surface is on top: %s" % (img.px(700, 420),))
+
+
+def pointer_follows():
+    print("a surface that opens under a still pointer gets the pointer")
+    run = Run("pointer")
+    layer = run.client("layer", "--layer", "overlay", "--size", "600x300", "--color", "3050D0")
+    run.said(layer, "pointer enter")
+    (out,) = run.finish()
+    check(lines(out, "pointer enter") != [], "the overlay heard `pointer enter` though the pointer never moved")
+
+
+def lock(base):
+    print("a locker locks: only its surface is shown")
+    run = Run("lock")
+    run.spawn("foot")
+    layer = run.client("layer", "--layer", "overlay", "--size", "600x300", "--color", "3050D0")
+    run.window("foot")
+    run.said(layer, "layer configure")
+    locker = run.client("lock", "--color", "802080")
+    run.said(locker, "locked")
+    _, out = run.finish()
+    check(lines(out, "locked") != [], "the locker heard `locked`")
+    img = Png(run.shot)
+    grid = [(x, y) for x in range(20, 1920, 190) for y in range(10, 1080, 107)]
+    leaks = [(at, img.px(*at)) for at in grid if not (near(img.px(*at), 0x802080) or near(img.px(*at), 0xF0F0F0))]
+    check(not leaks, "nothing but the lock surface on screen (%d points; leaks: %s)" % (len(grid), leaks[:3]))
+
+
+def unlock(base):
+    print("the locker unlocks: the desktop comes back")
+    run = Run("unlock")
+    locker = run.client("lock", "--color", "802080", "--stdin", ends=True)
+    run.said(locker, "locked")
+    run.settle()
+    run.tell(locker, "unlock")
+    (out,) = run.finish()
+    check(lines(out, "locked") != [] and lines(out, "unlock sent") != [], "locked, then unlock sent")
+    img = Png(run.shot)
+    check(img.px(300, 600) == base.px(300, 600), "the wallpaper is back: %s" % (img.px(300, 600),))
+    check(img.px(24, 25) == base.px(24, 25), "and the top bar")
+    check(not os.path.exists(run.lock_mark()), "the unlock removed the lock mark")
+
+
+# NovaOS's own lock screen (crates/nova-comp/src/lock/own.rs), at rest: the
+# wallpaper, a lock, the time large and thin with the date under it, and at
+# the bottom how to open it over a white bar (lock_screen.rs). Where nothing
+# of the desktop leaks it is the same picture whatever was behind it, but
+# for the time and date, which may have turned over.
+LOCK_GRID = [(x, y) for x in range(20, 1920, 190) for y in range(10, 1080, 107) if not 40 <= y <= 400]
+
+
+def own_lock_leaks(img, ref):
+    """Points of `img` that are not the bare own lock screen `ref`."""
+    return [(at, img.px(*at)) for at in LOCK_GRID if any(abs(a - b) > 3 for a, b in zip(img.px(*at), ref.px(*at)))]
+
+
+def own_lock_shown(img):
+    """The resting screen's white bar at the bottom (lock_screen.rs: 5 px
+    high, 6 % of the height from the bottom). It is white at 0.85 over the
+    wallpaper, so each channel is at least 217 whatever is under it
+    (226, 223, 230 over the default's dark violet); the wallpaper is nowhere
+    that light in all three."""
+    return min(img.px(960, 1080 - 1080 * 0.06 + 2.5)) >= 210
+
+
+def abandoned():
+    print("the locker dies while locked: NovaOS's own lock screen")
+    bare = Run("abandoned-bare")
+    locker = bare.client("lock", "--color", "802080", "--stdin", ends=True)
+    bare.said(locker, "locked")
+    bare.tell(locker, "exit")
+    bare.finish()
+    ref = Png(bare.shot)
+    check(own_lock_shown(ref), "with nothing behind it, the own lock screen shows: %s" % (ref.px(960, 1017.7),))
+    run = Run("abandoned")
+    run.spawn("foot")
+    run.window("foot")
+    locker = run.client("lock", "--color", "802080", "--stdin", ends=True)
+    run.said(locker, "locked")
+    run.tell(locker, "exit")
+    (out,) = run.finish()
+    check(lines(out, "locked") != [] and lines(out, "exiting without unlocking") != [], "locked, then the locker exited")
+    img = Png(run.shot)
+    check(own_lock_shown(img), "NovaOS's own lock screen shows: %s" % (img.px(960, 1017.7),))
+    leaks = own_lock_leaks(img, ref)
+    check(not leaks, "nothing of the desktop behind it (%d points; leaks: %s)" % (len(LOCK_GRID), leaks[:3]))
+    return ref
+
+
+def takeover():
+    print("a new locker takes over; a third one is refused and cannot unlock")
+    run = Run("takeover")
+    first = run.client("lock", "--color", "802080", "--stdin", ends=True)
+    run.said(first, "locked")
+    run.tell(first, "exit")
+    run.gone(first)
+    run.settle()
+    second = run.client("lock", "--color", "20A0A0")
+    run.said(second, "locked")
+    # Refused (`finished`), it tries to unlock the lock it never got.
+    third = run.client("lock", "--color", "C0C020", "--stdin")
+    run.said(third, "finished")
+    run.tell(third, "unlock")
+    run.said(third, "unlock sent")
+    run.settle()
+    first, second, third = run.finish()
+    check(lines(second, "locked") != [], "the second locker heard `locked`")
+    check(lines(third, "finished") != [] and lines(third, "locked") == [], "the third heard `finished`")
+    img = Png(run.shot)
+    check(near(img.px(300, 600), 0x20A0A0), "the second locker's surface is shown: %s" % (img.px(300, 600),))
+
+
+def rogue_takeover(ref):
+    print("another program cannot take an abandoned lock over and unlock")
+    # The same test locker, but another executable: as a program of the
+    # user that killed the locker and brought its own.
+    rogue = os.path.join(OUT, "rogue-locker")
+    shutil.copy(CLIENT, rogue)
+    run = Run("rogue")
+    run.spawn("foot")
+    run.window("foot")
+    first = run.client("lock", "--color", "802080", "--stdin", ends=True)
+    run.said(first, "locked")
+    run.tell(first, "exit")
+    run.gone(first)
+    run.settle()
+    intruder = run.client("lock", "--color", "C0C020", "--stdin", program=rogue)
+    run.said(intruder, "finished")
+    run.tell(intruder, "unlock")
+    run.said(intruder, "unlock sent")
+    run.settle()
+    first, intruder = run.finish()
+    check(lines(intruder, "finished") != [] and lines(intruder, "locked") == [], "the other program heard `finished`")
+    img = Png(run.shot)
+    leaks = own_lock_leaks(img, ref)
+    check(not leaks, "NovaOS's own lock screen stays, no desktop: %s" % leaks[:3])
+
+
+def preloaded_takeover(ref):
+    print("the same locker with code slipped in cannot take an abandoned lock over")
+    run = Run("preloaded")
+    run.spawn("foot")
+    run.window("foot")
+    first = run.client("lock", "--color", "802080", "--stdin", ends=True)
+    run.said(first, "locked")
+    run.tell(first, "exit")
+    run.gone(first)
+    run.settle()
+    # Any library will do: the loader variable alone is refused.
+    intruder = run.client("lock", "--color", "C0C020", "--stdin", env={"LD_PRELOAD": "libm.so.6"})
+    run.said(intruder, "finished")
+    run.tell(intruder, "unlock")
+    run.said(intruder, "unlock sent")
+    run.settle()
+    first, intruder = run.finish()
+    check(lines(intruder, "finished") != [] and lines(intruder, "locked") == [], "the preloaded locker heard `finished`")
+    img = Png(run.shot)
+    leaks = own_lock_leaks(img, ref)
+    check(not leaks, "NovaOS's own lock screen stays, no desktop: %s" % leaks[:3])
+
+
+def crash_while_locked():
+    print("NovaOS crashes while locked: the next one comes up locked and starts the locker again")
+    first = Run("crashlock")
+    locker = first.client("lock", "--color", "802080")
+    first.said(locker, "locked")
+    try:
+        until(lambda: os.path.exists(first.lock_mark()), "the lock mark", waiting_on=[first.comp])
+    except Stuck as e:
+        print("  wait  %s" % e)
+    check(os.path.exists(first.lock_mark()), "the lock is marked on disk")
+    first.comp.kill()
+    first.comp.wait()
+    first.finish()
+    # The next NovaOS takes the same Wayland socket, as after nova-hold restarts it.
+    os.remove(os.path.join(RUNTIME, first.socket))
+    run = Run("crashlock-again", socket=first.socket)
+    run.spawn("foot")
+    run.finish()
+    img = Png(run.shot)
+    grid = [(x, y) for x in range(20, 1920, 190) for y in range(10, 1080, 107)]
+    leaks = [(at, img.px(*at)) for at in grid if not (near(img.px(*at), 0x802080) or near(img.px(*at), 0xF0F0F0))]
+    check(not leaks, "only the locker started again is on screen, no terminal (%d points; leaks: %s)" % (len(grid), leaks[:3]))
+    check(os.path.exists(run.lock_mark()), "the session is still marked locked")
+
+
+def toplevels():
+    print("taskbars see foot windows open, change titles, activate, maximize and close")
+    run = Run("toplevels")
+    bar = run.client("toplevels", "--stdin")
+    run.said(bar, "bound")
+    # The title changes once the bar has heard the first one: the shell in
+    # foot waits for the file the check makes then.
+    heard = os.path.join(OUT, "toplevels-heard-hello")
+    run.spawn("foot", "--app-id=one", "sh", "-c",
+              "printf '\\033]2;hello\\007'; while [ ! -e %s ]; do sleep 0.1; done; printf '\\033]2;world\\007'; sleep 600" % heard)
+    run.window("one")
+    told = lambda what: until(lambda: what in open(bar.log).read(), "the bar to hear %s" % what, waiting_on=[run.comp, bar])  # noqa: E731
+    try:
+        told('app_id=one title="hello"')
+        open(heard, "w").close()
+        run.spawn("foot", "--app-id=two")
+        run.window("two")
+        told('app_id=one title="world"')
+        told("app_id=two")
+    except Stuck as e:
+        print("  wait  %s" % e)
+    for act in ("activate one", "maximize one", "close two"):
+        run.tell(bar, "act " + act)
+        run.said(bar, "act " + act)
+        run.settle()
+    (out,) = run.finish()
+    ext = lines(out, "ext done")
+    wlr = lines(out, "wlr done")
+    check(any("app_id=one" in l for l in ext) and any("app_id=two" in l for l in ext), "the ext list saw both windows open")
+    check(any('app_id=one title="hello"' in l for l in ext) and any('app_id=one title="world"' in l for l in ext), "and the title change")
+    check(any('app_id=one title="world"' in l for l in wlr), "the wlr list saw the title change")
+    after_activate = [l for l in wlr if "app_id=one" in l and "activated" in l]
+    check(bool(after_activate), "activating one made it the active window")
+    check(any("app_id=one" in l and "maximized" in l for l in wlr), "maximizing it showed as maximized")
+    check(lines(out, "wlr closed") != [] and any("app_id=two" in l for l in lines(out, "wlr closed")), "closing two closed it (wlr)")
+    check(any("app_id=two" in l for l in lines(out, "ext closed")), "and the ext list saw it go")
+    check(lines(out, "wlr output_enter") != [], "windows are on the output")
+
+
+def locked_toplevels():
+    print("under the lock taskbars cannot close windows and hear of no new ones")
+    run = Run("locked-toplevels")
+    bar = run.client("toplevels", "--stdin")
+    run.said(bar, "bound")
+    run.spawn("foot", "--app-id=one")
+    run.window("one")
+    try:
+        until(lambda: "app_id=one" in open(bar.log).read(), "the bar to hear of one", waiting_on=[run.comp, bar])
+    except Stuck as e:
+        print("  wait  %s" % e)
+    locker = run.client("lock", "--color", "802080")
+    run.said(locker, "locked")
+    run.tell(bar, "act close one")
+    run.said(bar, "act close one")
+    run.spawn("foot", "--app-id=secret")
+    # The control socket lists no windows while locked: the new foot is
+    # waited for as work of the desk (it starts, draws, then all is quiet).
+    run.settle()
+    out = run.finish()[0]
+    check(any("app_id=one" in l for l in lines(out, "wlr done")), "the taskbar saw one before the lock")
+    check(lines(out, "act close one") != [], "it asked to close one while locked")
+    check(not any("app_id=one" in l for l in lines(out, "wlr closed") + lines(out, "ext closed")), "one stayed open")
+    check(not any("app_id=secret" in l for l in lines(out, "wlr done") + lines(out, "ext done")), "the window opened under the lock was not told")
+
+
+# What a client of a sandbox must not see (handlers/privilege.rs).
+PRIVILEGED = {
+    "zwlr_layer_shell_v1", "ext_session_lock_manager_v1",
+    "ext_foreign_toplevel_list_v1", "zwlr_foreign_toplevel_manager_v1",
+    "zwlr_screencopy_manager_v1", "ext_image_copy_capture_manager_v1",
+    "ext_output_image_capture_source_manager_v1", "ext_foreign_toplevel_image_capture_source_manager_v1",
+    "wp_security_context_manager_v1",
+}
+
+
+def sandbox():
+    print("a sandboxed client (wp-security-context-v1) sees none of the privileged globals")
+    run = Run("sandbox")
+    run.client("--bad", program=SANDBOX, ends=True)
+    (out,) = run.finish()
+    seen = {prefix: set(l[len(prefix):].split()) for prefix in ("plain: ", "sandboxed: ") for l in lines(out, prefix)}
+    plain, boxed = seen.get("plain: ", set()), seen.get("sandboxed: ", set())
+    check(PRIVILEGED <= plain, "a plain client sees them all (missing: %s)" % sorted(PRIVILEGED - plain))
+    check(bool(boxed) and not PRIVILEGED & boxed, "the sandboxed one sees none (seen: %s)" % sorted(PRIVILEGED & boxed))
+    check(boxed == plain - PRIVILEGED, "and everything else (missing: %s)" % sorted(plain - PRIVILEGED - boxed))
+    check(lines(out, "listener closed") != [], "closing the close fd closed the listener")
+    check(lines(out, "sandboxed client still connected") != [], "the sandboxed client stayed connected")
+    check(lines(out, "nested bind refused") != [], "binding the security-context manager from inside is refused")
+    check(lines(out, "alive after bad listeners") != [], "listeners that cannot accept are dropped")
+    check(run.comp.returncode == 0 and os.path.exists(run.shot), "nova-comp lived on to its frame read back (exit %s)" % run.comp.returncode)
+
+
+def talk(path, requests):
+    """Send `requests` over the control socket at `path`, one reply each
+    (the compositor answers, or closes the socket when it exits)."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(path)
+    f = s.makefile("rwb")
+    replies = []
+    for req in requests:
+        f.write((json.dumps(req) + "\n").encode())
+        f.flush()
+        replies.append(json.loads(f.readline()))
+    s.close()
+    return replies
+
+
+def agent_folder():
+    print("agents reach NovaOS through their folder: a sandboxed Wayland socket, a control socket with a policy")
+    run = Run("agentfolder")
+    folder = os.path.join(RUNTIME, "nova", "agent-" + run.socket)
+    wl, ctl = os.path.join(folder, "wayland"), os.path.join(folder, "comp.sock")
+    try:
+        until(lambda: os.path.exists(wl) and os.path.exists(ctl), "the agent folder's sockets", waiting_on=[run.comp])
+    except Stuck as e:
+        print("  wait  %s" % e)
+    check(os.path.exists(wl) and os.path.exists(ctl), "the folder has both sockets")
+    check(os.path.isdir(folder) and os.stat(folder).st_mode & 0o777 == 0o700, "the folder is private")
+    run.client("--list", program=SANDBOX, ends=True)
+    run.client("--list", program=SANDBOX, env={"WAYLAND_DISPLAY": wl}, ends=True)
+    asked = [{"op": "version"}, {"op": "windows"}, {"op": "restart_agents"}, {"op": "pointer", "x": 40, "y": 40}, {"op": "speak", "text": "x"}]
+    version, windows, restart, pointer, speak = talk(ctl, asked)
+    check(version.get("kind") == "version", "the agents' socket answers version: %r" % version)
+    check(windows.get("kind") == "windows", "and lists windows")
+    refused = lambda r: r.get("kind") == "error" and r.get("message", "").startswith("agents may not")
+    check(refused(restart), "it refuses restarting the agents' service: %r" % restart)
+    check(refused(pointer), "and the virtual pointer, the user's own hands: %r" % pointer)
+    check(refused(speak), "and speaking as other than an agent: %r" % speak)
+    (own,) = talk(os.path.join(RUNTIME, "nova", "comp-%s.sock" % run.socket), [{"op": "pointer", "x": 40, "y": 40}])
+    check(own.get("kind") == "ok", "the user's control socket still moves it: %r" % own)
+    plain_out, agent_out = run.finish()
+    plain = set(" ".join(l[len("plain: "):] for l in lines(plain_out, "plain: ")).split())
+    agent = set(" ".join(l[len("plain: "):] for l in lines(agent_out, "plain: ")).split())
+    check(PRIVILEGED <= plain, "a client of the Wayland socket sees them all (missing: %s)" % sorted(PRIVILEGED - plain))
+    check(bool(agent) and not PRIVILEGED & agent, "a client of the agents' one sees none (seen: %s)" % sorted(PRIVILEGED & agent))
+    check(agent == plain - PRIVILEGED, "and everything else (missing: %s)" % sorted(plain - PRIVILEGED - agent))
+    check(not os.path.exists(folder), "the folder goes with a compositor other than the desktop's")
+
+
+def piped():
+    print("a script piping many requests at once has every one answered")
+    run = Run("piped")
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(run.control())
+    s.sendall(b"".join((json.dumps({"op": "version"}) + "\n").encode() for _ in range(300)))
+    s.shutdown(socket.SHUT_WR)
+    data = b""
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    replies = [json.loads(l) for l in data.splitlines()]
+    check(len(replies) == 300 and all(r.get("kind") == "version" for r in replies),
+          "300 requests in one write, 300 replies: none of them waits for anything (%d)" % len(replies))
+    run.finish()
+
+
+def clipboard():
+    print("an app that makes its data device once it has the keyboard still gets the clipboard")
+    run = Run("clipboard")
+    # Their own lifetimes (`--for`) only end them should the check stop
+    # early: each step waits for what the client says.
+    copier = run.client("copy", "first focus", "--release", "1", "--for", str(CLIENT_LIFE), program=CLIPBOARD)
+    run.said(copier, "wl_clipboard: copied")
+    paster = run.client("paste", "--late", "--for", str(CLIENT_LIFE), program=CLIPBOARD)
+    run.said(paster, "wl_clipboard: pasted")
+    copy, paste = run.finish()
+    check(lines(copy, 'wl_clipboard: copied "first focus"') != [], "the first app put text on the clipboard")
+    check(lines(paste, "wl_clipboard: made the data device") != [], "the second made its data device after the keyboard came")
+    check(lines(paste, 'wl_clipboard: pasted "first focus"') != [], "and pasted the text without being focused again")
+
+
+def main():
+    for path in (COMP, CTL, CLIENT, SANDBOX, CLIPBOARD):
+        if not os.access(path, os.X_OK):
+            raise SystemExit("%s is not built: cargo build --release -p nova-comp --example shell_client --example sandbox_client --example wl_clipboard" % path)
+    base_area, base = plain()
+    panel(base_area)
+    background(base)
+    overlay()
+    pointer_follows()
+    lock(base)
+    unlock(base)
+    own_lock = abandoned()
+    takeover()
+    rogue_takeover(own_lock)
+    preloaded_takeover(own_lock)
+    crash_while_locked()
+    toplevels()
+    locked_toplevels()
+    sandbox()
+    agent_folder()
+    piped()
+    clipboard()
+    # Runs that ended locked leave their marks behind, killed ones their agent folders.
+    for mark in glob.glob(os.path.join(RUNTIME, "nova", "comp-wayland-shellcheck-%d-*.locked" % os.getpid())):
+        os.remove(mark)
+    for folder in glob.glob(os.path.join(RUNTIME, "nova", "agent-wayland-shellcheck-%d-*" % os.getpid())):
+        shutil.rmtree(folder, ignore_errors=True)
+    print("screenshots and logs in", OUT)
+    if failures:
+        print("%d check(s) failed" % len(failures))
+        sys.exit(1)
+    print("all checks passed")
+
+
+main()

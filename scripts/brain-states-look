@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Frames of the Помощник's sidebar marks, as Claude Code's, on a headless
+NovaOS with `fake_agentd --states`: a chat at work, one waiting for an
+approval, and two that stop while another chat is shown — «готово» and,
+for the one whose turn ended on an API error, «не получилось». Each in
+the light and the dark theme; the marks' words, as a screen reader gets
+them, are printed.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/brain-states-look [--themes light,dark] OUT_DIR
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1), dbus-run-session
+and gdbus.
+"""
+
+import os
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import Desk, own_session_bus, wait_for  # noqa: E402
+
+DESK = (1700, 1000)
+WINDOW = (30, 40, 1640, 940)
+CHATS = ("Собери release", "Удали старые снимки", "Найди, кто держит порт", "Обнови зависимости")
+
+
+def scene(theme, out):
+    from brain_desk import Brain
+    home = tempfile.mkdtemp(prefix="brain-states-")
+    os.makedirs(os.path.join(home, "projects", "NovaOS"))
+    env = {"HOME": home, "NOVA_LANG": "ru"}
+    with Desk("bm%d%s" % (os.getpid(), theme[0]), out, size=DESK, settings={"theme": theme, "dust": False}, env=env) as d:
+        began = time.monotonic()
+        b = Brain(d, extra=["--states"])
+        # Another chat shown: the four are watched from the sidebar only.
+        if not b.open(["--session", "2"]):
+            raise SystemExit("the window did not open")
+        b.place(*WINDOW)
+        win = b.window()["id"]
+
+        def shot(name):
+            d.ctl("pointer", 1400, 900)
+            d.settle()
+            d.shot("%s-%s" % (name, theme), "--window", win, "--frame")
+
+        def marks():
+            rows = [(n.name, n.description) for n in b.nodes() if n.name.startswith(CHATS)]
+            print("  %s: %s" % (theme, rows))
+            return rows
+
+        wait_for(lambda: len(marks()) == 4, 10)
+        print("  busy at %.0f s" % (time.monotonic() - began))
+        shot("m1-busy")
+        # fake_agentd stops two of them 60 s after it starts.
+        wait_for(lambda: sum(1 for _, v in marks() if v in ("готово", "не получилось")) == 2, 90)
+        time.sleep(0.5)
+        shot("m2-stopped")
+
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = args[0] if args else tempfile.mkdtemp(prefix="brain-states-look-")
+    own_session_bus()
+    for t in themes:
+        scene(t, out)
+    print(out)
+
+
+if __name__ == "__main__":
+    main()

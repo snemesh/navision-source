@@ -1,0 +1,16 @@
+[package]
+name = "nova-child"
+description = "A service process of the NovaOS compositor: started on demand, JSON lines over its stdin and stdout, gone with its parent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-launch.workspace = true
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

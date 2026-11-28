@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Settings are found around in as the v2 design has it
+(docs/design/settings-macos/v2/PLAN.md, «Боковая панель»).
+
+On a headless NovaOS of its own (1920×1080, light), Settings opened at
+Wi‑Fi:
+- the sidebar has the card «… Аккаунты и ключи» and then exactly the rows
+  of SIDEBAR, followed by the link to System Brain’s settings;
+- a press on each row opens its section: the same controls as
+  `open_settings` of its key shows;
+- the sections renamed keep their keys for agents: `open_settings voice`
+  shows «Диктовка», `sounds` «Звук», `report` «О системе»;
+- no label anywhere in Settings says «NovaOS» (the user's decision 3);
+- the Помощник's own window has the sections Settings no longer has.
+The search over the sidebar is checked by `check-settings-inventory`
+(every row title of every page is found, before and after).
+
+    cargo build --release --workspace --bins
+    scripts/check-settings-nav [OUT_DIR]
+
+Needs a GPU render node; never touches the desktop on the monitor.
+"""
+
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import Checks, Desk, need, wait_for  # noqa: E402
+import settings_inventory as inv  # noqa: E402
+
+# The rows under the card, in order (PLAN.md, accepted by the user 15.11;
+# «Телефон» since Настройки → Телефон, 7071716d1, 17.11):
+# the labels people read and the section key each opens.
+SIDEBAR = [("Wi‑Fi", "wifi"), ("Bluetooth", "bluetooth"), ("Телефон", "phone"),
+           ("Внешний вид", "appearance"), ("Обои", "wallpaper"), ("Стол и Док", "dock"), ("Мониторы", "monitors"),
+           ("Звук", "sounds"), ("Голос", "speech"), ("Диктовка", "voice"), ("Фокус", "focus"),
+           ("Клавиатура", "keyboard"), ("Мышь и трекпад", "mouse"),
+           ("Питание", "power"), ("О системе", "report"),
+           ("Терминал", "terminal"), ("Снимки и запись", "screenshots")]
+# The card over the rows opens Аккаунты; its label reads what it shows:
+# the letter, the user's name and «Аккаунты и ключи».
+CARD = "Аккаунты и ключи"
+# Sections the system Settings no longer show (decision 4): what the
+# Помощник's own window holds.
+ASSISTANT_ONLY = ["agents", "roles", "limits", "behavior", "security", "summary", "assistant_look"]
+
+
+def page_of(d, frame):
+    """The page's controls as a set of (role, label), once still."""
+    return {(c["role"], c["label"]) for c in inv.still_controls(d, frame)[1] if not c["action"].startswith("SettingsNav(")}
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="settings-nav-")
+    need(inv.APP, "nova-settings")
+    checks = Checks()
+    home = os.path.join(out, "home")
+    os.makedirs(home, exist_ok=True)
+    with Desk("sn%d" % os.getpid(), out, size=inv.SIZE, settings=dict(inv.LOOK, theme="light", welcomed=True),
+              env={"NOVA_SYSD_FAKE": "", "HOME": home}) as d:
+        conn = inv.Conn(d)
+        frame = inv.show(d, conn, "settings", "nova-settings", "wifi")
+        checks.check(bool(frame), "Settings open")
+        if not frame:
+            checks.finish(out)
+        inv.still_controls(d, frame)
+        # Top to bottom as drawn: `nova-ctl hits` lists the topmost place
+        # first, which is not the reading order.
+        side = sorted((h for h in inv.hits(d) if h.get("role") and inv.inside(h, frame) and h["action"].startswith("Settings(Section(")),
+                      key=lambda h: (h["y"], h["x"]))
+        labels = [s["label"] for s in side]
+        card = [l for l in labels if CARD in l]
+        checks.check(len(card) == 1 and labels.index(card[0]) == 0, "the card «%s» tops the sidebar: %s" % (CARD, labels[:2]))
+        rows = [l for l in labels if CARD not in l]
+        # System Brain opens its own window (check-settings-app). Every preceding row opens a page here.
+        expected = [label for label, _ in SIDEBAR] + ["System Brain"]
+        checks.check(rows == expected, "the section rows and the System Brain link are in order: %s" % rows)
+        checks.check(not any("Помощник" in l for l in labels), "no row «Помощник»")
+        d.shot("sidebar")
+
+        # The page each key shows when an agent opens it, then the same
+        # page reached by a press on its row: the same controls.
+        want = {}
+        for _, key in SIDEBAR:
+            inv.show(d, conn, "settings", "nova-settings", key)
+            want[key] = page_of(d, frame)
+        for label, key in SIDEBAR:
+            h = next((h for h in inv.hits(d, "Settings(Section(") if inv.inside(h, frame) and h.get("label") == label), None)
+            if not h:
+                checks.check(False, "the row «%s» is there to press" % label)
+                continue
+            inv.press(d, h)
+            got = wait_for(lambda: page_of(d, frame) == want[key] or None)
+            checks.check(bool(got) and bool(want[key]), "a press on «%s» opens the page of %s (%d controls)" % (label, key, len(want[key])))
+            said = sorted(l for _, l in want[key] if "NovaOS" in l)
+            checks.check(not said, "«%s»: no «NovaOS» in its labels: %s" % (label, said))
+        # Renamed sections keep their keys: an agent's open_settings of the
+        # old key shows the page the renamed row opens.
+        for key, label in (("voice", "Диктовка"), ("sounds", "Звук"), ("report", "О системе")):
+            inv.show(d, conn, "settings", "nova-settings", key)
+            got = wait_for(lambda: page_of(d, frame) == want[key] or None)
+            checks.check(bool(got), "open_settings %s shows «%s»" % (key, label))
+
+        afr = inv.show(d, conn, "assistant", "nova-assistant-settings", "agents")
+        if afr:
+            side, _ = inv.still_controls(d, afr)
+            checks.check(len(side) >= len(ASSISTANT_ONLY), "the Помощник's window lists its sections: %s" % [s["label"] for s in side])
+            d.shot("assistant")
+        conn.close()
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,56 @@
+# The phone's registration authority (crates/nova-phone-authd,
+# docs/phone/b2-authd-adapters.md): holds the computer's identity key and the
+# registry of phones in /var/lib/novaos/phone (root, 0700) and signs a
+# registration only after the user allowed it in NovaOS's protected window.
+# D-Bus starts it on the first call to org.novaos.Phone1
+# (org.novaos.Phone1.service); it stops by itself when idle and nobody follows
+# its feed. Installed with scripts/install-phone.
+[Unit]
+Description=NovaOS phone registration authority
+After=dbus.service polkit.service
+
+[Service]
+Type=dbus
+BusName=org.novaos.Phone1
+ExecStart=/usr/local/libexec/nova-phone-authd
+# A service asked to make way for a newer program (`Retire`, from
+# scripts/install-phone --keep-running) ends with 75 once nothing is in
+# progress: it is started again at once, now the new program, so the owner
+# that follows its feed finds it back by itself. Nothing else restarts it:
+# an idle stop ends with 0 and waits for the next call.
+RestartForceExitStatus=75
+SuccessExitStatus=75
+RestartSec=0
+# It needs the system bus and its own directory, nothing else (checked in the
+# code, docs/phone/b2-authd-adapters.md «The unit»): it writes only in
+# /var/lib/novaos/phone (registry, its `.new` and the `pending` marker; the
+# directory is made by `init` at install, never here), logs to stderr, opens
+# only the system bus (AF_UNIX, a path socket, so a private network namespace
+# keeps it), runs no generated code, and re-executes /proc/self/exe once when
+# a loader variable is set (nova-envguard). As root it owns its files, so it
+# needs no capability.
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/novaos/phone
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX

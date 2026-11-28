@@ -1,0 +1,29 @@
+[package]
+name = "nova-sysd"
+description = "System state for NovaOS's control centre (Wi-Fi, Bluetooth, sound, brightness, batteries), in a process apart from the compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nova-sysd"
+path = "src/main.rs"
+
+[dependencies]
+nova-log.workspace = true
+nova-panic.workspace = true
+nova-child = { path = "../nova-child" }
+nova-packages = { path = "../nova-packages" }
+nova-root = { path = "../nova-root" }
+nova-system = { path = "../nova-system" }
+nova-wifi = { path = "../nova-wifi" }
+nova-watch.workspace = true
+async-channel = "2"
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[lints]
+workspace = true

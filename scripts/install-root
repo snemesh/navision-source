@@ -1,0 +1,86 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# NovaOS's root broker (crates/nova-rootd, docs/ROOT.md): agents get root
+# through `sudo` (nova-sudo), and the user allows each command with a
+# password in NovaOS's dialog, which shows the command whole. Build it, then
+# run once as root:
+#
+#   cargo build --release -p nova-rootd -p nova-root
+#   sudo scripts/install-root            install, or update after a rebuild
+#   sudo scripts/install-root remove     take it away
+#
+# The broker is copied to /usr/local/libexec, owned by root: it runs as root,
+# so it never runs from this user-writable checkout. D-Bus starts it on the
+# first command and it stops by itself when idle, so nothing runs until then.
+set -eu
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+BIN=/usr/local/libexec/nova-rootd
+UNIT=/etc/systemd/system/nova-rootd.service
+ACTIVATION=/usr/share/dbus-1/system-services/org.novaos.Root1.service
+POLICY=/usr/share/dbus-1/system.d/org.novaos.Root1.conf
+ACTIONS=/usr/share/polkit-1/actions/org.novaos.root.policy
+
+# What it is, one `FROM TO MODE` a line, FROM inside this checkout or release.
+# The install below copies them; scripts/refresh-root-services reads them
+# (`--files`, no root needed) to bring an installed copy to a new release.
+files() {
+    cat <<EOF
+target/release/nova-rootd $BIN 0755
+session/nova-rootd.service $UNIT 0644
+session/org.novaos.Root1.service $ACTIVATION 0644
+session/org.novaos.Root1.conf $POLICY 0644
+session/org.novaos.root.policy $ACTIONS 0644
+EOF
+}
+
+if [ "${1:-}" = --files ]; then
+    files
+    exit 0
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Нужны права root: sudo $0 ${1:-}" >&2
+    exit 1
+fi
+
+# D-Bus rereads its policy and activation files.
+reload_bus() {
+    busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig >/dev/null 2>&1 \
+        || systemctl reload dbus 2>/dev/null || true
+}
+
+case "${1:-}" in
+    '') ;;
+    remove)
+        systemctl stop nova-rootd.service 2>/dev/null || true
+        rm -f "$BIN" "$UNIT" "$ACTIVATION" "$POLICY" "$ACTIONS"
+        systemctl daemon-reload
+        reload_bus
+        echo "Брокер root NovaOS убран: команды агентов от имени root больше не идут."
+        exit 0
+        ;;
+    *) sed -n '9,11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+
+BUILT="$ROOT/target/release/nova-rootd"
+if [ ! -x "$BUILT" ]; then
+    echo "Сначала соберите брокер: cd $ROOT && cargo build --release -p nova-rootd -p nova-root" >&2
+    exit 1
+fi
+
+# A running broker keeps the old binary until it stops.
+systemctl stop nova-rootd.service 2>/dev/null || true
+files | while read -r from to mode; do
+    install -D -o root -g root -m "$mode" "$ROOT/$from" "$to"
+done
+systemctl daemon-reload
+reload_bus
+
+echo "Готово: брокер root NovaOS установлен ($BIN)."
+if busctl --system introspect org.novaos.Root1 /org/novaos/Root1 >/dev/null 2>&1; then
+    echo "Брокер отвечает. Проверка: $ROOT/target/release/nova-sudo id — NovaOS спросит пароль."
+else
+    echo "Брокер не ответил: journalctl -u nova-rootd" >&2
+fi

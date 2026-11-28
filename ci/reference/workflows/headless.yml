@@ -1,0 +1,380 @@
+# The headless scenarios (`scripts/check-ci`): a NovaOS of their own, in
+# Ubuntu 26.04 as on NovaOS's machines (scripts/ci-container), on Mesa's
+# software renderer, since runners have no GPU — and one on vkms, the
+# kernel's virtual display, for the way frames take to a monitor
+# (`scripts/check-kms`). Each pull request
+# runs the quick set and check-hitch; every night and by hand, all of them,
+# and every night Remote Navision's motions caught midway.
+#
+# A pull request's run (and a hand-run with `split`) is split in three jobs
+# side by side (`check-ci --part`): `lane` — check-kms, which needs the VM's one vkms card, and
+# check-hitch, whose counted numbers grow on a loaded machine — on the one
+# runner with `novaos-ci-headless`; the other checks, in two halves, on the
+# runners with `novaos-ci-parts`, which the first one is not (docs/CI-VM.md). A push to main only builds and packs the
+# release, which needs no vkms, so it takes any runner too.
+# Both compare with the CI baseline in docs/test-baseline/ci/; a manual run
+# with `record` on main writes a new one to commit, kept with the run's files.
+#
+# What the scenarios leave (logs, frames, reports) and main's release stay on
+# build-node's disk, not in GitHub's artifact storage (scripts/ci-artifacts,
+# docs/CI-VM.md «Artifacts»): `scripts/ci-artifacts RUN_ID` says where. Only
+# a job on GitHub's machine (CI_RUNS_ON switched back) uploads them to GitHub.
+#
+# A pull request that does not touch what the scenarios start (another
+# app, the docs) skips them (scripts/ci-affected). The release build is
+# cached whole, crates of the workspace too: each push to main builds and
+# saves it, every night starts from nothing, and a pull request rebuilds
+# only the crates changed since main's build (scripts/ci-mtimes).
+name: Headless
+
+on:
+  pull_request:
+    # closed only ends what still waits: its run joins the pull request's
+    # concurrency group, which cancels the waiting one, and does nothing itself.
+    # A merged pull request's run would otherwise still take a runner.
+    types: [opened, synchronize, reopened, closed]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      set:
+        description: "quick or full"
+        default: full
+      record:
+        description: "write the results as the new baseline (artifact)"
+        type: boolean
+        default: false
+      split:
+        description: "in the three parts of a train's batch (lane, checks-a, checks-b), not whole on one runner"
+        type: boolean
+        default: false
+      jobs:
+        description: "checks side by side in a part (check-ci --jobs): a number or auto, or empty for NOVA_CI_JOBS, else 1 (one at a time)"
+        default: ""
+
+concurrency:
+  group: headless-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  # main's builds all finish: each saves the cache the pull requests start from.
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+permissions:
+  contents: read
+  # A branch's hand-run looks for the train's open batch.
+  pull-requests: read
+  # scripts/ci-train base: the runs of the checked batch.
+  actions: read
+
+env:
+  RUST_TOOLCHAIN: "1.99.1"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  # Optimised as on the build server, but without link-time optimisation
+  # and in parallel codegen units: the build takes a fraction of the time,
+  # and the scenarios count work (pixels shaded, glass made), not speed.
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  NOVA_SOFTWARE_RENDER: "1"
+  # foot will not start without a UTF-8 locale.
+  LANG: C.UTF-8
+  # llvmpipe threads: all of the runner's cores.
+  LP_NUM_THREADS: "4"
+
+jobs:
+  changes:
+    name: what changed
+    # A pull request's scenarios run in the train's batch (docs/TRAIN.md), not
+    # on each pull request: one run for all that waited, not one for each.
+    # A hand-run (workflow_dispatch) still checks any branch.
+    if: github.event.action != 'closed' && (github.event_name != 'pull_request' || github.head_ref == 'train')
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","novaos-ci"]') }}
+    timeout-minutes: 5
+    outputs:
+      headless: ${{ steps.affected.outputs.headless }}
+      # The checks the pull request's change reaches, and the parts that have one (scripts/ci-affected).
+      checks: ${{ steps.affected.outputs.checks }}
+      parts: ${{ steps.affected.outputs.parts }}
+    steps:
+      # A hand-run of a branch is an experiment: it waits for a free train, not
+      # the train for it. On 2026-11-11 two of them took the one headless runner
+      # for half an hour while a batch waited for its lane.
+      - name: A branch's hand-run gives way to the train's batch
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          open=$(gh pr list -R "$GITHUB_REPOSITORY" --head train --state open --json number -q length)
+          if [ "$open" != 0 ]; then
+            echo "::error::The train checks a batch now (docs/TRAIN.md): run this again when it has landed (scripts/ci-train status)."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          clean: ${{ runner.environment == 'github-hosted' }}
+      - name: On our own machine the last job's leftovers go, its build stays
+        if: runner.environment != 'github-hosted'
+        run: scripts/ci-own-machine
+      # cargo metadata: GitHub's machine has a Rust, ours has only what a job installs.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - id: affected
+        # The train's batch moved onto a new main checks what main brought since
+        # the checked batch (scripts/ci-train base); a pull request, its change.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci-affected ${{ github.event_name == 'pull_request' && '"$(scripts/ci-train base)"' || '--all' }}
+
+  headless:
+    name: >-
+      headless ${{ github.event_name == 'push' && 'build' || github.event_name == 'pull_request' && 'quick' || inputs.set || 'full' }}${{
+      matrix.part != 'all' && format(' ({0})', matrix.part) || '' }}
+    needs: changes
+    if: needs.changes.outputs.headless == 'true'
+    strategy:
+      # One part red does not stop the others: the pull request learns all at once.
+      fail-fast: false
+      matrix:
+        # A pull request (and a hand-run with `split`) in the parts its change reaches.
+        # The night's full set and other hand-runs go in two jobs: the lane (check-kms,
+        # check-hitch) on the headless runner, the rest on a parts runner. In one job
+        # they held the one headless runner for an hour and a half, and every
+        # train batch waited for its lane behind them (2026-11-11). A run that
+        # records a baseline stays whole: check-ci --record needs every check.
+        part: ${{ fromJSON((github.event_name == 'pull_request' || inputs.split) && needs.changes.outputs.parts
+          || github.event_name != 'push' && !inputs.record && '["lane","checks"]' || '["all"]') }}
+    # The vkms card is the headless runner's alone; everything else runs on any.
+    runs-on: >-
+      ${{ fromJSON(github.event_name != 'push' && (matrix.part == 'lane' || matrix.part == 'all')
+      && (vars.CI_RUNS_ON_HEADLESS || vars.CI_RUNS_ON || '["self-hosted","linux","novaos-ci-headless"]')
+      || startsWith(matrix.part, 'checks') && (vars.CI_RUNS_ON || '["self-hosted","linux","novaos-ci-parts"]')
+      || vars.CI_RUNS_ON || '["self-hosted","linux","novaos-ci"]') }}
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 60 || 180 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: ${{ runner.environment == 'github-hosted' }}
+          # Phone compatibility scenarios build the codec from earlier releases.
+          fetch-depth: ${{ github.event_name != 'push' && (startsWith(matrix.part, 'checks') || matrix.part == 'all') && '0' || '1' }}
+      - name: On our own machine the last job's leftovers go, its build stays
+        if: runner.environment != 'github-hosted'
+        run: scripts/ci-own-machine ${{ github.event_name == 'schedule' && '--fresh' || '' }}
+      # The build and the scenarios run in Ubuntu 26.04, the system NovaOS
+      # runs on (scripts/ci-container; its packages: scripts/ci-packages).
+      # Its bubblewrap makes the agents' sandbox as on a desktop: the
+      # runner's AppArmor would refuse it user namespaces.
+      - name: User namespaces for bubblewrap
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      # The newest build of main with this Cargo.lock, else of main at all.
+      # The nightly run builds from nothing, so what is cached never grows stale.
+      - name: Cache (restore)
+        if: github.event_name != 'schedule' && runner.environment == 'github-hosted'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: rel26-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            rel26-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-
+            rel26-${{ env.RUST_TOOLCHAIN }}-
+      - name: Only what changed since the builds kept in target/ is new
+        run: scripts/ci-mtimes
+      # The session's terminal is NovaOS's foot 1.25 (vendor/foot): the
+      # scenarios run it as `foot`, as the desktop does. Built once per source
+      # tree on the machine (scripts/ci-release): the other parts of the pull
+      # request and its re-runs take the same build. On our own machine rustc
+      # goes through its compile cache (sccache, scripts/ci-own-machine), at
+      # /work/NovaOS on every runner, so a crate any of them built comes from
+      # it; the container prints its hits and misses at the end.
+      - name: Build (release, as the scenarios run it)
+        run: |
+          scripts/ci-release ${{ github.event_name == 'schedule' && '--fresh' || '' }} scripts/ci-container sh -c 'cargo build --release --locked --workspace --bins --examples &&
+            cargo build --release --locked -p nova-gtk3-module --lib && scripts/build-foot'
+      # The build of each push to main is NovaOS's release for other
+      # machines too (docs/INSTALL.md): packed in the same Ubuntu 26.04, so
+      # it names the packages there, and published by the job below.
+      - name: Pack the release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: scripts/ci-container scripts/pack-release "$RUNNER_TEMP/release"
+      # For the release job below, on build-node's disk (scripts/ci-artifacts).
+      - name: Keep the release
+        id: release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: scripts/ci-artifacts put --job build novaos-release "$RUNNER_TEMP/release"
+      - name: Upload the release (GitHub's machine)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.release.outputs.kept != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: novaos-release
+          path: ${{ runner.temp }}/release
+          retention-days: 3
+      - name: Cache (save)
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && runner.environment == 'github-hosted'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: rel26-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+      # A display of the check's own for scripts/check-kms: vkms, with
+      # cursor and overlay planes and a writeback connector to read back
+      # what it composed. Only its card is opened up; the runner's own
+      # display card is left as it is.
+      # Only where check-kms runs (lane, all): reloading vkms under another job's check would pull its card away.
+      - name: A virtual display (vkms)
+        if: github.event_name != 'push' && (matrix.part == 'lane' || matrix.part == 'all')
+        run: |
+          # Already loaded (our own machine loads it at boot): again, with these options.
+          # The pair of a run before holds the module: down first.
+          sudo scripts/vkms-pair down 2>/dev/null || true
+          sudo modprobe -r vkms 2>/dev/null || true
+          sudo modprobe vkms enable_cursor=1 enable_overlay=1 enable_writeback=1
+          # udev gives the new card its mode: after it, or ours is undone.
+          sudo udevadm settle
+          for card in /sys/class/drm/card[0-9]*; do
+            # A platform device (its driver is vkms) or, on newer kernels, a faux one (it is vkms).
+            if [ "$(basename "$(readlink -f "$card/device")")" = vkms ] || [ "$(basename "$(readlink -f "$card/device/driver")")" = vkms ]; then
+              sudo chmod 666 "/dev/dri/$(basename "$card")"
+            fi
+          done
+          # Two more for scripts/check-multi-gpu (a GPU that draws, one that only
+          # shows): made in configfs, which a kernel before 6.17 lacks — the check
+          # then skips and says so.
+          sudo scripts/vkms-pair up || echo "no vkms pair: check-multi-gpu skips"
+          ls -l /dev/dri
+      # Memory as dmabufs for scripts/check-capture: NovaOS on llvmpipe
+      # draws captures into the udmabufs its test client makes, as into a
+      # GPU's buffers on a desktop.
+      - name: dmabufs without a GPU (udmabuf)
+        if: github.event_name != 'push' && (startsWith(matrix.part, 'checks') || matrix.part == 'all')
+        run: |
+          [ -e /dev/udmabuf ] || sudo modprobe udmabuf
+          sudo chmod 666 /dev/udmabuf
+          ls -l /dev/udmabuf
+      # Inside a part the checks can run side by side (check-ci --jobs,
+      # scripts/ci_pool.py): the variable NOVA_CI_JOBS or a hand-run's `jobs`
+      # sets how many. One at a time unless set: three in each half took a half
+      # from 5 min to 3.4, but put the VM's 12 threads at a load of 35–40, and
+      # check-input-latency, judged "alone" while the other half's checks ran,
+      # went red (run 42959091586, 2026-11-11; scripts/ci_pool.py).
+      # The scenarios get the CPU before the other runners' builds beside them
+      # (scripts/ci-container, NOVA_CI_CPU_WEIGHT): the lane, which counts
+      # frames, before the halves. Builds run at 50 (scripts/ci-vm-provision).
+      - name: Scenarios
+        if: github.event_name != 'push'
+        env:
+          NOVA_CI_CPU_WEIGHT: ${{ (matrix.part == 'lane' || matrix.part == 'all') && '1000' || '400' }}
+        run: >-
+          scripts/ci-container
+          scripts/check-ci
+          --set ${{ github.event_name == 'pull_request' && 'quick' || inputs.set || 'full' }}
+          --part ${{ matrix.part }}
+          --only "${{ github.event_name == 'pull_request' && needs.changes.outputs.checks || 'all' }}"
+          --jobs ${{ inputs.jobs || vars.NOVA_CI_JOBS || '1' }}
+          ${{ inputs.record && '--record' || '' }}
+          "$RUNNER_TEMP/headless"
+      # Every night, after the scenarios: Remote Navision's client caught
+      # midway through each motion against NovaOS's own picture of the
+      # moment (`scripts/check-remote-app --motion-only`). NovaOS's pictures
+      # of each motion are taken over again until they cover its moment
+      # densely, however slow the runner, so the client is held against the
+      # two it falls between. Not in a pull request's quick set: a dozen
+      # motions run several times each, minutes on a loaded runner.
+      - name: Remote Navision's motions midway
+        if: ${{ !cancelled() && github.event_name == 'schedule' && matrix.part != 'lane' }}
+        run: scripts/ci-container scripts/check-remote-app "$RUNNER_TEMP/headless/remote-motion" --motion-only
+      # Logs, frames and reports on build-node's disk; where they are and the
+      # checks that failed go to the job's summary.
+      - name: Logs and reports
+        id: logs
+        if: always() && github.event_name != 'push'
+        # Logs are for reading, not a check: they must not turn green scenarios red.
+        continue-on-error: true
+        run: scripts/ci-artifacts put --job "headless-${{ matrix.part }}" logs "$RUNNER_TEMP/headless" docs/test-baseline/ci
+      - name: Logs and reports (GitHub's machine)
+        if: always() && github.event_name != 'push' && steps.logs.outputs.kept != 'true'
+        # A full artifact quota of the account (#1303, 2026-11-12) must not turn green scenarios red.
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: headless-${{ github.run_id }}-${{ matrix.part }}
+          # Logs, numbers and reports; the screenshots (1.5 GB a full run) stay out.
+          path: |
+            ${{ runner.temp }}/headless
+            !${{ runner.temp }}/headless/**/*.png
+            docs/test-baseline/ci
+          # Short: the account's artifact quota fills with old runs' logs (#1303).
+          retention-days: 5
+
+  # The release anyone installs from (scripts/get-novaos): `latest-main`
+  # always holds the newest main that built. Only this job may write
+  # NovaOS's releases (Remote Navision's Mac app is remote.yml's).
+  release:
+    name: release
+    needs: headless
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","novaos-ci"]') }}
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: release-latest-main
+      cancel-in-progress: false
+    steps:
+      # The headless job kept it on build-node's disk (scripts/ci-artifacts),
+      # which this runner sees too; from GitHub only when that job ran there.
+      # The job's temp folder: on our runner the workspace stays from job to job.
+      - name: Take the release
+        id: take
+        run: |
+          kept=/srv/ci-artifacts/$GITHUB_RUN_ID/build/novaos-release
+          if [ -d "$kept" ]; then
+            cp -r "$kept" "$RUNNER_TEMP/release"
+            echo "found=true" >>"$GITHUB_OUTPUT"
+          fi
+      - if: steps.take.outputs.found != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: novaos-release
+          path: ${{ runner.temp }}/release
+      - name: Publish latest-main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          # A newer main may have published already: an older one leaves it be.
+          if gh release view latest-main --json targetCommitish -q .targetCommitish >current 2>/dev/null; then
+            now=$(cat current)
+            if [ -n "$now" ] && [ "$now" != "$GITHUB_SHA" ] && gh api "repos/$GH_REPO/compare/$GITHUB_SHA...$now" -q .status | grep -qx ahead; then
+              echo "latest-main is already $now, newer than $GITHUB_SHA"
+              exit 0
+            fi
+          fi
+          notes="NovaOS main $(echo "$GITHUB_SHA" | cut -c1-8), built $(date -u +%Y-%m-%d). Install or update on Ubuntu 26.04 (docs/INSTALL.md):
+
+              gh release download latest-main -R $GH_REPO -p install.sh -O - | sh"
+          gh api -X PATCH "repos/$GH_REPO/git/refs/tags/latest-main" -f sha="$GITHUB_SHA" -F force=true >/dev/null 2>&1 \
+            || gh api "repos/$GH_REPO/git/refs" -f ref=refs/tags/latest-main -f sha="$GITHUB_SHA" >/dev/null
+          if gh release view latest-main >/dev/null 2>&1; then
+            gh release edit latest-main --title "NovaOS (main)" --notes "$notes" --target "$GITHUB_SHA"
+            gh release upload latest-main release/* --clobber
+          else
+            gh release create latest-main release/* --title "NovaOS (main)" --notes "$notes" --target "$GITHUB_SHA" --latest
+          fi
+      # Published: its copy on the disk is no longer needed (~the size of a release a push).
+      - name: Drop the kept release
+        if: always() && steps.take.outputs.found == 'true'
+        run: sudo -n rm -rf "/srv/ci-artifacts/$GITHUB_RUN_ID/build/novaos-release"

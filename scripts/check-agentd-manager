@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check #1613's accepted-chat lifecycle through a real isolated agentd.
+
+Uses check-agentd-promises' service/link helpers and fake ACP agent; no model,
+user service, user files, display or subscription. Unit tests additionally
+exercise dispatcher-door profile isolation and blocked knowledge discovery.
+
+  cargo build -p nova-agentd
+  scripts/check-agentd-manager --bin target/debug [OUT_DIR]
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Reuse the existing protocol harness, including its bounded test-step waits.
+import importlib.machinery
+import importlib.util
+
+
+def helpers():
+    path = os.path.join(os.path.dirname(__file__), "check-agentd-promises")
+    loader = importlib.machinery.SourceFileLoader("promises", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+
+def settings_scenario(h, link, sock, project, work, fake_log, check):
+    """The same protocol the UI uses, plus actual startup instructions and ack."""
+    defaults = {"kind": "defaults"}
+    own = {"kind": "project", "id": project}
+    system = {"kind": "system"}
+
+    def command(value):
+        reply = link.ask({"op": "dispatcher_settings", "command": value})
+        check("settings command: " + value["action"], reply.get("kind") == "dispatcher_settings")
+        return reply["snapshot"]
+
+    def save(scope, revision, text):
+        return command({"action": "save", "scope": scope, "expected_revision": revision,
+                        "settings": {"instructions": text}, "reason": "isolated scenario"})
+
+    save(defaults, 0, "DEFAULT_MANAGER_MARKER")
+    save(own, 0, "PROJECT_MANAGER_MARKER")
+    save(system, 0, "SYSTEM_MANAGER_MARKER")
+    snapshot = command({"action": "get", "scope": own})
+    check("project inherits defaults", "DEFAULT_MANAGER_MARKER" in snapshot["effective"]["instructions"])
+    system_snapshot = command({"action": "get", "scope": system})
+    check("system rules stay independent", "DEFAULT_MANAGER_MARKER" not in system_snapshot["effective"]["instructions"])
+
+    def run(sid, words):
+        watch = h.Watch(sock, sid)
+        check("scenario message accepted", link.ask({"op": "say", "id": sid, "text": words}).get("kind") == "ok")
+        watch.until("configured fake agent turn", h.kind("turn_finished"))
+
+    disp = link.ask({"op": "dispatcher", "project": project})["id"]
+    run(disp, "manager scope probe")
+    ordinary = link.ask({"op": "create", "provider": "fake-acp", "cwd": work, "autonomy": "ask"})["id"]
+    joined = link.ask({"op": "join_project", "id": ordinary, "project": project})
+    check("ordinary chat joins the project explicitly", joined.get("kind") == "ok")
+    run(ordinary, "ordinary scope probe")
+    system_id = link.ask({"op": "dispatcher", "provider": "fake-acp"})["id"]
+    run(system_id, "system scope probe")
+    with open(fake_log) as file:
+        messages = [json.loads(line) for line in file]
+    prompts = [(message["params"]["sessionId"], "".join(part.get("text", "") for part in message["params"]["prompt"]))
+               for message in messages if message.get("method") == "session/prompt"]
+
+    def context_for(probe):
+        # ACP sends instructions only on the first turn. Task updates can
+        # start the dispatcher before this probe, in the same CLI session.
+        session = next(sid for sid, text in prompts if probe in text)
+        return "\n".join(text for sid, text in prompts if sid == session)
+
+    manager = context_for("manager scope probe")
+    ordinary_text = context_for("ordinary scope probe")
+    system_text = context_for("system scope probe")
+    check("dispatcher starts with effective rules", "DEFAULT_MANAGER_MARKER" in manager and "PROJECT_MANAGER_MARKER" in manager)
+    check("ordinary chat gets project context", "ALL_AGENTS_MARKER" in ordinary_text)
+    check("ordinary chat gets no manager-only rules", "MANAGER_MARKER" not in ordinary_text)
+    check("system starts with its own rules", "SYSTEM_MANAGER_MARKER" in system_text and "DEFAULT_MANAGER_MARKER" not in system_text)
+    before = command({"action": "get", "scope": own})
+    applied = next(item["revision"] for item in before["running"] if item["session"] == disp)
+    check("successful launch acknowledges saved revision", applied == before["saved"])
+    changed = save(own, before["record"]["revision"], "PROJECT_MANAGER_NEXT_MARKER")
+    running = next(item["revision"] for item in changed["running"] if item["session"] == disp)
+    check("saving does not claim the running agent applied new rules", running == applied and running != changed["saved"])
+
+
+def main():
+    h = helpers()
+    args = sys.argv[1:]
+    bin_dir = os.path.abspath(h.acp.bins(args))
+    out = os.path.abspath(args[0] if args else tempfile.mkdtemp(prefix="check-manager-"))
+    os.makedirs(out, exist_ok=True)
+    checks = []
+
+    def check(label, condition):
+        checks.append({"name": label, "ok": bool(condition)})
+        print(("ok   " if condition else "FAIL ") + label, flush=True)
+        if not condition:
+            raise h.Fail(label)
+
+    with tempfile.TemporaryDirectory(prefix="nmgr-", dir="/tmp") as root:
+        home, runtime = [os.path.join(root, d) for d in ("home", "run")]
+        config, state, work = [os.path.join(home, d) for d in ("config", "state", "work")]
+        for directory in (os.path.join(config, "nova"), state, work, runtime):
+            os.makedirs(directory, mode=0o700)
+        sock = os.path.join(runtime, "agent.sock")
+        agents_dir = os.path.join(state, "agents")
+        # In a folder of the home: the cage keeps /tmp, where the home lies, read-only.
+        os.makedirs(os.path.join(home, "log"))
+        fake_log = os.path.join(home, "log", "fake.log")
+        agents = {"github": "off", "agents": [{
+            "id": "fake-acp", "label": "Fake ACP", "command": shutil.which("python3"), "args": [h.FAKE],
+            "modes": {"auto": "yolo"}, "env": {"FAKE_ACP_LOG": fake_log},
+        }]}
+        with open(os.path.join(config, "nova", "agents.json"), "w") as file:
+            json.dump(agents, file)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("NOVA_") and k not in (
+            "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")}
+        env.update(HOME=home, XDG_CONFIG_HOME=config, XDG_STATE_HOME=state, XDG_RUNTIME_DIR=runtime,
+                   XDG_CACHE_HOME=os.path.join(home, "cache"), XDG_DATA_HOME=os.path.join(home, "data"), NOVA_AGENT_SOCKET=sock,
+                   NOVA_SANDBOX=h.acp.CAGED)
+        service = None
+        try:
+            with open(os.path.join(out, "agentd.log"), "w") as log:
+                service = h.start_service(bin_dir, sock, agents_dir, env, log, out)
+                link = h.Link(sock)
+                roles = {"dispatcher": {"provider": "fake-acp"}, "tasks": {"provider": "fake-acp"}}
+                project = link.ask({"op": "save_project", "project": {"name": "Manager check", "folders": [work], "roles": roles, "instructions": "ALL_AGENTS_MARKER"}})
+                check("project created", project.get("kind") == "project")
+                disp = link.ask({"op": "dispatcher", "project": project["project"]["id"]})["id"]
+                link.ask({"op": "rest", "id": disp, "rest": True})
+                chat = link.ask({"op": "create", "provider": "fake-acp", "cwd": work, "autonomy": "ask"})["id"]
+                watch = h.Watch(sock, chat)
+
+                def say(text):
+                    check("input accepted: " + text, link.ask({"op": "say", "id": chat, "text": text}).get("kind") == "ok")
+                    watch.until("fake agent turn end", h.kind("turn_finished"))
+
+                def write(change):
+                    check("goal change saved", link.ask({"op": "goal", "id": chat, "change": change}).get("kind") == "ok")
+
+                def goal():
+                    entries = link.ask({"op": "ledger"})["entries"]
+                    return next(e["goal"] for e in entries if e["id"] == chat)
+
+                say("Fix search")
+                write({"goal": "Search works", "done_when": "Search scenario passes", "status": "reached", "note": "Accepted on stand"})
+                accepted = goal()
+                say("Спасибо!")
+                thanked = goal()
+                check("standalone thanks does not request another acceptance", thanked.get("input", 0) == accepted.get("input", 0))
+                check("thanks keeps the accepted goal", thanked["status"] == "reached")
+                say("Спасибо, теперь исправь экспорт")
+                pending = goal()
+                check("a new request after acceptance is pending", pending["input"] > pending["seen"])
+                write({"goal": "Export works", "done_when": "Exported file opens"})
+                current = goal()
+                check("new goal is open", current["goal"] == "Export works" and current["status"] == "open")
+                check("previous acceptance and evidence retained", current["history"][0]["goal"] == "Search works"
+                      and current["history"][0]["notes"][0]["text"] == "Accepted on stand")
+                settings_scenario(h, link, sock, project["project"]["id"], work, fake_log, check)
+                h.stop_service(service)
+                service = None
+                service = h.start_service(bin_dir, sock, agents_dir, env, log, out)
+                link = h.Link(sock)
+                restored = goal()
+                check("goal and previous acceptance survive restart", restored == current)
+        except (h.Fail, KeyError, OSError) as error:
+            print("FAIL: " + str(error), file=sys.stderr)
+            checks.append({"name": str(error), "ok": False})
+        finally:
+            if service is not None:
+                h.stop_service(service)
+            if os.path.exists(fake_log):
+                shutil.copyfile(fake_log, os.path.join(out, "fake.log"))
+            with open(os.path.join(out, "results.json"), "w") as file:
+                json.dump(checks, file, ensure_ascii=False, indent=2)
+    return 0 if checks and all(c["ok"] for c in checks) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

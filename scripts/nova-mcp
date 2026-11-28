@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# NovaOS's MCP server (crates/nova-mcp) for any agent: windows, desktops, the
+# screenshotter, projects and system state. scripts/install-mcp registers this
+# with Claude Code and Codex. It runs the installed release's nova-mcp
+# (/usr/lib/novaos/current, scripts/promote), so every install reaches the
+# next agent session; the build in this checkout first only under a session
+# run from a checkout (NOVA_DEV_BUILD, scripts/nova-session). Without a
+# release: this checkout's build, else the spare one, else nova-mcp from PATH.
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+RELEASE="${NOVA_RELEASE_DIR:-/usr/lib/novaos/current}/target/release/nova-mcp"
+OWN="$ROOT/target/release/nova-mcp"
+SAFE="${NOVA_SAFE_DIR:-$HOME/.local/lib/nova/safe}/nova-mcp"
+# Run $1 with the rest as its arguments, if it is there.
+run() { if [ -x "$1" ]; then exec "$@"; fi; }
+if [ -n "${NOVA_DEV_BUILD:-}" ]; then
+    run "$OWN" "$@"
+fi
+run "$RELEASE" "$@"
+run "$OWN" "$@"
+run "$SAFE" "$@"
+exec nova-mcp "$@"

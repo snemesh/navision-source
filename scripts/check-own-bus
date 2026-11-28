@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that a private session bus of a check leaves the session's
+accessibility bus alone (#679), without a GPU and without a NovaOS.
+
+A stand-in for the user's session: a session bus in a runtime folder of
+its own, whose at-spi-bus-launcher has put the accessibility bus there,
+as the desktop's does at /run/user/UID/at-spi/. Then, with that folder as
+XDG_RUNTIME_DIR (as a check run by hand on the build server inherits it),
+a client asks a private bus for the accessibility bus — the way GTK and
+AccessKit apps do — once under what check-ci runs each check under
+(scripts/own-bus) and once under a bare dbus-run-session. Checked:
+
+- under check-ci's runner the private accessibility bus lives outside the
+  session's runtime folder, and the session's one still answers by its
+  address, during the run and after it;
+- the bare dbus-run-session is reported, not failed: it shows the harm
+  this check guards against (the session's socket taken, then gone).
+
+    scripts/check-own-bus [OUT_DIR]
+
+Needs dbus-run-session, gdbus and at-spi2-core. Takes a few seconds.
+"""
+
+import importlib.machinery
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+SKIP_CODE = 77
+LAUNCHERS = ("/usr/libexec/at-spi-bus-launcher", "/usr/lib/at-spi2-core/at-spi-bus-launcher")
+# The stand-in session's launcher answers in well under a second; the
+# limit only ends a launcher that never answers, and the check then fails
+# saying so. Generous for a loaded build server.
+LAUNCH_WAIT = 30.0
+# One client call on a private bus: the same answer from a launcher.
+CALL_WAIT = 30.0
+GET_ADDRESS = ["gdbus", "call", "--session", "-d", "org.a11y.Bus", "-o", "/org/a11y/bus", "-m", "org.a11y.Bus.GetAddress"]
+failures = []
+
+
+def skip(reason):
+    print("SKIP: " + reason)
+    sys.exit(SKIP_CODE)
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def runner():
+    """The prefix check-ci runs each check under."""
+    loader = importlib.machinery.SourceFileLoader("check_ci", os.path.join(SCRIPTS, "check-ci"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return list(mod.SESSION_BUS)
+
+
+def unquote(reply):
+    """gdbus prints `('unix:path=…,guid=…',)`."""
+    return reply.strip().removeprefix("('").removesuffix("',)")
+
+
+def socket_of(address):
+    for part in address.removeprefix("unix:").split(","):
+        if part.startswith("path="):
+            return part[len("path="):]
+    return None
+
+
+def ping(address):
+    r = subprocess.run(["gdbus", "call", "--address", address, "-d", "org.freedesktop.DBus", "-o", "/org/freedesktop/DBus",
+                        "-m", "org.freedesktop.DBus.Peer.Ping"], capture_output=True, text=True, timeout=CALL_WAIT)
+    return r.returncode == 0
+
+
+def clean_env(runtime):
+    env = {k: v for k, v in os.environ.items() if k not in ("AT_SPI_BUS_ADDRESS", "DBUS_SESSION_BUS_ADDRESS")}
+    env.update(XDG_RUNTIME_DIR=runtime, GSETTINGS_BACKEND="memory")
+    return env
+
+
+class Session:
+    """The stand-in for the user's session: its bus lives while stdin is open."""
+
+    def __init__(self, out):
+        self.runtime = tempfile.mkdtemp(prefix="nl.", dir="/tmp")
+        addr = os.path.join(self.runtime, "a11y.addr")
+        script = '%s > "%s" && read _' % (" ".join(GET_ADDRESS), addr)
+        self.log = open(os.path.join(out, "session-%s.log" % os.path.basename(self.runtime)), "w")
+        self.proc = subprocess.Popen(["dbus-run-session", "--", "sh", "-c", script], env=clean_env(self.runtime),
+                                     stdin=subprocess.PIPE, stdout=self.log, stderr=subprocess.STDOUT)
+        until = time.monotonic() + LAUNCH_WAIT
+        while not (os.path.exists(addr) and os.path.getsize(addr)):
+            if self.proc.poll() is not None or time.monotonic() > until:
+                self.close()
+                raise SystemExit("the stand-in session's accessibility bus did not start in %.0f s, see %s" % (LAUNCH_WAIT, self.log.name))
+            # A file appears, nothing to wake on: look 20 times a second, a few seconds at most.
+            time.sleep(0.05)
+        with open(addr) as f:
+            self.a11y = unquote(f.read())
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.stdin.close()
+            try:
+                self.proc.wait(timeout=CALL_WAIT)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.log.close()
+        shutil.rmtree(self.runtime, ignore_errors=True)
+
+
+def trial(out, prefix):
+    """(the private accessibility bus's address, the session's still answers
+    during the run, and after it) for a client under `prefix`."""
+    session = Session(out)
+    try:
+        inner = 'a=$(%s) || exit 1; echo "$a"; gdbus call --address "%s" -d org.freedesktop.DBus -o /org/freedesktop/DBus -m org.freedesktop.DBus.Peer.Ping >/dev/null && echo during-ok' % (
+            " ".join(GET_ADDRESS), session.a11y)
+        r = subprocess.run([*prefix, "sh", "-c", inner], env=dict(os.environ, XDG_RUNTIME_DIR=session.runtime),
+                           capture_output=True, text=True, timeout=CALL_WAIT * 3)
+        lines = r.stdout.splitlines()
+        private = unquote(lines[0]) if lines else ""
+        return session, private, "during-ok" in lines, ping(session.a11y) and os.path.exists(socket_of(session.a11y) or "")
+    finally:
+        session.close()
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-own-bus-")
+    os.makedirs(out, exist_ok=True)
+    for tool in ("dbus-run-session", "gdbus"):
+        if not shutil.which(tool):
+            skip("%s is missing" % tool)
+    if not any(os.path.exists(p) for p in LAUNCHERS):
+        skip("at-spi2-core (at-spi-bus-launcher) is missing")
+    prefix = runner()
+    print("check-ci runs each check under: %s" % " ".join(os.path.relpath(p, SCRIPTS) if p.startswith(SCRIPTS) else p for p in prefix))
+
+    session, private, during, after = trial(out, prefix)
+    check(bool(private), "a client on the private bus got an accessibility bus: %s" % private)
+    where = socket_of(private) or ""
+    check(not where.startswith(session.runtime + "/"), "it lives outside the session's runtime folder (%s)" % where)
+    check(during, "the session's accessibility bus answers while the check runs")
+    check(after, "and after it ended, at its old address")
+
+    session, private, during, after = trial(out, ["dbus-run-session", "--"])
+    taken = (socket_of(private) or "").startswith(session.runtime + "/") and not after
+    print("  note  a bare dbus-run-session %s" % ("takes the session's accessibility socket, and leaves none behind (#679)" if taken else
+                                                   "left the session's accessibility bus alone here (launcher %s)" % private))
+
+    if failures:
+        print("%d failed" % len(failures))
+        sys.exit(1)
+    print("all passed")
+
+
+if __name__ == "__main__":
+    main()

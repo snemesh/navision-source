@@ -1,0 +1,69 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# The image the CI containers run (scripts/ci-container): Ubuntu 26.04 with
+# scripts/ci-packages and Chrome already in it (scripts/ci-env-setup). Its
+# name is a hash of what it is made of, so it is built once per list of
+# packages and docker keeps it: on our CI machine (docs/CI-VM.md) the four
+# runners share one docker, and a job starts its container in seconds
+# instead of installing ~80 packages and Chrome twice a job (2026-11-10:
+# 1–4.6 minutes each time, about 13 minutes of every pull request).
+#
+#   scripts/ci-image            the image's name, built first if docker has none
+#   scripts/ci-image --name     only the name (what a build of the release is keyed by)
+#   scripts/ci-image --fresh    build it again from a fresh Ubuntu, newer packages
+#                               and Chrome (the nightly run); older images go
+#
+# NOVA_CI_IMAGE set: that image is used as it is, nothing is built.
+set -eu
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BASE=ubuntu:26.04
+
+if [ -n "${NOVA_CI_IMAGE:-}" ]; then
+    echo "$NOVA_CI_IMAGE"
+    exit 0
+fi
+sum=$(cat "$ROOT/scripts/ci-packages" "$ROOT/scripts/ci-env-setup" "$0" | { echo "$BASE"; cat; } | sha256sum | cut -c1-16)
+TAG="nova-ci-env:$sum"
+[ "${1:-}" = --name ] && { echo "$TAG"; exit 0; }
+fresh=
+[ "${1:-}" = --fresh ] && fresh=1
+
+have() { docker image inspect "$TAG" >/dev/null 2>&1; }
+if [ -z "$fresh" ] && have; then
+    echo "$TAG"
+    exit 0
+fi
+
+# One build at a time on the machine: the other jobs wait for it rather than
+# build the same image beside it. No time limit: the lock goes with the
+# process that holds it, and the job's own timeout bounds the wait.
+exec 9>"${TMPDIR:-/tmp}/nova-ci-image.lock"
+if ! flock -n 9; then
+    echo "ci-image: another job is building $TAG, waiting for it" >&2
+    flock 9
+fi
+if [ -z "$fresh" ] && have; then
+    echo "$TAG"
+    exit 0
+fi
+
+ctx=$(mktemp -d)
+trap 'rm -rf "$ctx"' EXIT
+cp "$ROOT/scripts/ci-packages" "$ROOT/scripts/ci-env-setup" "$ctx/"
+cat >"$ctx/Dockerfile" <<EOF
+FROM $BASE
+COPY ci-packages ci-env-setup /opt/nova-ci/
+RUN sh /opt/nova-ci/ci-env-setup /opt/nova-ci/ci-packages
+EOF
+echo "ci-image: building $TAG${fresh:+ afresh}" >&2
+start=$(date +%s)
+docker build -q ${fresh:+--pull --no-cache} -t "$TAG" "$ctx" >/dev/null
+echo "ci-image: $TAG built in $(( $(date +%s) - start )) s" >&2
+
+# Older images of ours go; one a running job still uses stays until next time.
+for old in $(docker images nova-ci-env --format '{{.Repository}}:{{.Tag}}'); do
+    [ "$old" = "$TAG" ] || docker rmi "$old" >/dev/null 2>&1 || true
+done
+docker image prune -f >/dev/null 2>&1 || true
+echo "$TAG"

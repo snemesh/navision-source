@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""NovaOS against other Wayland desktops on the same machine, measured
+alike from outside (`docs/BENCHMARK.md`): each compositor is started
+headless on the same GPU at the same 4K pixel size, on a runtime folder and
+session bus of its own (the desktop on the monitor never sees it), and the
+same clients are put in front of it.
+
+Per compositor:
+- **start** — from exec to its Wayland socket, and to the first frame of a
+  client window shown (the probe started as soon as the socket is there);
+- **idle** — nothing open, after SETTLE s: CPU ms per second, wakeups
+  (context switches) per second, GPU ms per second and memory (PSS, so
+  shared libraries are split fairly) of the compositor and every process
+  it started, in a systemd scope of its own (`scripts/bench_proc.py`);
+- **probe** — the frame probe (`examples/frame_probe.rs`, any compositor
+  with wp_presentation) redraws a 1280x800 window on every frame callback
+  for PROBE_SECS: frames per second, missed frames, hitch ms/s and commit →
+  shown, and what composing those frames costs the compositor (CPU and GPU
+  ms per second);
+- **launch** — foot from exec to its first frame committed (WAYLAND_DEBUG),
+  RUNS times.
+
+Headless means no monitor: every compositor shows a frame on a virtual
+vblank of its own (60 Hz), so commit → shown is scheduling, not scanout.
+What a desktop draws by itself also differs — NovaOS's wallpaper drifts by
+default (`--novaos-still` adds a run with motion off), GNOME Shell draws
+its panel, a bare KWin or Weston draws a background only — and the table
+says what was running. Compositors that are not installed are skipped.
+
+    cargo build --release -p nova-comp --bins --example frame_probe
+    scripts/bench-compare [--only NAMES] [--runs R] [--novaos-still] OUT.json
+    BENCH_PREFIX=DIR scripts/bench-compare …   (desktops unpacked by scripts/bench-desktops DIR)
+
+NAMES: novaos, gnome, kwin, plasma, mutter, weston, sway (default: all found).
+"""
+
+import glob
+import json
+import os
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPTS)
+import bench_prefix  # noqa: E402
+import bench_proc  # noqa: E402
+import frame_probe as fp  # noqa: E402
+import wl_debug  # noqa: E402
+from headless_desk import COMP, RELEASE, wait_for  # noqa: E402
+
+# Desktops unpacked without root (`scripts/bench-desktops PREFIX`); the
+# machine's own are used when it is not set.
+PREFIX = os.environ.get("BENCH_PREFIX")
+PROBE = os.environ.get("FRAME_PROBE") or os.path.join(RELEASE, "examples", "frame_probe")
+# 4K, as the user's monitor: NovaOS's --size is logical (×1.5), the others
+# take pixels.
+W, H, SCALE = 3840, 2160, 1.5
+# A desktop settles in a few seconds: the shell's first frames, fonts,
+# caches. Idle is read after it, over IDLE_SECS.
+SETTLE, IDLE_SECS = 10.0, 30.0
+PROBE_SECS = 20.0
+# A compositor up on this machine makes its socket within a second or two;
+# GNOME Shell's first start compiles its JS and themes (a few s). Past
+# START_WAIT it is called broken and skipped, saying so.
+START_WAIT = 60.0
+# A window's first frame comes within a second; a client that has drawn
+# nothing in FRAME_WAIT is reported as not shown.
+FRAME_WAIT = 30.0
+# How often the runtime folder is looked at for the socket while a
+# compositor starts: the start time is known to this step.
+SOCKET_POLL = 0.005
+
+
+def novaos(home, still):
+    cfg = os.path.join(home, "config", "nova")
+    os.makedirs(cfg, exist_ok=True)
+    with open(os.path.join(cfg, "settings.json"), "w") as f:
+        # Defaults (a fresh install: the wallpaper drifts), or nothing moving.
+        json.dump({"dust": False, "motion": False} if still else {}, f)
+    env = {"NOVA_WAYLAND_SOCKET": "wayland-cmp", "XDG_CONFIG_HOME": os.path.join(home, "config"),
+           "XDG_STATE_HOME": os.path.join(home, "state")}
+    return [COMP, "--backend", "headless", "--size", "%dx%d" % (W / SCALE, H / SCALE), "--scale", str(SCALE)], env
+
+
+def gnome(home, _):
+    env = {"XDG_CONFIG_HOME": os.path.join(home, "config")}
+    # The shell reads its gresources and data from a folder built in
+    # (/usr/share/gnome-shell) unless told another.
+    data = os.path.join(PREFIX or "/nonexistent", "usr", "share", "gnome-shell")
+    if os.path.isdir(data):
+        env["GNOME_SHELL_DATADIR"] = data
+    return ["gnome-shell", "--headless", "--wayland", "--no-x11", "--wayland-display", "wayland-cmp",
+            "--virtual-monitor", "%dx%d" % (W, H)], env
+
+
+def mutter(home, _):
+    argv = ["mutter", "--headless", "--wayland", "--no-x11", "--wayland-display", "wayland-cmp", "--virtual-monitor", "%dx%d" % (W, H)]
+    # Mutter loads its default plugin from a folder built in; an unpacked
+    # one is given by its absolute path.
+    plugin = glob.glob(os.path.join(PREFIX or "/nonexistent", "usr", "lib", "*", "mutter-*", "plugins", "libdefault.so"))
+    if plugin:
+        argv.append("--mutter-plugin=%s" % plugin[0])
+    return argv, {"XDG_CONFIG_HOME": os.path.join(home, "config")}
+
+
+def kwin(home, _, apps=()):
+    return ["kwin_wayland", "--virtual", "--width", str(W), "--height", str(H), "--socket", "wayland-cmp",
+            "--no-lockscreen", "--no-global-shortcuts", *apps], {"XDG_CONFIG_HOME": os.path.join(home, "config"), "KWIN_COMPOSE": "O2"}
+
+
+def plasma(home, still):
+    # As a Plasma session does (startplasma): the bus learns the display
+    # first, so services it starts for plasmashell (kactivitymanagerd)
+    # find the compositor. KWin splits each argument as a command line.
+    return kwin(home, still, ["sh -c 'dbus-update-activation-environment WAYLAND_DISPLAY QT_QPA_PLATFORM=wayland; exec plasmashell'"])
+
+
+def weston(home, _):
+    # Weston starts its shell client and on-screen keyboard from paths built
+    # in (/usr/libexec); unpacked ones are named in its weston.ini instead.
+    libexec = os.path.join(PREFIX or "/", "usr", "libexec")
+    cfg = os.path.join(home, "config")
+    os.makedirs(cfg, exist_ok=True)
+    with open(os.path.join(cfg, "weston.ini"), "w") as f:
+        f.write("[shell]\nclient=%s\n\n[input-method]\npath=%s\n" % (
+            os.path.join(libexec, "weston-desktop-shell"), os.path.join(libexec, "weston-keyboard")))
+    return ["weston", "--backend=headless", "--renderer=gl", "--width=%d" % W, "--height=%d" % H,
+            "--socket=wayland-cmp", "--idle-time=0"], {"XDG_CONFIG_HOME": os.path.join(home, "config")}
+
+
+def sway(home, _):
+    conf = os.path.join(home, "sway.conf")
+    with open(conf, "w") as f:
+        f.write("output HEADLESS-1 resolution %dx%d scale %g\n" % (W, H, SCALE))
+    return ["sway", "-c", conf], {"WLR_BACKENDS": "headless", "WLR_LIBINPUT_NO_DEVICES": "1", "WLR_RENDERER": "gles2",
+                                  "XDG_CONFIG_HOME": os.path.join(home, "config")}
+
+
+# name: (label, launcher, the program that must be installed)
+DESKTOPS = {
+    "novaos": ("NovaOS", novaos, COMP),
+    "gnome": ("GNOME Shell", gnome, "gnome-shell"),
+    "kwin": ("KWin", kwin, "kwin_wayland"),
+    "plasma": ("KDE Plasma (KWin + plasmashell)", plasma, "plasmashell"),
+    "mutter": ("Mutter (без GNOME Shell)", mutter, "mutter"),
+    "weston": ("Weston", weston, "weston"),
+    "sway": ("Sway", sway, "sway"),
+}
+
+
+def other_env():
+    """The environment the other desktops run in: the unpacked prefix's
+    over this one's."""
+    return dict(os.environ, **bench_prefix.env(PREFIX, os.environ))
+
+
+def version(prog):
+    for flag in ("--version", "-v"):
+        try:
+            r = subprocess.run([prog, flag], capture_output=True, text=True, timeout=10, env=other_env())
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        line = (r.stdout or r.stderr).strip().splitlines()
+        if r.returncode == 0 and line:
+            return line[0][:80]
+    return None
+
+
+class Desktop:
+    """One compositor on a runtime folder and a session bus of its own."""
+
+    def __init__(self, name, still, out):
+        self.name = name
+        self.runtime = tempfile.mkdtemp(prefix="bc.", dir="/tmp")
+        os.chmod(self.runtime, 0o700)
+        self.home = tempfile.mkdtemp(prefix="bench-compare-%s-" % name)
+        argv, extra = DESKTOPS[name][1](self.home, still)
+        env = {k: v for k, v in os.environ.items() if k not in (
+            "WAYLAND_DISPLAY", "DISPLAY", "NOVA_COMP_SOCKET", "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "XAUTHORITY", "WAYLAND_SOCKET")}
+        # Clients (the probe, foot) run on the machine's own libraries
+        # whichever desktop they talk to.
+        self.client_env = dict(env, XDG_RUNTIME_DIR=self.runtime, NO_AT_BRIDGE="1")
+        # The bus and the scope are the machine's own, whatever the
+        # unpacked prefix puts first on PATH (it carries a systemd too).
+        bus = [shutil.which("dbus-run-session") or "dbus-run-session"]
+        if name != "novaos":
+            env.update(bench_prefix.env(PREFIX, env))
+            conf = bench_prefix.dbus_config(PREFIX, self.home)
+            if conf:
+                bus.append("--config-file=%s" % conf)
+        env.update(extra, XDG_RUNTIME_DIR=self.runtime, NO_AT_BRIDGE="1", GTK_A11Y="none")
+        self.log_path = os.path.join(out, "%s%s.log" % (name, "-still" if still else ""))
+        self.log = open(self.log_path, "w")
+        self.t0 = time.monotonic()
+        # dbus-run-session: GNOME and KDE want a session bus; all get one.
+        # A scope of its own: every process the desktop starts is counted,
+        # also those reparented away from it (`bench_proc.members`).
+        run = shutil.which("systemd-run")
+        self.unit = "bench-compare-%s-%d-%d" % (name, os.getpid(), int(time.monotonic() * 1000)) if run else None
+        scope = [run, "--user", "--scope", "--quiet", "--collect", "--unit=" + self.unit,
+                 "--description=bench-compare %s" % name] if self.unit else []
+        # systemd-run itself runs in this program's environment (the user's
+        # bus, the machine's libraries); what the desktop's differs by (its
+        # runtime folder, the unpacked prefix's paths) is set by env(1)
+        # inside the scope.
+        inner, outer = [], env
+        if scope:
+            outer = os.environ
+            inner = [shutil.which("env") or "/usr/bin/env"]
+            inner += ["-u%s" % k for k in os.environ if k not in env]
+            inner += ["%s=%s" % (k, v) for k, v in env.items() if os.environ.get(k) != v]
+        self.proc = subprocess.Popen([*scope, *inner, *bus, "--", *argv], env=outer, stdout=self.log, stderr=subprocess.STDOUT,
+                                     stdin=subprocess.DEVNULL, start_new_session=True)
+        self.env = env
+        self.socket = None
+
+    def find_socket(self):
+        for f in sorted(os.listdir(self.runtime)):
+            if f.startswith("wayland-") and not f.endswith(".lock"):
+                return f
+        return None
+
+    def wait_socket(self):
+        """ms from exec to the socket, polled every SOCKET_POLL s (finer
+        than wait_for's step: a start is a few hundred ms)."""
+        until = time.monotonic() + START_WAIT
+        while not self.socket and self.proc.poll() is None and time.monotonic() < until:
+            self.socket = self.find_socket()
+            if not self.socket:
+                time.sleep(SOCKET_POLL)
+        if self.socket:
+            self.client_env = dict(self.client_env, WAYLAND_DISPLAY=self.socket)
+            return round((time.monotonic() - self.t0) * 1000, 1)
+        return None
+
+    def close(self):
+        if self.proc.poll() is None:
+            os.killpg(self.proc.pid, 15)
+            try:
+                self.proc.wait(timeout=10)  # SIGTERM sent; a shell that ignores it is killed
+            except subprocess.TimeoutExpired:
+                os.killpg(self.proc.pid, 9)
+                self.proc.wait()
+        if self.unit:
+            # What left the process group (detached apps, bus services) goes
+            # with the scope.
+            subprocess.run(["systemctl", "--user", "stop", self.unit + ".scope"], capture_output=True)
+        self.log.close()
+        shutil.rmtree(self.runtime, True)
+        shutil.rmtree(self.home, True)
+
+
+def probe(d, secs, out_path):
+    """Run the frame probe for `secs`; (its summary, ms from the probe's
+    start to its first frame shown)."""
+    started = time.monotonic_ns()
+    with open(out_path, "w") as f:
+        subprocess.run([PROBE, "--for", str(secs), "--size", "1280x800"], env=d.client_env, stdout=f, stderr=subprocess.DEVNULL)
+    shown, discarded = fp.read_probe(out_path)
+    first = round((shown[0][1] - started) / 1e6, 1) if shown else None
+    return fp.summary(shown[1:], discarded), first
+
+
+def launch_foot(d, runs):
+    """ms from exec to foot's first frame committed, each run."""
+    got = []
+    for _ in range(runs):
+        tap = wl_debug.Tap(["foot", "sh", "-c", "exec sleep 60"], d.client_env)
+        wait_for(lambda: wl_debug.first_frame(tap.snapshot()), FRAME_WAIT, alive=tap.alive)
+        t = wl_debug.first_frame(tap.snapshot())
+        tap.stop()
+        if t:
+            got.append(round((t - tap.start) / 1e6, 1))
+        time.sleep(1.0)  # the window's close animation ends before the next start
+    return got
+
+
+def one(name, still, runs, out):
+    label = DESKTOPS[name][0] + (" (обои без движения)" if still else "")
+    print("== %s" % label, flush=True)
+    d = Desktop(name, still, out)
+    res = {"label": label, "version": version(DESKTOPS[name][2]) if name != "novaos" else None}
+    try:
+        res["socket_ms"] = d.wait_socket()
+        if res["socket_ms"] is None:
+            res["error"] = "no Wayland socket in %d s (log: %s)" % (START_WAIT, d.log_path)
+            return res
+        # The first frame of a window right after the socket: how soon the
+        # desktop can show an app at all.
+        s, first = probe(d, 3, os.path.join(out, "%s-first.txt" % name))
+        res["first_window_ms"] = round(res["socket_ms"] + first, 1) if first is not None else None
+        rest = SETTLE - (time.monotonic() - d.t0)
+        if rest > 0:
+            time.sleep(rest)
+        res["idle"] = bench_proc.measure(d.proc.pid, IDLE_SECS)
+        a = bench_proc.snapshot(bench_proc.members(d.proc.pid))
+        res["probe"] = probe(d, PROBE_SECS, os.path.join(out, "%s-probe.txt" % name))[0]
+        b = bench_proc.snapshot(bench_proc.members(d.proc.pid))
+        res["probe_cost"] = bench_proc.rates(a, b)
+        if shutil.which("foot") and not still:
+            ms = launch_foot(d, runs)
+            res["foot_first_frame_ms"] = statistics.median(ms) if ms else None
+            res["foot_runs"] = ms
+    finally:
+        d.close()
+    return res
+
+
+def main():
+    args = sys.argv[1:]
+    only, runs, still = None, 5, False
+    while args and args[0].startswith("--"):
+        flag = args.pop(0)
+        if flag == "--only":
+            only = args.pop(0).split(",")
+        elif flag == "--runs":
+            runs = int(args.pop(0))
+        elif flag == "--novaos-still":
+            still = True
+        else:
+            raise SystemExit("unknown option %s\n%s" % (flag, __doc__))
+    if len(args) != 1:
+        raise SystemExit(__doc__)
+    if not os.path.exists(PROBE):
+        raise SystemExit("%s is not built: cargo build --release -p nova-comp --example frame_probe" % PROBE)
+    out = tempfile.mkdtemp(prefix="bench-compare-")
+    result = {"meta": {"date": time.strftime("%Y-%m-%d %H:%M"), "load": os.getloadavg(), "pixels": "%dx%d" % (W, H)}, "desktops": {}}
+    for name in only or list(DESKTOPS):
+        prog = DESKTOPS[name][2]
+        if not (os.path.exists(prog) or shutil.which(prog, path=other_env().get("PATH"))):
+            print("== %s: not installed, skipped" % name, flush=True)
+            continue
+        result["desktops"][name] = one(name, False, runs, out)
+        if name == "novaos" and still:
+            result["desktops"]["novaos-still"] = one(name, True, runs, out)
+        r = result["desktops"][name]
+        print("   %s" % json.dumps({k: v for k, v in r.items() if k not in ("probe_cost", "idle")}, ensure_ascii=False)[:400], flush=True)
+    result["meta"]["load_end"] = os.getloadavg()
+    with open(sys.argv[-1], "w") as f:
+        json.dump(result, f, indent=1, ensure_ascii=False)
+    print("logs in %s; numbers in %s" % (out, sys.argv[-1]))
+
+
+if __name__ == "__main__":
+    main()

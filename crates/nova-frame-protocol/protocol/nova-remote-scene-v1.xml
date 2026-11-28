@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="nova_remote_scene_v1">
+  <copyright>
+    SPDX-License-Identifier: FSL-1.1-ALv2
+  </copyright>
+
+  <interface name="nova_remote_scene_manager_v1" version="1">
+    <description summary="a NovaOS app's scene sent straight to the remote viewer">
+      While NovaOS is shown remotely, an app can send what it draws as a
+      scene (its list of primitives and its pictures) instead of pixels,
+      on a socket of its own to the remote daemon, past the compositor's
+      main loop. The compositor advertises this global only to trusted
+      clients, and only while it is shown remotely; an app that does not
+      bind it is sent as pixels, as before.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="unbind the manager">
+        Scenes made with it stay.
+      </description>
+    </request>
+
+    <request name="get_scene">
+      <description summary="the scene of a toplevel's or a layer's surface">
+        The surface is an xdg_toplevel's or a layer surface's
+        (zwlr_layer_surface_v1: a desktop widget). The app draws pixels
+        until the compositor sends wanted.
+      </description>
+      <arg name="id" type="new_id" interface="nova_remote_scene_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+
+  <interface name="nova_remote_scene_v1" version="1">
+    <description summary="a toplevel sent as a scene, not as pixels"/>
+
+    <request name="destroy" type="destructor">
+      <description summary="back to pixels for good">
+        The window is sent as pixels again, and the socket from wanted is
+        closed on the compositor's side.
+      </description>
+    </request>
+
+    <request name="frame">
+      <description summary="the scene frame this commit shows">
+        Double-buffered: applied on the next wl_surface.commit. The commit
+        shows the scene frame seq the app sent on its socket; the
+        compositor gives the commit the window's next frame number and
+        tells the daemon both, so that frame numbers on the wire are
+        always the compositor's. A commit without frame is a pixel commit.
+
+        seq grows for the whole life of the nova_remote_scene_v1 object and
+        never starts over, also not on the new socket of a later wanted
+        after unwanted.
+
+        epoch says on which socket the frame went: the count of wanted
+        events this nova_remote_scene_v1 object received, 1 for the first.
+        A commit tagged before the app read unwanted, or a new wanted, can
+        reach the compositor after the new wanted: its epoch is older, its
+        frame never comes on the new socket. The compositor shows such a
+        commit to nobody, neither as a scene frame nor as pixels, and sends
+        its frame callback at once, so that the app draws its next frame
+        on the new socket.
+      </description>
+      <arg name="seq" type="uint" summary="the app's number of the scene frame on its socket"/>
+      <arg name="epoch" type="uint" summary="the count of wanted events received, the socket's"/>
+    </request>
+
+    <event name="wanted">
+      <description summary="send the window as a scene">
+        A remote viewer that draws app scenes is attached and the window is
+        visible. fd is the app's end of a socket to the remote daemon: the
+        app introduces itself on it, sends its scene frames there and tags
+        each commit with frame. Sent again with a new socket after
+        unwanted.
+      </description>
+      <arg name="fd" type="fd" summary="the app's end of the socket to the daemon"/>
+    </event>
+
+    <event name="unwanted">
+      <description summary="send the window as pixels">
+        The viewer left, the window is hidden or the daemon refused the
+        scene. The app closes the socket from wanted, draws its next frame
+        as pixels right away and stops sending frame.
+      </description>
+    </event>
+  </interface>
+</protocol>

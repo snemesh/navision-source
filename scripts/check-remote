@@ -1,0 +1,600 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Remote Navision on a server with no GPU (docs/REMOTE.md): a headless
+`nova-comp --backend remote`, `nova-remoted` started by `nova-remote attach`
+as a client's SSH starts it, and a client with no window
+(`remote_probe`, the wire as the macOS client speaks it) on loopback. A test
+window (`remote_window`) whose pixels are known scrolls lines of text on
+its frame callbacks.
+
+- before a client attaches the window draws once and then waits: nothing
+  draws for nobody;
+- `nova-remote attach` prints the port, the fingerprint and a token, and
+  the handshake by token welcomes the client;
+- the window arrives as tiles and, put together, is the same bytes as
+  its last wl_shm buffer;
+- the shell's scene arrives with the window's place in it;
+- a key the client sends reaches the window;
+- a window the client hides gets no frame callbacks and sends nothing,
+  and draws again when shown;
+- leaving and coming back with the ticket brings the window again whole,
+  the same bytes;
+- the window's subsurface and its popup (a menu) arrive as surfaces of
+  their own, the same bytes as theirs, placed where the window puts them;
+  a closed popup is gone;
+- coming back as a client that draws the Dock and the dragged window
+  itself: the server sends the Dock's model and leaves its own Dock out
+  of the scene, the pointer over the Dock changes no piece, and a window
+  dragged by its own header bar comes named with the pointer motion the
+  server moved it by, and stays where it was let go; the power menu comes
+  as its model with its prims left out of the scene, the pointer over it
+  changes no piece, and a click beside it closes it;
+- the control centre and the command bar opened with `nova-ctl` come to
+  that client as their models with a slot, their prims left out of the
+  scene, and closed as a closed model with the slot kept;
+- a window of NovaOS's own (`nova-editor`, on nova-app) comes to that
+  client as its scene (`AppFrame`), its first frame whole, no tiles after
+  it (its opening commit, before the app hears `wanted`, may be pixels)
+  (`scene_window`);
+- leaving and coming back as an older client, one without `Draws.apps`,
+  the same window comes as pixels and still draws as it is typed in
+  (`old_client_pixels`);
+- pixels → scene → pixels → scene, each switch with keys typed just
+  before it (frames in flight): the window never stands still, the first
+  frame of a scene is whole, and no late pixel frame comes after the
+  first `AppFrame` (`mode_switch_in_flight`);
+- nothing panicked.
+
+Numbers (METRIC lines): bytes per scrolled frame of the 640×400 window,
+of its first whole frame and of a still frame that changed only a stamp;
+bytes of the editor's whole scene frame and per scene frame as it is
+typed in.
+
+    cargo build --release -p nova-comp -p nova-remoted -p nova-ctl -p nova-editor-app --bins --example remote_window --example remote_probe
+    scripts/check-remote [OUT_DIR]
+
+Logs stay in OUT_DIR (a temporary directory by default). The binaries come
+from $CARGO_TARGET_DIR (else target/). Draws with llvmpipe where there is
+no GPU (`NOVA_SOFTWARE_RENDER=1`), as on a remote server.
+"""
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+REMOTE = os.path.join(TARGET, "release", "nova-remote")
+REMOTED = os.path.join(TARGET, "release", "nova-remoted")
+WINDOW = os.path.join(TARGET, "release", "examples", "remote_window")
+PROBE = os.path.join(TARGET, "release", "examples", "remote_probe")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+EDITOR = os.path.join(TARGET, "release", "nova-editor")
+SKIP = 77
+# How long a step may take before the check says it did not happen: NovaOS
+# starting on llvmpipe on a loaded runner takes a few seconds, every other
+# step is a message on loopback answered at once. Generous, so a slow
+# runner is not a failure; a step that never happens still ends the check.
+START_S = 60
+STEP_S = 15
+# A window that is held draws at most the frame it had begun.
+HELD_FRAMES = 1
+# How long a held window is watched for frames it should not draw.
+HELD_WATCH_S = 2.0
+# A click lands on the scene the server last drew, and a closed panel's
+# model can reach the client a frame before that scene does (the frame is
+# sent on the client's ack, laid out on the vblank): a click right after
+# it can still hit the panel's "click outside closes" layer. A few frames
+# on llvmpipe, with room for a loaded runner.
+SETTLE_S = 0.5
+WINDOW_SIZE = (640, 400)
+# On the client's 1280x800 screen: a Dock icon, and the clock in the top bar.
+DOCK_AT = (715, 752)
+CLOCK_AT = (1180, 25)
+# The power button at the top bar's right end (inset 12, its own 24 px, 5 px of pill after it).
+POWER_AT = (1251, 25)
+# Where the window's own header bar is pressed, below the top of its
+# content (remote_window: the top 32 points), and the drag's motions
+# (10, 5 points each).
+HEADER_AT = 12
+DRAG_STEPS = 10
+# Keys typed into the editor before a switch (frames in flight as the
+# client leaves) and to see it draw on after one: evdev's A.
+KEY_A = 30
+BURST = 12
+# How long after the burst the client leaves: the keys are at the server
+# (loopback), the editor is a frame or two into drawing them.
+IN_FLIGHT_S = 0.05
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what, flush=True)
+    if not ok:
+        failures.append(what)
+    return ok
+
+
+def wait_for(what, cond, limit=STEP_S):
+    """Poll `cond` (a few ms of file reads) until true or `limit` passes."""
+    end = time.monotonic() + limit
+    while time.monotonic() < end:
+        got = cond()
+        if got:
+            return got
+        time.sleep(0.05)
+    return None
+
+
+def lines(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def count(path, prefix):
+    return sum(1 for l in lines(path) if l.startswith(prefix))
+
+
+# Updates have stopped when none came for this long: the window draws a
+# frame per frame callback, tens of milliseconds apart.
+QUIET_S = 0.5
+
+
+def settled(path, prefix):
+    """Wait until lines of `prefix` stop coming; whether they did in time."""
+    def quiet():
+        before = count(path, prefix)
+        time.sleep(QUIET_S)
+        return count(path, prefix) == before
+    return wait_for("quiet", quiet)
+
+
+def processes_of(runtime, name):
+    """Pids of `name` whose XDG_RUNTIME_DIR is `runtime`: the daemon started
+    by `nova-remote attach` runs in a session of its own."""
+    pids = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open("/proc/%s/comm" % pid) as f:
+                if f.read().strip() != name:
+                    continue
+            with open("/proc/%s/environ" % pid, "rb") as f:
+                if ("XDG_RUNTIME_DIR=%s" % runtime).encode() in f.read().split(b"\0"):
+                    pids.append(int(pid))
+        except OSError:
+            pass
+    return pids
+
+
+def apps(say, since, ctl, env, out, editor_log, procs):
+    """NovaOS's own app as its scene (`AppFrame`), and back to pixels for
+    an older client: the client is the third welcome's, one that draws
+    its parts and apps itself (`reconnect draws`)."""
+    text = os.path.join(out, "typed.txt")
+    with open(text, "w") as f:
+        f.write("check-remote\n")
+    procs.append(subprocess.Popen([EDITOR, text], env=env, stdout=open(editor_log, "w"), stderr=subprocess.STDOUT))
+
+    def of(n, kind, wid=None):
+        return [l for l in since(n) if l[0] == kind and (wid is None or l[1] == wid)]
+
+    first = wait_for("scene", lambda: of(3, "scene"), START_S)
+    if not check(first, "scene_window: the editor (nova-app) comes to a client with Draws.apps as its scene (AppFrame)"):
+        return
+    wid = first[0][1]
+    check(first[0][4] == "whole", "scene_window: its first frame is whole (%s)" % " ".join(first[0]))
+    print("METRIC remote_scene_whole_bytes=%s bytes of the editor's whole scene frame" % first[0][5])
+
+    def typed(n, kind):
+        """Keys reach the editor and it draws them, twice: a frame of `kind`
+        comes for each burst (keys within one frame are one frame)."""
+        for _ in range(2):
+            before = len(of(n, kind, wid))
+            for _ in range(BURST):
+                say("key %d" % KEY_A)
+            if not wait_for("typed", lambda: len(of(n, kind, wid)) > before):
+                return False
+        return True
+
+    # The editor is the window in focus (just opened); frames come as it is typed in.
+    before = len(of(3, "scene", wid))
+    if check(typed(3, "scene"), "scene_window: typed in, the editor sends scene frames on"):
+        settled_since(lambda: of(3, "scene", wid))
+        frames = [int(l[5]) for l in of(3, "scene", wid)[before:] if l[4] != "whole"]
+        if frames:
+            print("METRIC remote_scene_bytes=%d bytes per scene frame of the editor typed in (%d frames)" % (sum(frames) // len(frames), len(frames)))
+    # Its opening commit can go as pixels: the app commits its first frame
+    # before the compositor's `wanted` reaches it. From the first AppFrame
+    # on, nothing but its scene.
+    log = [l for l in since(3) if l[0] in ("scene", "update") and l[1] == wid]
+    at = next(i for i, l in enumerate(log) if l[0] == "scene")
+    opening = [l[2] for l in log[:at]]
+    check(opening in ([], ["1"]), "scene_window: before its scene at most its opening commit as pixels (serials %s)" % opening)
+    check(not [l for l in log[at:] if l[0] == "update"], "scene_window: no tiles of it come after its first AppFrame (%d updates)"
+          % len([l for l in log[at:] if l[0] == "update"]))
+
+    def pixels(n, what):
+        welcome = wait_for("welcome %d" % n, lambda: len([l for l in since(1) if l[0] == "welcome"]) >= n)
+        if not check(welcome, "%s: the client comes back (welcome %d)" % (what, n)):
+            return
+        if not check(wait_for("pixels", lambda: of(n, "update", wid), STEP_S), "%s: the editor comes as pixels to a client without Draws.apps" % what):
+            return
+        check(typed(n, "update"), "%s: typed in, it draws on, as pixels (%d updates)" % (what, len(of(n, "update", wid))))
+        serials = [int(l[2]) for l in of(n, "update", wid)]
+        check(serials == sorted(serials), "%s: its commits come in order: %s" % (what, serials[-6:]))
+        check(not of(n, "scene", wid), "%s: and no scene frame of it (%d)" % (what, len(of(n, "scene", wid))))
+
+    def scene(n, what):
+        welcome = wait_for("welcome %d" % n, lambda: len([l for l in since(1) if l[0] == "welcome"]) >= n)
+        if not check(welcome, "%s: the client comes back (welcome %d)" % (what, n)):
+            return
+        got = wait_for("scene again", lambda: of(n, "scene", wid), STEP_S)
+        if not check(got, "%s: the editor comes as its scene again" % what):
+            return
+        check(got[0][4] == "whole", "%s: the first frame of the scene is whole (%s)" % (what, " ".join(got[0])))
+        check(typed(n, "scene"), "%s: typed in, it draws on, as its scene" % what)
+        log = since(n)
+        at = next(i for i, l in enumerate(log) if l[0] == "scene" and l[1] == wid)
+        late = [l for l in log[at:] if l[0] == "update" and l[1] == wid]
+        check(not late, "%s: no pixel frame comes after the first AppFrame: %s" % (what, late[:3]))
+        serials = [int(l[2]) for l in of(n, "scene", wid)]
+        check(serials == sorted(serials), "%s: its frames come in order: %s" % (what, serials[-6:]))
+
+    def switch(to):
+        """Keys typed and the client gone at once: frames in flight."""
+        for _ in range(BURST):
+            say("key %d" % KEY_A)
+        # The keys reach the editor before the client leaves; its frames do not.
+        time.sleep(IN_FLIGHT_S)
+        say("reconnect %s" % to)
+
+    switch("pixels")
+    pixels(4, "old_client_pixels")
+    switch("draws")
+    scene(5, "mode_switch_in_flight (pixels → scene)")
+    switch("pixels")
+    pixels(6, "mode_switch_in_flight (scene → pixels)")
+    switch("draws")
+    scene(7, "mode_switch_in_flight (pixels → scene again)")
+
+
+def settled_since(got):
+    """Wait until `got()` stops growing."""
+    def quiet():
+        before = len(got())
+        time.sleep(QUIET_S)
+        return len(got()) == before
+    return wait_for("quiet", quiet)
+
+
+def main():
+    missing = [p for p in (COMP, REMOTE, REMOTED, WINDOW, PROBE, CTL, EDITOR) if not os.path.exists(p)]
+    if missing:
+        print("SKIP: not built: %s (see the command in this script's help)" % ", ".join(missing))
+        return SKIP
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-remote-")
+    os.makedirs(out, exist_ok=True)
+    # Short: a socket's path must fit in 108 bytes.
+    runtime = tempfile.mkdtemp(prefix="rmt-", dir="/tmp")
+    os.chmod(runtime, 0o700)
+    home = tempfile.mkdtemp(prefix="check-remote-home-")
+    os.makedirs(os.path.join(home, "config", "nova"))
+    with open(os.path.join(home, "config", "nova", "settings.json"), "w") as f:
+        json.dump({"theme": "light", "motion": False}, f)
+    socket = "wayland-remote"
+    env = {k: v for k, v in os.environ.items() if k not in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY")}
+    env.update(
+        XDG_RUNTIME_DIR=runtime,
+        NOVA_WAYLAND_SOCKET=socket,
+        HOME=home,
+        XDG_CONFIG_HOME=os.path.join(home, "config"),
+        XDG_CACHE_HOME=os.path.join(home, "cache"),
+        XDG_STATE_HOME=os.path.join(home, "state"),
+        NOVA_ACCESS="0",
+    )
+    if not os.path.exists("/dev/dri/renderD128"):
+        env["NOVA_SOFTWARE_RENDER"] = "1"
+    client_env = dict(env, WAYLAND_DISPLAY=socket)
+    procs = []
+    window_log, probe_log = os.path.join(out, "window.log"), os.path.join(out, "probe.log")
+    editor_log = os.path.join(out, "editor.log")
+    window_raw = os.path.join(out, "window.raw")
+    sub_raw, popup_raw = os.path.join(out, "sub.raw"), os.path.join(out, "popup.raw")
+    try:
+        comp_log = os.path.join(out, "nova-comp.log")
+        procs.append(subprocess.Popen([COMP, "--backend", "remote", "--size", "1280x800", "--scale", "1"],
+                                      env=env, stdout=open(comp_log, "w"), stderr=subprocess.STDOUT))
+        feed = os.path.join(runtime, "nova", "remote-%s.sock" % socket)
+        if not check(wait_for("feed", lambda: os.path.exists(feed), START_S), "nova-comp --backend remote listens for nova-remoted"):
+            return 1
+        procs.append(subprocess.Popen([WINDOW, "--size", "%dx%d" % WINDOW_SIZE, "--dump", window_raw, "--sub", sub_raw, "--popup", popup_raw],
+                                      env=client_env, stdout=open(window_log, "w"), stderr=subprocess.STDOUT))
+        if not check(wait_for("first frame", lambda: count(window_log, "drew ") >= 1), "the window drew its first frame"):
+            return 1
+        time.sleep(HELD_WATCH_S)
+        check(count(window_log, "drew ") == 1, "with no client the window waits after its first frame (drew %d)" % count(window_log, "drew "))
+
+        attach = subprocess.run([REMOTE, "attach"], env=client_env, capture_output=True, text=True, timeout=START_S)
+        try:
+            ticket = json.loads(attach.stdout)
+        except ValueError:
+            ticket = {}
+        if not check(attach.returncode == 0 and {"port", "fingerprint", "token"} <= set(ticket),
+                     "nova-remote attach starts nova-remoted and prints port, fingerprint and token: %r %r" % (attach.stdout.strip(), attach.stderr.strip())):
+            return 1
+        probe_in = subprocess.PIPE
+        probe = subprocess.Popen([PROBE, "--attach", attach.stdout.strip(), "--screen", "1280x800@1"], env=client_env,
+                                 stdin=probe_in, stdout=open(probe_log, "w"), stderr=subprocess.STDOUT, text=True)
+        procs.append(probe)
+
+        def say(command):
+            probe.stdin.write(command + "\n")
+            probe.stdin.flush()
+
+        if not check(wait_for("welcome", lambda: count(probe_log, "welcome ") >= 1), "the client is welcomed by token"):
+            return 1
+        size = wait_for("size", lambda: next((l.split() for l in lines(probe_log)
+                                              if l.startswith("size ") and l.split()[2:4] == list(map(str, WINDOW_SIZE))), None))
+        if not check(size is not None and (int(size[2]), int(size[3])) == WINDOW_SIZE, "the window arrives at its size: %r" % (size,)):
+            return 1
+        wid = size[1]
+        check(wait_for("frames", lambda: count(window_log, "drew ") > 5), "with a client the window draws on (%d frames)" % count(window_log, "drew "))
+        place = re.compile(r"^frame \S+ \d+ \d+ \d+ .*\b%s@[-\d.]+,[-\d.]+,%d,%d\b" % (wid, WINDOW_SIZE[0], WINDOW_SIZE[1]))
+        check(wait_for("scene", lambda: any(place.match(l) for l in lines(probe_log))), "the shell's scene arrives with the window's place in it")
+
+        # The shell changes under the client's pointer, told in the client's
+        # layout (its screen from 0, 0; the server's monitor for it is not
+        # there): the Dock under it brings a new frame of the scene.
+        def frames():
+            return [l.split() for l in lines(probe_log) if l.startswith("frame ")]
+        say("move %d %d" % DOCK_AT)
+        check(wait_for("scene 2", lambda: max((int(f[2]) for f in frames()), default=0) >= 2),
+              "the pointer over the Dock brings a new frame of the scene (serials %s)" % [f[2] for f in frames()][:6])
+
+        # Scrolling: bytes per frame while it prints.
+        say("stats")
+        time.sleep(2.0)
+        say("stats")
+        stats = wait_for("stats", lambda: [l.split() for l in lines(probe_log) if l.startswith("stats %s " % wid)][1:2])
+        if stats:
+            updates, sent = int(stats[0][2]), int(stats[0][3])
+            per = sent // max(updates, 1)
+            print("METRIC remote_scroll_bytes=%d bytes per scrolled frame of a %dx%d window (%d frames in 2 s)" % ((per,) + WINDOW_SIZE + (updates,)))
+        first = next((l.split() for l in lines(probe_log) if l.startswith("update %s 1 " % wid)), None)
+        if first:
+            print("METRIC remote_first_bytes=%s bytes of the window's first whole frame" % first[4])
+
+        # Input, and the pixels put together.
+        say("key 57")
+        if check(wait_for("key", lambda: count(window_log, "still ") >= 1), "a key the client sends reaches the window"):
+            check(settled(probe_log, "update %s " % wid), "the window's updates stop once it stands still")
+            last = [l.split() for l in lines(probe_log) if l.startswith("update %s " % wid)][-1]
+            print("METRIC remote_stamp_bytes=%s bytes of a frame that changed only a %s-pixel stamp" % (last[4], 96 * 48))
+            dump = os.path.join(out, "probe.raw")
+            say("dump %s %s" % (wid, dump))
+            wait_for("dump", lambda: count(probe_log, "dumped ") >= 1)
+            check(os.path.exists(dump) and open(dump, "rb").read() == open(window_raw, "rb").read(),
+                  "the tiles put together are the window's wl_shm pixels, byte for byte")
+
+        # Hidden: no frame callbacks, nothing sent.
+        say("key 57")
+        moving = count(window_log, "drew ")
+        wait_for("again", lambda: count(window_log, "drew ") > moving + 5)
+        say("hide %s" % wid)
+        time.sleep(0.5)
+        drew, sent = count(window_log, "drew "), count(probe_log, "update %s " % wid)
+        time.sleep(HELD_WATCH_S)
+        drew2, sent2 = count(window_log, "drew "), count(probe_log, "update %s " % wid)
+        check(drew2 - drew <= HELD_FRAMES and sent2 - sent <= HELD_FRAMES,
+              "a hidden window draws and sends nothing (%d frames, %d updates in %.0f s)" % (drew2 - drew, sent2 - sent, HELD_WATCH_S))
+        say("show %s" % wid)
+        check(wait_for("shown", lambda: count(window_log, "drew ") > drew2 + 5), "shown again, it draws on")
+
+        # The subsurface and the popup: surfaces of their own.
+        def sized(w, h):
+            return next((l.split()[1] for l in lines(probe_log) if l.startswith("size ") and l.split()[2:4] == [str(w), str(h)]), None)
+
+        def same(sid, raw, name):
+            dump = os.path.join(out, "probe-%s.raw" % name)
+            dumped = count(probe_log, "dumped ")
+            say("dump %s %s" % (sid, dump))
+            wait_for("dump " + name, lambda: count(probe_log, "dumped ") > dumped)
+            return os.path.exists(dump) and os.path.exists(raw) and open(dump, "rb").read() == open(raw, "rb").read()
+
+        def placed(sid_rect):
+            mark = re.compile(r"\b%s@[-\d.]+,[-\d.]+,%d,%d\b" % ((wid,) + sid_rect))
+            return wait_for("place", lambda: any(mark.search(l) for l in lines(probe_log) if l.startswith("frame ")))
+
+        sub = wait_for("sub", lambda: sized(64, 64))
+        if check(sub is not None, "the window's subsurface arrives as a surface of its own"):
+            check(same(sub, sub_raw, "sub"), "the subsurface put together is its wl_shm pixels, byte for byte")
+            check(placed((64, 64)), "the scene places the subsurface in the window")
+        say("key 25")
+        popup = wait_for("popup", lambda: count(window_log, "popup shown") >= 1 and sized(120, 80))
+        if check(popup is not None, "the window's popup (a menu) arrives as a surface of its own"):
+            settled(probe_log, "update %s " % popup)
+            check(same(popup, popup_raw, "popup"), "the popup put together is its wl_shm pixels, byte for byte")
+            check(placed((120, 80)), "the scene places the popup over the window")
+            say("key 25")
+            check(wait_for("popup gone", lambda: count(probe_log, "gone %s" % popup) >= 1), "a closed popup is gone for the client")
+
+        # Leaving and coming back with the ticket.
+        say("key 57")
+        wait_for("still 2", lambda: count(window_log, "still ") >= 2)
+        say("reconnect")
+        check(wait_for("welcome 2", lambda: count(probe_log, "welcome ") >= 2), "the client comes back with its ticket")
+        def since_welcome():
+            log = lines(probe_log)
+            back = max(i for i, l in enumerate(log) if l.startswith("welcome "))
+            return any(l.startswith("update %s 1 " % wid) for l in log[back:])
+        check(wait_for("whole again", since_welcome), "after coming back the window is sent again from its first commit")
+        settled(probe_log, "update %s " % wid)
+        dump2 = os.path.join(out, "probe-again.raw")
+        dumped = count(probe_log, "dumped ")
+        say("dump %s %s" % (wid, dump2))
+        wait_for("dump 2", lambda: count(probe_log, "dumped ") > dumped)
+        check(os.path.exists(dump2) and open(dump2, "rb").read() == open(window_raw, "rb").read(),
+              "after coming back the window is the same bytes")
+        # A client that draws the Dock and the dragged window itself
+        # (docs/REMOTE.md, «Что клиент рисует сам»): the server sends it the
+        # Dock's model and leaves its own Dock out of the scene, the pointer
+        # over the Dock changes no piece, and a window dragged by its header bar
+        # comes with the last pointer motion the server moved it by.
+        whole = int(frames()[-1][3])
+        say("reconnect draws")
+        check(wait_for("welcome 3", lambda: count(probe_log, "welcome ") >= 3), "the client comes back as one that draws the Dock itself")
+
+        def since(n):
+            log = lines(probe_log)
+            back = [i for i, l in enumerate(log) if l.startswith("welcome ")][n - 1]
+            return [l.split() for l in log[back:]]
+
+        model = wait_for("model", lambda: next((l for l in since(3) if l[0] == "local" and l[3].startswith("dock=") and l[4] != "-"), None))
+        check(model is not None, "the server sends it the Dock's model: %r" % (model,))
+        cut = [int(l[3]) for l in since(3) if l[0] == "frame"]
+        check(cut and cut[-1] < whole, "the server leaves its own Dock out of the scene (%s pieces, %d with the Dock)" % (cut[-1:], whole))
+        # Frames still come for the wallpaper's own motion (its time); what
+        # the pointer did to the server's Dock is not in their pieces.
+        before = len(since(3))
+        for dx in (0, 40, 80, 40):
+            say("move %d %d" % (DOCK_AT[0] + dx, DOCK_AT[1]))
+            time.sleep(0.3)
+        time.sleep(0.5)
+        edits = [int(l[6]) for l in since(3)[before:] if l[0] == "local"]
+        # One frame may be the clock's minute turning over meanwhile.
+        check(len([e for e in edits if e]) <= 1,
+              "the pointer over the Dock changes no piece of the scene: the client grows it itself (pieces changed per frame %s)" % edits[:12])
+        mark = re.compile(r"\b%s@([-\d.]+),([-\d.]+),%d,%d\b" % ((wid,) + WINDOW_SIZE))
+        x, y = next((float(m.group(1)), float(m.group(2))) for f in reversed(frames()) for m in [mark.search(" ".join(f))] if m)
+        title = (int(x) + 120, int(y) + HEADER_AT)
+        say("move %d %d" % title)
+        say("press %d %d" % title)
+        for i in range(1, DRAG_STEPS + 1):
+            say("move %d %d" % (title[0] + 10 * i, title[1] + 5 * i))
+            time.sleep(0.03)
+        dragged = wait_for("moving", lambda: [l for l in since(3) if l[0] == "local" and l[5].startswith("moving=%s@" % wid)])
+        seqs = [int(l[5].split("@")[1]) for l in dragged or []]
+        # The probe counts its motions from 1 on each connection: the press was at motion 5.
+        check(seqs and 5 < seqs[-1] <= 5 + DRAG_STEPS,
+              "a window dragged by its header bar comes named, with the motion the server moved it by (motions %s)" % seqs[-4:])
+        say("release %d %d" % (title[0] + 10 * DRAG_STEPS, title[1] + 5 * DRAG_STEPS))
+
+        def let_go():
+            log = since(3)
+            last = max((i for i, l in enumerate(log) if l[0] == "local" and l[5] != "-"), default=-1)
+            after = [l for l in log[last + 1:] if l[0] == "frame"]
+            return after and mark.search(" ".join(after[-1]))
+        went = wait_for("let go", let_go)
+        moved = went and (float(went.group(1)) - x, float(went.group(2)) - y)
+        check(moved and moved[0] > 0 and moved[1] > 0,
+              "let go, it stays where it was dragged and frames stop naming it (moved by %s)" % (moved,))
+
+        # The power menu, drawn by the client (Part::Menus): a click on
+        # the power button brings the menu's model and where its prims go, the
+        # server leaves them out of the scene, the pointer over its lines
+        # changes no piece, and a click beside it closes it.
+        pieces = int(frames()[-1][3])
+        say("click %d %d" % POWER_AT)
+        menu = wait_for("menu", lambda: next((l for l in since(3) if l[0] == "parts" and "Menus[Power]" in l[5].split(",")), None))
+        check(menu is not None, "a click on the power button brings the power menu's model for the client to draw: %r" % (menu,))
+        cut = [int(f[3]) for f in frames()[-3:]]
+        check(cut and max(cut) - pieces < 10, "the server leaves the menu's prims out of the scene (%d pieces, then %s)" % (pieces, cut))
+        before = len(since(3))
+        for dy in (90, 140, 190, 140):
+            say("move %d %d" % (POWER_AT[0] - 150, POWER_AT[1] + dy))
+            time.sleep(0.3)
+        time.sleep(0.5)
+        edits = [int(l[3]) for l in since(3)[before:] if l[0] == "parts"]
+        check(len([e for e in edits if e]) <= 1, "the pointer over the menu's lines changes no piece of the scene (pieces changed per frame %s)" % edits[:12])
+        say("click 300 600")
+        closed = wait_for("menu closed", lambda: next((l for l in since(3)[before:] if l[0] == "parts" and "Menus[]" in l[5].split(",")), None))
+        check(closed is not None, "a click beside it closes it: the next frame names no open menu")
+
+
+        # The control centre and the command bar of a client that draws
+        # them itself (docs/REMOTE.md): the server sends what they show and
+        # keeps a slot for them, open or closed, and leaves their prims out
+        # of the scene (the control centre alone is well over a hundred).
+        def parts_since(n):
+            return [l for l in since(n) if l[0] == "parts"]
+
+        def ctl(*args):
+            done = subprocess.run([CTL] + list(args), env=client_env, capture_output=True, text=True, timeout=STEP_S)
+            check(done.returncode == 0, "nova-ctl %s: %s" % (" ".join(args), done.stderr.strip()))
+
+        def came(model, after):
+            """The first `parts` line naming `model` among those after the first `after`."""
+            return wait_for(model, lambda: next((l for l in parts_since(3)[after:] if model in l[5].split(",")), None))
+
+        for part, opening, model_open, closing, model_closed in (
+            ("Control", ("control", "open"), "Control:open", ("control", "close"), "Control:closed"),
+            ("Command", ("command-bar", "open", "type", "тер"), "Command:open:тер", ("command-bar", "esc"), "Command:closed"),
+        ):
+            pieces = int(frames()[-1][3])
+            seen = len(parts_since(3))
+            ctl(*opening)
+            got = came(model_open, seen)
+            check(got is not None, "the server sends the client what its %s shows (%s)" % (part, model_open))
+            if got:
+                check(any(s.startswith(part + "@") for s in got[4].split(",")), "and a slot for it in the frame: %s" % got[4])
+                more = int(frames()[-1][3]) - pieces
+                check(more < 30, "the server leaves its %s out of the scene (%d more pieces with it open)" % (part, more))
+            seen = len(parts_since(3))
+            ctl(*closing)
+            got = came(model_closed, seen)
+            check(got is not None, "closed, the %s comes as closed once (%s)" % (part, model_closed))
+            if got:
+                check(any(s.startswith(part + "@") for s in got[4].split(",")), "its slot stays while the client lets it go: %s" % got[4])
+
+        # A click on the clock opens its panel, the control centre, which
+        # this client draws: its model comes open.
+        time.sleep(SETTLE_S)
+        seen = len(parts_since(3))
+        say("click %d %d" % CLOCK_AT)
+        check(came("Control:open", seen) is not None, "a click on the clock opens its panel for the client (Control:open)")
+        seen = len(parts_since(3))
+        ctl("control", "close")
+        came("Control:closed", seen)
+
+        apps(say, since, ctl, client_env, out, editor_log, procs)
+        say("quit")
+        probe.wait(timeout=STEP_S)
+
+        for proc in procs[:1]:
+            check(proc.poll() is None, "nova-comp still runs")
+        daemon_log = os.path.join(home, "state", "nova", "remote", "remoted.log")
+        logs = (comp_log, daemon_log, probe_log, window_log, editor_log)
+        panics = [l for path in logs for l in lines(path) if "PANIC" in l or "panicked" in l]
+        check(not panics, "nothing panicked: %s" % panics[:3])
+        if os.path.exists(daemon_log):
+            shutil.copy(daemon_log, os.path.join(out, "nova-remoted.log"))
+    finally:
+        for proc in reversed(procs):
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+                try:
+                    proc.wait(timeout=STEP_S)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        for pid in processes_of(runtime, "nova-remoted"):
+            os.kill(pid, signal.SIGTERM)
+        shutil.rmtree(runtime, True)
+        shutil.rmtree(home, True)
+    print("check-remote: %s (logs in %s)" % ("FAIL: " + "; ".join(failures) if failures else "ok", out))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# The pairing ceremony end to end with the phone's real client core: the iOS app's `nova-phone-core` at the
+# exact revision of a build (`git archive REV`, default 3259421 = TestFlight 0.1.0 (2)) pairs through TCP → the real
+# nova-phoned relay → TLS 1.3 → the production owner → the real nova-phone-authd (`--session --fake-allow` on a
+# private dbus-daemon: the stand-in for the person's polkit «yes» exists only off the system bus), then confirms with
+# a verified Overview. 127.0.0.1 only; isolated temporary state; no user state, services or desktop.
+#   scripts/check-phone-pair-client [OUT_DIR]          exit 0 passed, 1 failed, 77 skipped (no iOS repository or REV here)
+# The iOS repository and the revision come from the environment (NOVA_PHONE_IOS_REPO, NOVA_PHONE_IOS_REV), not from
+# the arguments: scripts/check-ci gives every check its OUT_DIR as the one argument, and it was taken for the
+# repository (#1897). Nothing is kept in OUT_DIR. A machine without the app's repository (the CI runner) has no client
+# to build: that is a skip, as the *-compat checks skip without their contract revision.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+repo="${NOVA_PHONE_IOS_REPO:-$HOME/projects/iOS-компаньона NovaOS}"
+rev="${NOVA_PHONE_IOS_REV:-3259421}"
+git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { echo "SKIP: no iOS repository at $repo (NOVA_PHONE_IOS_REPO)"; exit 77; }
+full="$(git -C "$repo" rev-parse --verify -q "$rev^{commit}")" || { echo "SKIP: revision $rev is not in $repo (NOVA_PHONE_IOS_REV)"; exit 77; }
+target="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+work="$target/phone-pair-client/$full"
+if [ ! -d "$work/tree" ]; then
+    rm -rf "$work.part" && mkdir -p "$work.part/tree"
+    git -C "$repo" archive "$full" Rust Vendor | tar -x -C "$work.part/tree"
+    mv "$work.part" "$work"
+fi
+mkdir -p "$work/driver/src"
+cp scripts/phone_pair_client/main.rs "$work/driver/src/main.rs"
+# The app's own lock: every dependency the core shares with the driver resolves to the build's versions.
+[ -f "$work/driver/Cargo.lock" ] || cp "$work/tree/Rust/Cargo.lock" "$work/driver/Cargo.lock"
+ring="$(awk '/^name = "ring"/{getline; gsub(/[^0-9.]/,""); print; exit}' "$work/tree/Rust/Cargo.lock")"
+cat > "$work/driver/Cargo.toml" <<TOML
+[package]
+name = "phone-pair-client"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+nova-phone-core = { path = "../tree/Rust/nova-phone-core" }
+ring = "=$ring"
+TOML
+cargo build -q --manifest-path "$work/driver/Cargo.toml" --target-dir "$target/phone-pair-client/target"
+cargo build -q -p nova-phoned -p nova-phone-authd
+export NOVA_PHONED="$target/debug/nova-phoned"
+export NOVA_PHONE_AUTHD="$target/debug/nova-phone-authd"
+export NOVA_PHONE_CLIENT="$target/phone-pair-client/target/debug/phone-pair-client"
+echo "client: nova-phone-core at $full"
+cargo test -q -p nova-agentd --bin nova-agentd phone::owner::run::pair_client_tests -- --ignored --nocapture

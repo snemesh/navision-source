@@ -1,0 +1,113 @@
+{
+ "test": {
+  "status": "pass",
+  "secs": 54.6,
+  "passed": 666,
+  "failed": 0,
+  "ignored": 5,
+  "crates": [
+   "nova-brain",
+   "nova-brain-app",
+   "nova-agent",
+   "nova-agentd",
+   "nova-ipc",
+   "nova-ctl",
+   "nova-mcp"
+  ]
+ },
+ "checks": {
+  "check-brain-layout": {
+   "status": "pass",
+   "secs": 112.0,
+   "why": "",
+   "first_failure": null,
+   "load": 6.12744140625,
+   "metrics": {
+    "brain_pane_buttons": "1",
+    "brain_layout_skipped": "1"
+   }
+  },
+  "check-command-bar": {
+   "status": "pass",
+   "secs": 19.1,
+   "why": "",
+   "first_failure": null,
+   "load": 5.28662109375,
+   "metrics": {}
+  },
+  "check-agentd-pop": {
+   "status": "pass",
+   "secs": 14.9,
+   "why": "",
+   "first_failure": null,
+   "load": 4.884765625,
+   "metrics": {}
+  },
+  "check-restart-later": {
+   "status": "pass",
+   "secs": 8.6,
+   "why": "",
+   "first_failure": null,
+   "load": 4.28662109375,
+   "metrics": {}
+  },
+  "check-agent-input": {
+   "status": "pass",
+   "secs": 7.8,
+   "why": "",
+   "first_failure": null,
+   "load": 3.8544921875,
+   "metrics": {}
+  },
+  "check-drag": {
+   "status": "pass",
+   "secs": 11.0,
+   "why": "",
+   "first_failure": null,
+   "load": 14.8408203125,
+   "metrics": {}
+  },
+  "check-voice-settings": {
+   "status": "pass",
+   "secs": 126.7,
+   "why": "",
+   "first_failure": null,
+   "load": 13.40576171875,
+   "metrics": {}
+  },
+  "check-speech": {
+   "status": "pass",
+   "secs": 9.1,
+   "why": "",
+   "first_failure": null,
+   "load": 12.05859375,
+   "metrics": {}
+  },
+  "check-pointer": {
+   "status": "pass",
+   "secs": 11.0,
+   "why": "",
+   "first_failure": null,
+   "load": 11.2001953125,
+   "metrics": {}
+  },
+  "check-idle": {
+   "status": "pass",
+   "secs": 21.4,
+   "why": "",
+   "first_failure": null,
+   "load": 9.515625,
+   "metrics": {}
+  }
+ },
+ "look_status": "pass",
+ "meta": {
+  "date": "2026-10-27 07:57",
+  "load": [
+   29.2841796875,
+   25.73583984375,
+   21.73876953125
+  ],
+  "commit": "4516ceea"
+ }
+}

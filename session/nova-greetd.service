@@ -1,0 +1,36 @@
+# NovaOS's login screen: greetd on tty1 with NovaOS as its greeter
+# (docs/adr/0003-login-window.md). Installed by scripts/install-greeter.
+#
+# If it keeps failing — greetd exits when the login screen dies without
+# starting a session — systemd gives up after StartLimitBurst starts within
+# StartLimitIntervalSec and starts the text login on tty1 instead
+# (OnFailure=), so a broken login screen leaves a console, never a black
+# screen. Text logins on tty2–tty6 are untouched either way.
+[Unit]
+Description=NovaOS login screen (greetd)
+After=systemd-user-sessions.service plymouth-quit-wait.service
+After=getty@tty1.service
+Conflicts=getty@tty1.service
+OnFailure=getty@tty1.service
+# greetd's own unit: five starts within 30 s. A login screen that crashes
+# at start fails five times in about 5 s (RestartSec=1), then the console
+# comes; one that fails once in a while is started again each time.
+StartLimitIntervalSec=30
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/greetd --config /etc/greetd/novaos.toml
+IgnoreSIGPIPE=no
+SendSIGHUP=yes
+# Stopping greetd ends the session it started; 30 s lets the session's
+# programs save and quit (systemd's default is 90 s; greetd's unit says 30).
+TimeoutStopSec=30s
+KeyringMode=shared
+Restart=always
+# A second between starts, as greetd's unit: a console blinking in a loop
+# is avoided, and the login screen is back about as fast as the eye notices.
+RestartSec=1
+
+[Install]
+Alias=display-manager.service

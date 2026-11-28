@@ -1,0 +1,49 @@
+# Minutes of GitHub's own runners, which are paid (docs/CI-MAC.md, «Платные
+# минуты»). Every job of NovaOS runs on its own runners; a job that went to
+# GitHub's machines (a variable switched back, a new `runs-on: ubuntu-…`, a
+# runner that was off) is said here the next day, not on the bill. In
+# November 2026 they spent the account's whole Actions budget unnoticed.
+#
+# Once a day scripts/ci-paid-minutes reads yesterday's jobs; when GitHub's
+# machines took any minute, it comments on the month's issue (labels `bug`,
+# `ci-cost`) and tells Помощник; so it does when the day's bill for Actions
+# grew. The bill is read with gh's own login on build-node (scope `user`),
+# not a repository secret: a token that may read the account would reach every
+# pull request's workflow. The budget itself is the user's: nothing here sets it.
+name: Paid minutes
+
+on:
+  schedule:
+    # 00:20 UTC: the UTC day before is over, its last jobs too.
+    - cron: "20 0 * * *"
+  workflow_dispatch:
+    inputs:
+      day:
+        description: "UTC day YYYY-MM-DD (empty: yesterday)"
+        required: false
+        default: ""
+
+permissions:
+  actions: read
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    if: github.repository == 'snemesh/navision-source'
+    # build-node's own runner: the event to Помощник goes through its
+    # nova-ctl. main's script only (no pull request's code runs here).
+    runs-on: [self-hosted, linux, novaos-install]
+    # ~300 runs a day are read in about a minute; ten is GitHub being slow,
+    # and an install waits behind this job.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Yesterday's paid minutes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DAY: ${{ inputs.day }}
+        run: scripts/ci-paid-minutes --alert ${DAY:+--day "$DAY"}

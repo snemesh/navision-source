@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.novaos.Root1
+Exec=/usr/local/libexec/nova-rootd
+User=root
+SystemdService=nova-rootd.service

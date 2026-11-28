@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""«Итог» of a chat in the Помощник on a headless NovaOS with `fake_agentd`:
+the header's button and its tooltip, the card it opens over the transcript
+(fake_agentd's summary: three sections of points), the card hidden by ×,
+and ⌘⇧I bringing it back without asking again.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/brain-summary-look [--themes light,dark] OUT_DIR
+
+Exits 1 when the button, the card or its × is not in the window's tree.
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1), dbus-run-session,
+gdbus and python3-pil.
+"""
+
+import os
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import Desk, own_session_bus, wait_for  # noqa: E402
+
+DESK = (1700, 1000)
+WINDOW = (30, 40, 1640, 940)
+
+
+def node(nodes, pred):
+    return next((n for n in nodes if pred(n)), None)
+
+
+def scene(theme, out):
+    from brain_desk import Brain
+    home = tempfile.mkdtemp(prefix="brain-summary-")
+    env = {"HOME": home, "NOVA_LANG": "ru"}
+    with Desk("bs%d%s" % (os.getpid(), theme[0]), out, size=DESK, settings={"theme": theme, "dust": False}, env=env) as d:
+        b = Brain(d)
+        if not b.open(["--new"]):
+            raise SystemExit("the window did not open")
+        b.place(*WINDOW)
+        win = b.window()["id"]
+
+        def shot(name):
+            d.settle()
+            return d.shot("%s-%s" % (name, theme), "--window", win, "--frame")
+
+        field = node(b.nodes(), lambda n: n.name == "Сообщение")
+        d.click(*field.centre)
+        d.type("Почини падающий тест в разборе путей")
+        d.keys("Return")
+        wait_for(lambda: node(b.nodes(), lambda n: n.name == "Итог") is not None, 10)
+        time.sleep(1)
+        button = node(b.nodes(), lambda n: n.name == "Итог" and n.role == "button")
+        if button is None:
+            print("  %s: no «Итог» in the header: %s" % (theme, [(n.name, n.role) for n in b.nodes()][-30:]))
+            return False
+        d.ctl("pointer", int(button.centre[0]), int(button.centre[1]))
+        time.sleep(1.2)
+        shot("s1-button-tip")
+        d.click(*button.centre)
+        ok = wait_for(lambda: node(b.nodes(), lambda n: n.name == "Закрыть итог") is not None, 10)
+        time.sleep(1)
+        d.ctl("pointer", 1500, 900)
+        shot("s2-card")
+        close = node(b.nodes(), lambda n: n.name == "Закрыть итог")
+        if not ok or close is None:
+            print("  %s: no card" % theme)
+            return False
+        d.click(*close.centre)
+        time.sleep(0.5)
+        shot("s3-closed")
+        gone = node(b.nodes(), lambda n: n.name == "Закрыть итог") is None
+        d.keys("super+shift+i")
+        back = wait_for(lambda: node(b.nodes(), lambda n: n.name == "Закрыть итог") is not None, 5)
+        shot("s4-key")
+        print("  %s: card closed %s, ⌘⇧I brings it back %s" % (theme, gone, back))
+        return gone and back
+
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = args[0] if args else tempfile.mkdtemp(prefix="brain-summary-look-")
+    own_session_bus()
+    ok = all([scene(t, out) for t in themes])
+    print(out)
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

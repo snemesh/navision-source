@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Give a CI checkout the mtimes its kept target/ was built against.
+
+A target/ kept from job to job in CI (our CI machine keeps the checkout and
+target/; GitHub's restores them from its cache) rebuilds only what changed.
+Cargo rebuilds a crate when a source file is newer than what was built from
+it, and a checkout makes files new or not by what it changed since the last
+checkout, not since the build. So the mtime of every path of the checkout
+is set here, from a record in target/ of what each path held when it got
+its mtime:
+
+- a path that holds what the record says keeps the recorded mtime: every
+  build since then saw it so, as every build in target/ comes after this
+  script (#899: a dev build of a few crates in ci.yml and a release build of
+  all in headless.yml, of other commits, share one target/ and checkout);
+- a path that holds anything else, or is not in the record, gets now, later
+  than anything in target/, and the record takes what it holds now. So
+  going back to what it held before (a pull request's tree, then main's)
+  is new again: target/ may hold a build of the other content since;
+- directories are recorded by their git tree, so a file removed or renamed
+  in one makes it new too (build.rs `rerun-if-changed` on a directory);
+- a tracked path changed on disk (not HEAD's content: CI's checkouts are
+  clean, a dirty one is a mistake) is new, now and in the next job;
+- what git does not track goes back to 2000, as before.
+
+The record is written before the build (a build that fails half way left
+artifacts of this tree) and whole (a rename), after the mtimes are set; a
+job stopped in between sets them again from the old record. A record that
+is not of this kind (none, or the tree list of ci-mtimes v2) removes
+target/: a build from nothing is slower, never wrong. So does that list
+beside a record: jobs of the old script and of this one take turns on a
+runner while branches without this change still run, and the old one
+removes a target/ without its list (this one never writes it), so each
+switch between them builds from nothing, and neither trusts the other's.
+
+    scripts/ci-mtimes          after the checkout and cache, before a build
+    scripts/ci-mtimes done     kept for older workflows: does nothing
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+RECORD = "target/ci-mtimes.json"
+OLD_LIST = "target/ci-built-from"  # older ci-mtimes: the trees target/ was built from
+VERSION = 3
+UNTRACKED_NS = 946684800 * 10**9  # 2000-01-01: older than any build
+
+
+def tracked():
+    """Path → "mode oid" of every file, link and directory of HEAD ("" is the root)."""
+    out = subprocess.run(["git", "ls-tree", "-r", "-t", "-z", "--full-tree", "HEAD"], check=True, capture_output=True).stdout
+    paths = {"": "040000 " + subprocess.run(["git", "rev-parse", "HEAD^{tree}"], check=True, capture_output=True, text=True).stdout.strip()}
+    for entry in out.split(b"\0"):
+        if not entry:
+            continue
+        meta, path = entry.split(b"\t", 1)
+        mode, _kind, oid = meta.decode().split(" ")
+        paths[os.fsdecode(path)] = mode + " " + oid
+    return paths
+
+
+def dirty():
+    """Tracked paths whose content on disk is not HEAD's, and their directories."""
+    out = subprocess.run(["git", "diff", "--name-only", "-z", "HEAD"], check=True, capture_output=True).stdout
+    paths = set()
+    for path in out.split(b"\0"):
+        path = os.fsdecode(path)
+        while path:
+            paths.add(path)
+            path = os.path.dirname(path)
+    return paths | ({""} if paths else set())
+
+
+def load_record():
+    """The record's path → [content, mtime_ns], or None when target/ is to go."""
+    if not os.path.isdir("target"):
+        return {}
+    try:
+        if os.path.exists(OLD_LIST):
+            # An older ci-mtimes has built in it since a record (if any) was
+            # written: what it built is in no record.
+            raise FileExistsError
+        with open(RECORD) as f:
+            record = json.load(f)
+        if record.get("version") == VERSION and isinstance(record.get("paths"), dict):
+            return record["paths"]
+        why = "a record of another kind"
+    except FileNotFoundError:
+        why = "no record of what target/ was built against"
+    except FileExistsError:
+        why = "the tree list of an older ci-mtimes"
+    except (OSError, ValueError, AttributeError) as e:
+        why = "an unreadable record (%s)" % e
+    print("ci-mtimes: %s: target/ removed, building from nothing" % why)
+    shutil.rmtree("target")
+    return None
+
+
+def set_mtime(path, ns):
+    os.utime(path or ".", ns=(ns, ns), follow_symlinks=False)
+
+
+def main():
+    if sys.argv[1:2] == ["done"]:
+        return
+    os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    head = tracked()
+    old = load_record()
+    if old is None:
+        old = {}
+    # Later than everything in target/, and than every mtime recorded, even
+    # if the clock stepped back since.
+    now = max([time.time_ns()] + [m for _, m in old.values() if isinstance(m, int)]) + 1
+    record, new = {}, 0
+    changed = dirty()
+    for path, content in head.items():
+        if path in changed:
+            content = "dirty"  # not what HEAD holds: new now and next time
+        was = old.get(path)
+        if content != "dirty" and isinstance(was, list) and len(was) == 2 and was[0] == content and isinstance(was[1], int):
+            record[path] = was
+        else:
+            record[path] = [content, now]
+            new += 1
+    for top, dirs, files in os.walk("."):
+        if top == ".":
+            dirs[:] = [d for d in dirs if d not in ("target", ".git")]
+        for name in dirs + files:
+            path = os.path.normpath(os.path.join(top, name))
+            if path not in record:
+                set_mtime(path, UNTRACKED_NS)
+    for path, (_, ns) in record.items():
+        if os.path.lexists(path or "."):
+            set_mtime(path, ns)
+    os.makedirs("target", exist_ok=True)
+    with open(RECORD + ".new", "w") as f:
+        json.dump({"version": VERSION, "head": subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip(),
+                   "paths": record}, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(RECORD + ".new", RECORD)
+    files = sum(1 for p, (c, ns) in record.items() if ns == now and not c.startswith("040000"))
+    print("ci-mtimes: %d of %d paths new (%d files) since the builds in target/" % (new, len(record), files))
+
+
+main()

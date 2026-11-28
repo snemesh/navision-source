@@ -1,0 +1,16 @@
+{
+ "about": "Frames of the Помощник window on main before its threads (scripts/brain-look); the PNGs are in store.",
+ "store": "/srv/scratch/claude-tmp/baseline/brain-frames",
+ "frames": {
+  "approval-dark.png": "cb23a5c1cb340ec450e367628c337825d597785897a590fde1122d8986211ca5",
+  "approval-light.png": "b7db45e95990c586b26a97e2a061697a19bacb908ce9f556a1205b50666172c3",
+  "dispatcher-dark.png": "5dbd32481c1c81f3d15331b8a658065386f39465dff785ab408a32e8fb9079c5",
+  "dispatcher-light.png": "1012d7ef37b5d73f5f40f3fbfc9afec08ee6b92da818ec16e3682c4ddbd56c70",
+  "empty-dark.png": "2ad513f257d7efc4b392ba51c31b7ca07fe51b1437d949c721eea364639bec8d",
+  "empty-light.png": "bd12abbb2c2480bb36741af20235a71bf08a8c7eba49d43109a4ccd53c7a0e3f",
+  "narrow-dark.png": "faca7eeb20a7f09dadeede64391454e863a544eb9e939b84a4c1b4534b1351e7",
+  "narrow-light.png": "79880c2ab598485b40d4b38788ddd87004cc4316924932160061e1e4cf090f08",
+  "plan-diff-dark.png": "38b9550ed58a2627b8be5f64e0c9e77076e35d7d12298c1666d98690766e6316",
+  "plan-diff-light.png": "bcdc29efc301fc1b7f9f225e047a50db09c6f649c254453c7572f644c068b027"
+ }
+}

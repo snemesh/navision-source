@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check scripts/nova-sound-policy: the file it writes makes pipewire-pulse load
+module-switch-on-connect for Bluetooth only (headphones that connect become
+the output and the microphone, as on a Mac; sound cards made anew when
+WirePlumber restarts must not take over: 13.11 the USB microphone's jack beat
+the speakers), the user's own copy is left alone, and nothing is rewritten
+when nothing changed.
+
+It starts a PipeWire and a pipewire-pulse of its own, in a runtime folder of
+its own: the session's sound is never touched. Without PipeWire it skips.
+
+    scripts/check-sound-policy
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_wait import Stuck, until  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+POLICY = os.path.join(ROOT, "scripts", "nova-sound-policy")
+failures = []
+
+
+def check(ok, what):
+    print(("ok   " if ok else "FAIL ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def run_policy(env):
+    return subprocess.run([POLICY, "--no-restart"], env=env, capture_output=True, text=True)
+
+
+if not (shutil.which("pipewire") and shutil.which("pipewire-pulse")):
+    print("SKIP: no pipewire or pipewire-pulse here")
+    sys.exit(77)  # scripts/check-rework and check-ci count it as skipped, not passed
+
+tmp = tempfile.mkdtemp(prefix="sound-policy-")
+env = dict(os.environ)
+env.update({
+    "XDG_CONFIG_HOME": os.path.join(tmp, "config"),
+    "XDG_RUNTIME_DIR": os.path.join(tmp, "run"),
+    "PIPEWIRE_RUNTIME_DIR": os.path.join(tmp, "run"),
+    "PULSE_RUNTIME_PATH": os.path.join(tmp, "run", "pulse"),
+    "XDG_STATE_HOME": os.path.join(tmp, "state"),
+    "XDG_DATA_HOME": os.path.join(tmp, "data"),
+})
+env.pop("PIPEWIRE_REMOTE", None)
+env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+os.makedirs(env["XDG_RUNTIME_DIR"], mode=0o700)
+conf = os.path.join(env["XDG_CONFIG_HOME"], "pipewire", "pipewire-pulse.conf.d", "90-novaos-switch-on-connect.conf")
+
+procs = []
+try:
+    r = run_policy(env)
+    check(r.returncode == 0 and os.path.isfile(conf), "the policy writes its file")
+    text = open(conf).read() if os.path.isfile(conf) else ""
+    check("module-switch-on-connect" in text, "it loads switch-on-connect")
+    m = re.search(r"blocklist=(\S+?)\"", text)
+    blocked = re.compile(m.group(1)) if m else None
+    names = {
+        "bluez_output.02:FA:CE:00:00:01": False,
+        "bluez_input.02:FA:CE:00:00:01": False,
+        "alsa_output.usb-HP__Inc_HyperX_QuadCast_4111-00.analog-stereo": True,
+        "alsa_input.usb-HP__Inc_HyperX_QuadCast_4111-00.analog-stereo": True,
+        "alsa_output.pci-0000_0c_00.1.hdmi-stereo": True,
+        "alsa_output.pci-0000_0c_00.6.analog-stereo": True,
+        "blue-speaker": True,
+        "bluez5_midi": True,
+    }
+    got = {n: bool(blocked and blocked.search(n)) for n in names}
+    check(got == names, f"only Bluetooth's nodes are switched to (blocked: {[n for n, b in got.items() if b]})")
+    before = os.stat(conf).st_ino
+    run_policy(env)
+    check(os.stat(conf).st_ino == before, "an unchanged file is not rewritten (no restart at every start)")
+    wp = os.path.join(env["XDG_DATA_HOME"], "wireplumber", "scripts")
+    if os.path.isfile("/usr/share/wireplumber/scripts/default-nodes/state-default-nodes.lua"):
+        check(os.path.isdir(wp), "WirePlumber's fixes go to the user's WirePlumber folder (scripts/check-wireplumber-fixes)")
+
+    # PipeWire, then pipewire-pulse with the module's log on.
+    pw = subprocess.Popen(["pipewire"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    procs.append(pw)
+    sock = os.path.join(env["XDG_RUNTIME_DIR"], "pipewire-0")
+    try:
+        until(lambda: os.path.exists(sock), "a private PipeWire", waiting_on=[pw])
+    except Stuck as e:
+        print(e)
+    check(os.path.exists(sock), "a private PipeWire runs")
+    pulse_env = dict(env, PIPEWIRE_DEBUG="mod.switch-on-connect:5,mod.protocol-pulse:3")
+    log_path = os.path.join(tmp, "pulse.log")
+    log = open(log_path, "w+")
+    pulse = subprocess.Popen(["pipewire-pulse"], env=pulse_env, stdout=log, stderr=subprocess.STDOUT)
+    procs.append(pulse)
+
+    def module_started():
+        text = open(log_path).read()
+        return "switch-on-connect" in text and "started" in text
+
+    started = False
+    try:
+        started = bool(until(module_started, "module-switch-on-connect to start", waiting_on=[pw, pulse]))
+    except Stuck as e:
+        print(e)
+    log.seek(0)
+    out = log.read()
+    check(pulse.poll() is None, "pipewire-pulse runs with the file")
+    check(started, "module-switch-on-connect is loaded and started")
+    check("blocklist" not in out or "error" not in out.lower(), "its arguments are taken (the blocklist compiles)")
+    if failures:
+        print(out[-3000:])
+
+    # The user's own copy stays theirs.
+    with open(conf, "w") as f:
+        f.write("# mine\npulse.cmd = [ ]\n")
+    run_policy(env)
+    check(open(conf).read().startswith("# mine"), "a file the user changed is left alone")
+finally:
+    for p in reversed(procs):
+        p.terminate()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+    shutil.rmtree(tmp, ignore_errors=True)
+
+print(f"{'FAILED' if failures else 'passed'}: {len(failures)} failure(s)")
+sys.exit(1 if failures else 0)

@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Настройки → Телефон on a computer where the phone service was never installed: the page installs it.
+
+On 2026-11-24 «Доступ с телефона» was on and the page said «Служба телефона не установлена» with
+«Подключить телефон» dead: the switch only wrote the access file, and the root authority comes with
+`sudo scripts/install-phone`, which nothing on the page ran. Now «Установить» under that line, and the switch
+turned on without the service, run the release's `scripts/install-phone` through `nova-sudo` (the password
+window asks the owner). Here a stand-in takes its place (`NOVA_PHONE_INSTALL`): it ends as the person's
+answer would — closed window, a failure, done — and when done the real `nova-phone-authd` comes up on the
+check's own bus, as D-Bus activation brings the installed one.
+
+- From the state of the screenshot (access on, no service): «Установить» is there; a cancel and a failure
+  change nothing, say so, and leave it to press again; the switch stays on.
+- Switched off, then on again without the service: the install runs first, the access file is written only
+  once it is done, the agents' service is asked to bring access up, and the page shows the service ready.
+
+Each step leaves a picture in OUT_DIR.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-settings-app -p nova-phone-authd
+    scripts/check-phone-install [OUT_DIR]
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1), dbus-daemon and gdbus. Nothing is installed: no root, no
+nova-sudo, no system bus; the desk runs in a private XDG_RUNTIME_DIR and config home.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import Checks, Desk, need, skip, wait_for  # noqa: E402
+
+
+def load(name):
+    """A check beside this one, as a module: its stand-ins are shared, not copied."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+phone = load("check-phone-settings")
+STEP = phone.STEP
+
+INSTALLER = """#!/bin/sh
+# The stand-in for `nova-sudo scripts/install-phone`: it ends as the file `mode` says.
+dir=$(dirname "$0")
+echo "$*" >> "$dir/runs"
+case "$(cat "$dir/mode")" in
+    cancel) echo "nova-sudo: отказано" >&2; exit 1 ;;
+    fail) echo "Failed to reload daemon: Access denied" >&2; exit 1 ;;
+    ok) echo ok > "$dir/req"; read -r said < "$dir/rep"; echo "Готово: служба телефона установлена ($said)"; exit 0 ;;
+esac
+exit 3
+"""
+
+BUS = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <apparmor mode="disabled"/>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"""
+
+
+class Pending(phone.Authority):
+    """The private bus with no authority on it until the stand-in installer says it is done; then the real one, on
+    a fresh state, as `install-phone` makes it."""
+
+    def __init__(self):  # noqa: super().__init__ would serve at once
+        self.dir = tempfile.mkdtemp(prefix="phone-install-")
+        os.chmod(self.dir, 0o755)
+        # The bus's own config: a call to a name nobody owns must come back ServiceUnknown, as on the system bus. With
+        # the session config a daemon in a sandbox (read-only /sys) answers it «Failed to query AppArmor policy».
+        config = os.path.join(self.dir, "bus.conf")
+        with open(config, "w") as f:
+            f.write(BUS)
+        self.daemon = subprocess.Popen(["dbus-daemon", "--config-file", config, "--nofork", "--print-address"], stdout=subprocess.PIPE, text=True)
+        self.address = self.daemon.stdout.readline().strip()
+        self.state = os.path.join(self.dir, "authority")
+        self.env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS=self.address)
+        self.stop, self.proc, self.thread = False, None, None
+        self.log = open(os.path.join(self.dir, "authd.log"), "w")
+
+    def install(self):
+        if self.thread is None:
+            subprocess.run([phone.AUTHD, "init", "--owner", str(os.getuid()), "--state", self.state], check=True)
+            self.thread = threading.Thread(target=self.serve, daemon=True)
+            self.thread.start()
+        return wait_for(self.named, limit=STEP)
+
+
+class Installer:
+    """The stand-in's folder: its script, its mode, its runs, and the pipes it waits on while «installing»."""
+
+    def __init__(self, authority):
+        self.dir = tempfile.mkdtemp(prefix="phone-installer-")
+        self.path = os.path.join(self.dir, "install-phone")
+        with open(self.path, "w") as f:
+            f.write(INSTALLER)
+        os.chmod(self.path, 0o755)
+        for pipe in ("req", "rep"):
+            os.mkfifo(os.path.join(self.dir, pipe))
+        self.mode("cancel")
+        self.authority, self.access_file = authority, None
+        self.file_before = None
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def mode(self, mode):
+        with open(os.path.join(self.dir, "mode"), "w") as f:
+            f.write(mode)
+
+    def runs(self):
+        try:
+            with open(os.path.join(self.dir, "runs")) as f:
+                return len(f.readlines())
+        except FileNotFoundError:
+            return 0
+
+    def serve(self):
+        while True:
+            with open(os.path.join(self.dir, "req")) as f:
+                f.read()
+            # What the page wrote before the service was there.
+            self.file_before = os.path.exists(self.access_file)
+            up = self.authority.install()
+            with open(os.path.join(self.dir, "rep"), "w") as f:
+                f.write("authority up\n" if up else "authority did not come up\n")
+
+
+def acts(d, what):
+    return [h for h in phone.hits(d, "Phone(") if what in h["action"]]
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="phone-install-")
+    need(phone.APP, "nova-settings")
+    need(phone.AUTHD, "nova-phone-authd")
+    for tool in ("dbus-daemon", "gdbus"):
+        if not shutil.which(tool):
+            skip("%s is missing" % tool)
+    checks = Checks()
+    authority = Pending()
+    try:
+        checks.check(not authority.named(), "no authority on the check's bus: the service is not installed")
+        installer = Installer(authority)
+        env = {"DBUS_SYSTEM_BUS_ADDRESS": authority.address, "NOVA_PHONE_INSTALL": installer.path}
+        with Desk("pi", out, size=phone.SIZE, settings=dict(phone.SETTINGS), env=env) as d:
+            access_file = installer.access_file = os.path.join(d.config, "nova", "phone.json")
+            # The screenshot's state: access switched on earlier, the service never installed.
+            with open(access_file, "w") as f:
+                json.dump({"listen": ["127.0.0.1:47811"]}, f)
+            agents = phone.Agents(os.path.join(d.runtime, "nova", "agent.sock"), authority, access_file)
+            agents.mode = "listening"
+            c = phone.Conn(d)
+            checks.check(c.ask({"op": "open_settings", "section": "phone"}).get("kind") == "ok", "open_settings phone is taken")
+            checks.check(d.wait_window(lambda w: w.get("app_id") == "nova-settings") is not None, "the app's window opens")
+            install = lambda: next(iter(acts(d, "Install")), None)  # noqa: E731
+            checks.check(wait_for(install, limit=STEP) is not None, "«Установить» under «Служба телефона не установлена»")
+            checks.check(bool(acts(d, "Access(false)")), "the switch shows on")
+            d.idle()
+            d.shot("1-access-on-no-service")
+
+            installer.mode("cancel")
+            checks.check(phone.press(d, "Install"), "a press on «Установить»")
+            checks.check(wait_for(lambda: installer.runs() == 1, limit=STEP), "the installer runs once")
+            checks.check(wait_for(install, limit=STEP) is not None, "the password window closed: «Установить» is there again")
+            checks.check(os.path.exists(access_file) and not authority.named(), "nothing changed: access on, no service")
+            d.idle()
+            d.shot("2-cancelled")
+
+            installer.mode("fail")
+            checks.check(phone.press(d, "Install"), "pressed again")
+            checks.check(wait_for(lambda: installer.runs() == 2, limit=STEP), "the installer runs again")
+            checks.check(wait_for(install, limit=STEP) is not None, "it failed: «Установить» is there to retry")
+            d.idle()
+            d.shot("3-failed")
+
+            # Off, then on again with the service still missing: the switch installs it.
+            checks.check(phone.press(d, "Access(false)"), "access switched off")
+            checks.check(wait_for(lambda: not os.path.exists(access_file), limit=STEP), "the access file is removed")
+            installer.mode("ok")
+            on = wait_for(lambda: next(iter(acts(d, "Access(true)")), None), limit=STEP)
+            checks.check(on is not None and phone.press(d, on["action"]), "access switched on without the service")
+            checks.check(wait_for(lambda: installer.runs() == 3, limit=STEP), "the switch runs the installer")
+            checks.check(wait_for(lambda: authority.thread is not None, limit=STEP) and installer.file_before is False,
+                         "no access file is written before the service is installed")
+            checks.check(wait_for(lambda: os.path.exists(access_file), limit=STEP), "installed: the access file is written")
+            checks.check(wait_for(lambda: agents.asks("phone_access") >= 1, limit=STEP), "and the agents' service is asked to bring access up")
+            checks.check(wait_for(lambda: install() is None and bool(acts(d, "Access(false)")), limit=STEP),
+                         "the service answers: no «Установить», the switch on")
+            checks.check(agents.declared is not None and agents.declared[0], "the keys are declared at the installed authority: %s" % (agents.declared,))
+            d.idle()
+            d.shot("4-installed")
+            checks.check(installer.runs() == 3, "an installed service is not installed again")
+            print("  the stand-in was asked: %s" % agents.asked)
+    finally:
+        authority.close()
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

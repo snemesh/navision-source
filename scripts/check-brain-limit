@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the Помощник window's line under a chat the subscription's limit
+stopped, against a headless NovaOS with `fake_agentd --limit` (session 16:
+stopped once, gone on by itself after the reset — its mark — and stopped
+again, planned to go on at the next reset):
+
+- under the stopped turn: «Продолжу в HH:MM» with «Отменить», and no
+  «Повторить» (a retry now would only meet the limit); the line and the
+  mark «Лимит сбросился, продолжаю» are in the accessibility tree;
+- «Отменить» drops the line, and «Повторить» is offered instead;
+- Settings → Помощник → Лимиты has the switch «Продолжать после лимита», on, and
+  a press turns it off in settings.json (`role_models.limit_resume_off`,
+  what nova-agentd reads).
+
+Frames of each step, in the light and the dark theme, stay in OUT_DIR.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-settings-app -p nova-mcp --bins --example fake_agentd
+    scripts/check-brain-limit [OUT_DIR]
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1).
+"""
+
+import json
+import os
+import socket
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, UI_WAIT, Checks, Desk, need, own_session_bus, wait_for  # noqa: E402
+
+c = Checks()
+DESK = (1600, 1000)
+WINDOW = (40, 50, 1400, 860)
+SETTINGS_APP = os.path.join(RELEASE, "nova-settings")
+
+
+def button(nodes, name):
+    return next((n for n in nodes if n.name == name and "button" in n.role), None)
+
+
+def window(theme, out):
+    from brain_desk import Brain  # after the re-run inside its own bus
+    with Desk("bl%d%s" % (os.getpid(), theme[0]), out, size=DESK, settings={"theme": theme, "dust": False}, env={"NOVA_LANG": "ru"}) as d:
+        b = Brain(d, extra=["--limit"])
+        try:
+            if not b.open(["--session", "16"]):
+                c.check(False, "%s: the Помощник window opens" % theme)
+                return
+            b.place(*WINDOW)
+            nodes, ok = b.wait_nodes(lambda ns: button(ns, "Отменить") is not None)
+            c.check(ok, "%s: «Отменить» under the turn the limit stopped" % theme)
+            c.check(button(nodes, "Повторить") is None, "%s: no «Повторить» while it goes on by itself" % theme)
+            # Screen readers and agents read the line and the mark too.
+            c.check(any(n.name.startswith("Продолжу ") for n in nodes), "%s: «Продолжу в …» is in the accessibility tree" % theme)
+            c.check(any(n.name.startswith("Лимит сбросился, продолжаю") for n in nodes), "%s: the mark where it went on is in the tree" % theme)
+            d.ctl("pointer", 1500, 950)
+            d.settle()
+            d.shot("1-planned-%s" % theme, "--window", b.window()["id"], "--frame")
+            cancel = button(nodes, "Отменить")
+            if cancel is None:
+                return
+            d.click(*cancel.centre)
+            nodes, ok = b.wait_nodes(lambda ns: button(ns, "Повторить") is not None)
+            c.check(ok, "%s: «Отменить» drops the line: «Повторить» instead" % theme)
+            c.check(button(nodes, "Отменить") is None, "%s: no «Отменить» left" % theme)
+            d.ctl("pointer", 1500, 950)
+            d.settle()
+            d.shot("2-cancelled-%s" % theme, "--window", b.window()["id"], "--frame")
+        finally:
+            b.close()
+
+
+def hits(d, what):
+    try:
+        return json.loads(d.ctl("hits", "--json", what).stdout) or []
+    except json.JSONDecodeError:
+        return []
+
+
+def settings_json(d):
+    with open(os.path.join(d.config, "nova", "settings.json")) as f:
+        return json.load(f)
+
+
+def settings(theme, out):
+    """Settings → Помощник → Лимиты: the switch, on; a press turns it off in settings.json."""
+    need(SETTINGS_APP, "nova-settings")
+    with Desk("bs%d%s" % (os.getpid(), theme[0]), out, size=(1920, 1800), settings={"theme": theme, "dust": False, "motion": False}) as d:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(UI_WAIT)
+        sock.connect(os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket))
+        # The switch is on the Помощник's page «Лимиты» («Когда лимит кончился»):
+        # «assistant» opens «Агенты» since the window got its sections (#1898).
+        sock.sendall(json.dumps({"op": "open_settings", "section": "limits"}).encode() + b"\n")
+        switch = wait_for(lambda: next(iter(hits(d, "LimitResume(false)")), None))
+        c.check(switch is not None, "%s: Settings → Помощник has «Продолжать после лимита», on" % theme)
+        d.ctl("pointer", "4", "1796")
+        d.settle()
+        d.shot("3-settings-%s" % theme)
+        if switch is None:
+            return
+        d.click(switch["x"] + switch["w"] / 2, switch["y"] + switch["h"] / 2)
+        # settings.json is written off the main thread after the press; 10 s
+        # is far past a write of a few KB, and a miss fails this one check.
+        off = wait_for(lambda: settings_json(d).get("role_models", {}).get("limit_resume_off") is True, limit=10)
+        c.check(off is not None, "%s: a press turns it off, kept in settings.json for nova-agentd" % theme)
+        d.settle()
+        d.shot("4-settings-off-%s" % theme)
+        sock.close()
+
+
+def main():
+    own_session_bus()
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="brain-limit-")
+    for theme in ("light", "dark"):
+        window(theme, out)
+        settings(theme, out)
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,180 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Check how scripts/auto-install decides the restart after promote, without
+# root and without touching what runs: a made-up /usr/lib/novaos, promote and
+# nova-ctl, all in a temporary folder (#2063).
+#
+# - a fresh apply.json (about the installed sha) decides: no restart, or one;
+# - an apply-release that failed (promote's exit 3), an apply.json of an older
+#   release, or none: the restart is taken as needed, and the job ends red
+#   saying why;
+# - a promote that failed otherwise installs nothing and restarts nothing;
+# - the build runs in a scope of its own: one the kernel killed for memory
+#   (Result oom-kill) is said so, with who held the memory, and built once
+#   more with fewer jobs; killed twice, the job ends red saying why (#2085);
+# - packages that did not install (promote's exit 4) end the job red (#1414);
+#   so do root's services that were not refreshed (exit 5, #2450).
+#
+#   scripts/check-auto-install
+set -eu
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+AUTO="$ROOT/scripts/auto-install"
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+fails=0
+
+ok() { printf 'ok    %s\n' "$1"; }
+bad() { printf 'FAIL  %s\n' "$1" >&2; [ -z "${2:-}" ] || printf '%s\n' "$2" | sed 's/^/      /' >&2; fails=$((fails + 1)); }
+
+OLD=1111111111111111111111111111111111111111
+NEW=2222222222222222222222222222222222222222
+
+# The installed release: current -> releases/$NEW, with a nova-ctl that says
+# NovaOS is not on the monitor and notes every call.
+mkdir -p "$T/repo/.git" "$T/base/releases/$NEW/target/release" "$T/state/nova"
+ln -s "$T/base/releases/$NEW" "$T/base/current"
+printf '#!/bin/sh\necho "$@" >>"%s"\nexit 1\n' "$T/ctl-called" >"$T/base/releases/$NEW/target/release/nova-ctl"
+chmod +x "$T/base/releases/$NEW/target/release/nova-ctl"
+# promote: exits with the line of $T/exits for this run (else
+# $FAKE_PROMOTE_EXIT), having installed (or not) nothing.
+cat >"$T/promote" <<EOF2
+#!/bin/sh
+n=\$(( \$(cat "$T/runs" 2>/dev/null || echo 0) + 1 ))
+echo \$n >"$T/runs"
+echo "promote ran (\$n) jobs=\${CARGO_BUILD_JOBS:-all}"
+e=\$(sed -n "\${n}p" "$T/exits" 2>/dev/null)
+exit "\${e:-\${FAKE_PROMOTE_EXIT:-0}}"
+EOF2
+chmod +x "$T/promote"
+# The user's systemd, made up: systemd-run --scope runs the command (and
+# notes it), the scope's Result is the line of $T/results for this run
+# (empty: success); FAKE_NO_SYSTEMD=1 — no user manager to ask.
+mkdir -p "$T/bin"
+cat >"$T/bin/systemd-run" <<EOF2
+#!/bin/sh
+echo "\$*" >>"$T/scopes"
+while [ \$# -gt 0 ]; do case "\$1" in -p) shift 2 ;; -*) shift ;; *) break ;; esac; done
+exec "\$@"
+EOF2
+cat >"$T/bin/systemctl" <<EOF2
+#!/bin/sh
+case "\$*" in
+*show-environment*) [ "\${FAKE_NO_SYSTEMD:-}" != 1 ] ;;
+*"show -p Result"*) sed -n "\$(cat "$T/runs" 2>/dev/null || echo 0)p" "$T/results" 2>/dev/null; true ;;
+*) true ;;
+esac
+EOF2
+chmod +x "$T/bin/systemd-run" "$T/bin/systemctl"
+export PATH="$T/bin:$PATH"
+
+export NOVA_REPO="$T/repo" NOVA_AUTO_BASE="$T/base" NOVA_AUTO_PROMOTE="$T/promote" XDG_STATE_HOME="$T/state" \
+    NOVA_AUTO_GAME="no-such-game-$$-check-auto-install"
+APPLY="$T/state/nova/apply.json"
+
+# apply RELEASE RESTART: apply.json as apply-release writes it.
+apply() { printf '{\n  "release": "%s",\n  "before": "x",\n  "restart_needed": %s,\n  "summary": ""\n}\n' "$1" "$2" >"$APPLY"; }
+
+# run NAME EXPECTED-EXIT [env...]: auto-install's output in $out, its exit checked.
+run() {
+    name=$1 want=$2
+    shift 2
+    rm -f "$T/ctl-called" "$T/runs" "$T/scopes"
+    code=0
+    out=$(env "$@" "$AUTO" 2>&1) || code=$?
+    if [ "$code" -eq "$want" ]; then ok "$name: exit $code"; else bad "$name: exit $code, want $want" "$out"; fi
+}
+says() { if printf '%s\n' "$out" | grep -q -- "$2"; then ok "$1"; else bad "$1" "$out"; fi; }
+not_says() { if printf '%s\n' "$out" | grep -q -- "$2"; then bad "$1" "$out"; else ok "$1"; fi; }
+restarted() { if [ -e "$T/ctl-called" ]; then ok "$1"; else bad "$1" "$out"; fi; }
+left() { if [ ! -e "$T/ctl-called" ]; then ok "$1"; else bad "$1" "$(cat "$T/ctl-called")"; fi; }
+
+apply "$NEW" false
+run "fresh apply.json, no restart" 0 FAKE_PROMOTE_EXIT=0
+says "it says no restart is needed" "перезапуск NovaOS не нужен"
+left "and asks NovaOS nothing"
+
+apply "$NEW" true
+run "fresh apply.json, restart" 0 FAKE_PROMOTE_EXIT=0
+restarted "it goes to restart NovaOS"
+says "which is not on the monitor here" "NovaOS на мониторе не запущен"
+
+# The finding: apply-release failed, apply.json is the install before's.
+apply "$OLD" false
+run "apply-release failed, apply.json of the release before" 1 FAKE_PROMOTE_EXIT=3
+not_says "the old «no restart» is not taken" "перезапуск NovaOS не нужен"
+restarted "the restart is taken as needed"
+says "the report says apply-release failed" "ВНИМАНИЕ: 22222222 установлен.*apply-release не прошёл"
+
+apply "$OLD" false
+run "apply.json of another release" 1 FAKE_PROMOTE_EXIT=0
+not_says "its «no restart» is not taken" "перезапуск NovaOS не нужен"
+restarted "the restart is taken as needed"
+says "the report names both releases" "о релизе $OLD, а установлен $NEW"
+
+apply "$OLD" true
+run "an older apply.json, NOVA_RESTART=no" 1 FAKE_PROMOTE_EXIT=0 NOVA_RESTART=no
+says "it says a restart is needed but not wanted" "нужен перезапуск NovaOS, но NOVA_RESTART=no"
+left "and restarts nothing"
+
+rm -f "$APPLY"
+run "no apply.json" 1 FAKE_PROMOTE_EXIT=0
+restarted "the restart is taken as needed"
+says "the report says it is missing" "нет $APPLY"
+
+apply "$NEW" true
+run "promote failed before installing" 1 FAKE_PROMOTE_EXIT=1
+says "it says nothing new is installed" "promote не прошёл (код 1)"
+left "and restarts nothing"
+
+# promote's exit 6: `current` is the new release, though not the programs built.
+run "promote installed other programs than it built" 1 FAKE_PROMOTE_EXIT=6
+says "it says the new release is installed" "promote установил новую версию ($NEW)"
+not_says "it does not say nothing is installed" "ничего нового не установлено"
+left "and restarts nothing"
+
+# #2085: the kernel killed the build for memory; the job said nothing.
+rm -f "$T/exits" "$T/results"
+apply "$NEW" false
+run "the build in a scope of its own" 0 FAKE_PROMOTE_EXIT=0
+if grep -q -- "--scope.*OOMPolicy=stop.*promote" "$T/scopes" 2>/dev/null; then ok "promote ran in a scope"; else bad "promote ran in a scope" "$(cat "$T/scopes" 2>/dev/null)"; fi
+
+printf '137\n0\n' >"$T/exits"
+printf 'oom-kill\nsuccess\n' >"$T/results"
+apply "$NEW" false
+run "killed for memory once, then built" 0
+says "it says the kernel killed the build for memory" "не хватило памяти (OOM, попытка 1)"
+says "and who held the memory" "Больше всего памяти держали"
+says "the second build has fewer jobs" "promote ran (2) jobs=[0-9]"
+says "and the install goes on" "перезапуск NovaOS не нужен"
+
+printf '137\n137\n' >"$T/exits"
+printf 'oom-kill\noom-kill\n' >"$T/results"
+apply "$NEW" true
+run "killed for memory twice" 1
+says "it says why, not «canceled»" "дважды убило ядро из-за нехватки памяти"
+left "and restarts nothing"
+
+rm -f "$T/exits" "$T/results"
+apply "$NEW" false
+run "no user systemd: promote runs as it is" 0 FAKE_PROMOTE_EXIT=0 FAKE_NO_SYSTEMD=1
+says "it still installs" "перезапуск NovaOS не нужен"
+
+# #1414: packages the release needs did not install.
+apply "$NEW" false
+run "packages did not install" 1 FAKE_PROMOTE_EXIT=4
+says "the job says so" "ВНИМАНИЕ: 22222222 установлен, но недостающие пакеты не поставились"
+says "the restart is still decided by apply.json" "перезапуск NovaOS не нужен"
+
+# #2450: root's services were not brought to the release.
+apply "$NEW" false
+run "root's services were not refreshed" 1 FAKE_PROMOTE_EXIT=5
+says "the job says so" "ВНИМАНИЕ: 22222222 установлен, но службы root"
+says "and that it installed" "перезапуск NovaOS не нужен"
+
+if [ "$fails" -ne 0 ]; then
+    echo "check-auto-install: $fails failed" >&2
+    exit 1
+fi
+echo "check-auto-install: all passed"

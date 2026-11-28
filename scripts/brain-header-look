@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""The header of a chat renamed while its old name is still drawn elsewhere
+(#846), and the composer's chips, in the Помощник on a headless NovaOS with
+`fake_agentd`.
+
+A new chat's first message names it: the header and the message's bubble
+draw the same string, one texture under one element id. The service then
+renames the chat to a shorter name, as a title from a model comes. On the
+QA build the damage tracker left the old name's tail where the header no
+longer drew it («Готов ли ассистент? ⌄ готов?»): the bubble kept the id
+alive and its place in the list (`a_place_one_of_two_alike_left_is_drawn_again`
+in `crates/nova-app/src/gl.rs` is the exact case). The check: the header
+past its name and ⌄ is the same as the window drawn again whole. Here the
+rest of the frame changes too, so headless it passed before the fix as
+well; it guards the look. Also shoots the chips under the composer (the
+agent's and the model's), their tooltips and names in the tree.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/brain-header-look [--themes light,dark] OUT_DIR
+
+Exits 1 when the old name is left in the header. Needs a GPU render node
+(or NOVA_SOFTWARE_RENDER=1), dbus-run-session, gdbus and python3-pil.
+"""
+
+import os
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import Desk, own_session_bus, wait_for  # noqa: E402
+
+DESK = (1700, 1000)
+WINDOW = (30, 40, 1640, 940)
+FIRST = "Ответь одним словом: готов?"
+RENAMED = "Готов ли ассистент?"
+
+
+def node(nodes, pred):
+    return next((n for n in nodes if pred(n)), None)
+
+
+def stale(before, after, name):
+    """Pixels of the header past its name and ⌄ (`name`, the chat menu's
+    node, desk px) that differ between `before` and `after`, the same
+    window drawn again whole: the old name left in `before`."""
+    from PIL import Image
+    a, b = Image.open(before).convert("RGB"), Image.open(after).convert("RGB")
+    scale = a.width / WINDOW[2]
+    x0, x1 = int((name.x + name.w - WINDOW[0] + 2) * scale), int((name.x + name.w - WINDOW[0] + 300) * scale)
+    y0, y1 = int((name.y - WINDOW[1]) * scale), int((name.y + name.h - WINDOW[1]) * scale)
+    off = 0
+    for y in range(y0, y1):
+        for x in range(x0, min(x1, a.width)):
+            if sum(abs(p - q) for p, q in zip(a.getpixel((x, y)), b.getpixel((x, y)))) > 48:
+                off += 1
+    return off
+
+
+def request(sock, req):
+    """One request to fake_agentd's socket, its first answer."""
+    import json
+    import socket
+    with socket.socket(socket.AF_UNIX) as c:
+        c.connect(sock)
+        c.sendall((json.dumps(req) + "\n").encode())
+        return json.loads(c.makefile().readline())
+
+
+def scene(theme, out):
+    from brain_desk import Brain
+    home = tempfile.mkdtemp(prefix="brain-header-")
+    # A `claude` signed in to its subscription: the chips as most see them.
+    bin_dir = os.path.join(home, "bin")
+    os.makedirs(bin_dir)
+    stub = os.path.join(bin_dir, "claude")
+    with open(stub, "w") as f:
+        f.write('#!/bin/sh\n[ "$1 $2" = "auth status" ] && echo \'{"loggedIn": true, "subscriptionType": "max"}\'\n')
+    os.chmod(stub, 0o755)
+    env = {"HOME": home, "NOVA_LANG": "ru", "PATH": bin_dir + os.pathsep + os.environ.get("PATH", "")}
+    with Desk("bh%d%s" % (os.getpid(), theme[0]), out, size=DESK, settings={"theme": theme, "dust": False}, env=env) as d:
+        b = Brain(d)
+        b.request = lambda req: request(b.sock, req)
+        b.list = lambda: b.request({"op": "list"}).get("sessions", [])
+        if not b.open(["--new"]):
+            raise SystemExit("the window did not open")
+        b.place(*WINDOW)
+        win = b.window()["id"]
+
+        def shot(name):
+            d.ctl("pointer", 1500, 300)
+            d.settle()
+            return d.shot("%s-%s" % (name, theme), "--window", win, "--frame")
+
+        # The chips of a new chat, then the tooltips of the agent's and the model's.
+        shot("c1-chips")
+        for what, pred in (("who", lambda n: n.name.startswith("Агент (CLI): ")), ("model", lambda n: n.name.startswith("Модель: "))):
+            n = node(b.nodes(), pred)
+            if n is None:
+                print("  no chip %s: %s" % (what, [(x.name, x.role, x.value) for x in b.nodes()][-30:]))
+                continue
+            print("  chip %s: «%s» = «%s»" % (what, n.name, n.value))
+            d.ctl("pointer", int(n.centre[0]), int(n.centre[1]))
+            time.sleep(1.2)
+            d.settle()
+            d.shot("c2-tip-%s-%s" % (what, theme), "--window", win, "--frame")
+        # 1. The first message names the chat: the header and the bubble say it.
+        field = node(b.nodes(), lambda n: n.name == "Сообщение")
+        d.click(*field.centre)
+        d.type(FIRST)
+        d.keys("Return")
+        wait_for(lambda: node(b.nodes(), lambda n: n.name == "Меню чата") is not None, 10)
+        time.sleep(1)
+        shot("h1-named")
+        # 2. Renamed shorter by the service, as its title from a model comes:
+        # no field over the header in between. The window hears it at its
+        # next list of the chats.
+        chat = next(s for s in b.list() if s.get("title") == FIRST)
+        b.request({"op": "rename", "id": chat["id"], "title": RENAMED})
+        wait_for(lambda: node(b.nodes(), lambda n: n.name.startswith(RENAMED)) is not None, 10)
+        time.sleep(1)
+        shot("h2-renamed")
+        name = node(b.nodes(), lambda n: n.name == "Меню чата")
+        d.ctl("pointer", 1500, 300)
+        d.settle()
+        before = os.path.join(out, "h2-window-%s.png" % theme)
+        d.shot("h2-window-%s" % theme, "--window", win)
+        # Drawn again whole: a new size and back.
+        b.place(WINDOW[0], WINDOW[1], WINDOW[2] - 40, WINDOW[3])
+        b.place(*WINDOW)
+        d.settle()
+        after = os.path.join(out, "h3-redrawn-%s.png" % theme)
+        d.shot("h3-redrawn-%s" % theme, "--window", win)
+        if not (name and os.path.exists(before) and os.path.exists(after)):
+            print("  %s: no picture or no header" % theme)
+            return False
+        off = stale(before, after, name)
+        print("  %s: %d px of the old name past the header's ⌄" % (theme, off))
+        return off == 0
+
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = args[0] if args else tempfile.mkdtemp(prefix="brain-header-look-")
+    own_session_bus()
+    ok = all([scene(t, out) for t in themes])
+    print(out)
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check a task's question answered by voice only, through the talk with its
+dispatcher (#605, `docs/system-brain/voiced-asks.md`), on a headless NovaOS
+of the check's own: the real compositor, voice path, Помощник window and
+agent service, with `nova-voxd --fake` (a silent voice, a microphone that
+says the lines this check writes) and `scripts/fake-codex`. No network.
+
+Nothing is clicked, pressed or switched on the user's side: the talk is on
+from the window's start (kept beside the compositor's socket, as a window
+restarted mid-talk resumes it), and every answer is said.
+
+- A task of the dispatcher (off «Автопилот») ends its turn asking in words
+  «Перезапустить ли вам проверку на чистой сборке?»: the window reads the
+  service's words, not the dispatcher's retelling.
+- «Да.» said over the reading answers nothing.
+- «Ответь да задаче N.» after the whole reading: one phrase, the task gets
+  exactly that, once; the dispatcher does not; the journal keeps the words;
+  the window tells «записал», then «взяла» when the task went on.
+- The same phrase again answers nothing more.
+- A yes named by a question's old token is refused by the service.
+- Consent to publish asked in words («Разрешаете ли вы опубликовать этот
+  PR?» with the PR's text, task 594's question): not read, «Ответь да задаче
+  N.» is told it waits for its card, nothing reaches the task, it still waits.
+- Read whole, then the autopilot on: «Ответь да задаче N.» still answers it in one
+  phrase. On autopilot a question not read yet is not read by itself; «Ответь да задаче
+  N.» has it read, and the «Да.» after the reading answers it.
+- The words said aloud reach the task as they were said, under NovaOS's mark of
+  their origin (kept in the journal): told apart from the same words written
+  (review 626).
+- A card that may send («gh pr create --fill») is closed by default: named,
+  it is not read, «Да» allows nothing, the service refuses it too; so is a
+  command of any program («cargo test»): it runs more than its card shows.
+- The microphone talks to the dispatcher's secretary (22.11), on the stand-in
+  Codex too; «взяла» reaches the window through it (#2079). Only stand-ins are
+  on PATH: the judge of whom and the quick voice find no CLI and keep silent.
+- The window killed in the middle of the secretary's answer: the talk kept
+  names it, and the window back tells the secretary it was not heard (#1709).
+  Before that, its own words said back over it are taken for echo: not sent,
+  the talk line shows so (#1115).
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-voxd -p nova-brain-app -p nova-mcp -p nova-agentd
+    scripts/check-talk-task-words [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/). Needs a GPU render
+node. Exit 0 passed, 1 failed.
+"""
+
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from check_agent_env import agent_env, fixture_path  # noqa: E402
+from headless_desk import RELEASE, Checks, Desk, need, own_session_bus, wait_for  # noqa: E402
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+VOXD = os.path.join(RELEASE, "nova-voxd")
+AGENTD = os.path.join(RELEASE, "nova-agentd")
+BRAIN = os.path.join(RELEASE, "nova-brain")
+
+# The silent voice «sounds» 3 ms a character; this many times slower, a
+# question is heard for a few seconds: long enough to say something over it.
+PACE = "15"
+# A reading is logged and queued within milliseconds of the list's news;
+# this long after, nothing new means nothing was read.
+SETTLE_S = 3
+
+# A question in words that sends nothing in the user's name, as one line of the stand-in's «ask:».
+ASKS = "ask: Ревью одобрило, CI зелёный.\\n\\nПерезапустить ли вам проверку на чистой сборке?"
+# Task 594's question on 18.11: consent to publish, in words, with the text in its answer.
+PUBLISH = ("ask: Ревью одобрило.\\n\\n```text\\nДиспетчер возобновляет работу\\n\\n## Что меняется\\nПроверка.\\n```\\n\\n"
+           "Разрешаете ли вы опубликовать этот PR?")
+
+c = Checks()
+
+
+def ask(path, req):
+    """One request on a connection of its own: its first answer."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(30)
+    s.connect(path)
+    s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode())
+    buf = b""
+    while b"\n" not in buf:
+        chunk = s.recv(1 << 16)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    return json.loads(buf.split(b"\n", 1)[0] or b"{}")
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-talk-task-words-")
+    for path, what in ((VOXD, "nova-voxd"), (AGENTD, "nova-agentd"), (BRAIN, "nova-brain")):
+        need(path, what)
+    own_session_bus()
+    work = tempfile.mkdtemp(prefix="talk-task-words-")
+    fake = os.path.join(work, "nova-voxd")
+    with open(fake, "w") as f:
+        f.write("#!/bin/sh\nexec %s --fake \"$@\"\n" % VOXD)
+    os.chmod(fake, 0o755)
+    bin_dir = os.path.join(work, "bin")
+    os.makedirs(bin_dir)
+    shutil.copy(os.path.join(SCRIPTS, "fake-codex"), os.path.join(bin_dir, "codex"))
+    said = os.path.join(work, "said.txt")
+    open(said, "w").close()
+    os.makedirs(out, exist_ok=True)
+
+    def say(line):
+        with open(said, "a") as f:
+            f.write(line + "\n")
+
+    settings = {"theme": "light", "dust": False, "motion": False, "speech": {"engine": "soniox", "voice": "Kirill", "agents": False}}
+    # The dispatcher is shown, but the microphone talks to its secretary (22.11): the stand-in Codex too, never a
+    # real CLI (#2079: without it the secretary ran the `claude` on PATH, with the network).
+    settings["role_models"] = {"agents": {"voice": {"agent": {"provider": "codex"}}}}
+    env = {"PATH": fixture_path(bin_dir), "NOVA_VOXD": fake, "NOVA_FAKE_KEYS": "soniox", "NOVA_FAKE_SAY": said, "NOVA_FAKE_PACE": PACE}
+    with Desk("talktaskwords", out, settings=settings, env=env) as d:
+        control = os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket)
+        sock = os.path.join(d.runtime, "nova", "agent.sock")
+        with open(os.path.join(d.config, "nova", "agents.json"), "w") as f:
+            json.dump({"github": "off", "agents": []}, f)
+        # Only the stand-ins: no real CLI for the judge of whom or the quick voice either (they keep silent).
+        agentd = d.spawn([AGENTD, "--socket", sock, "--state", os.path.join(d.home, "state", "agents")], log="agentd.log",
+                         env=agent_env({"NOVA_AGENT_CAGE": "0"}, d.home, bin_dir))
+        c.check(wait_for(lambda: os.path.exists(sock), alive=lambda: agentd.poll() is None), "the agent service of the check listens")
+        did = ask(sock, {"op": "dispatcher", "provider": "codex", "autonomy": "auto"}).get("id")
+        c.check(did is not None, "a dispatcher on the stand-in Codex, off autopilot (%s)" % did)
+        create = {"op": "create", "provider": "codex", "cwd": d.home, "model": None, "autonomy": "auto", "parent": did}
+        tid = ask(sock, create).get("id")
+        c.check(tid is not None, "its task, «Автономно» (%s)" % tid)
+        c.check(ask(sock, {"op": "rename", "id": tid, "title": "Автономность Диспетчера"}).get("kind") == "ok", "the task is named")
+        # Talk is on from the window's start: no key, no click.
+        kept = os.path.join(d.runtime, "nova", "comp-%s.talk.json" % d.socket)
+        with open(kept, "w") as f:
+            json.dump({"with": "dispatcher", "paused": False}, f)
+        brain = d.spawn([BRAIN], log="nova-brain.log")
+
+        def journal(of):
+            reader = socket.socket(socket.AF_UNIX)
+            reader.settimeout(30)
+            reader.connect(sock)
+            reader.sendall(json.dumps({"op": "attach", "id": of, "after": 0}).encode() + b"\n")
+            items, buf = [], b""
+            while True:
+                while b"\n" not in buf:
+                    chunk = reader.recv(1 << 20)
+                    if not chunk:
+                        return items
+                    buf += chunk
+                line, buf = buf.split(b"\n", 1)
+                m = json.loads(line)
+                if m.get("kind") != "entry":
+                    reader.close()
+                    return items
+                items.append(m["entry"]["item"])
+
+        def texts(of):
+            return "".join(i["event"]["data"]["delta"] for i in journal(of) if i.get("type") == "agent" and i["event"]["type"] == "text")
+
+        def users(of):
+            return [i["text"] for i in journal(of) if i.get("type") == "user" and not i.get("source")]
+
+        def voiced(of):
+            return [i["heard"] for i in journal(of) if i.get("type") == "voiced"]
+
+        def info(of):
+            return next((s for s in ask(sock, {"op": "list"}).get("sessions", []) if s["id"] == of), {})
+
+        def status():
+            return ask(control, {"op": "speech_status"})
+
+        def quiet():
+            s = status()
+            return not s.get("speaking") and not s.get("queued")
+
+        def log():
+            with open(os.path.join(out, "nova-brain.log")) as f:
+                return re.sub(r"\x1b\[[0-9;]*m", "", f.read())
+
+        def reads():
+            return log().count("a task's card is read aloud") + log().count("its question not just read: read now")
+
+        def heard_whole():
+            return log().count("the question was read") and "whole=true" in log()
+
+        c.check(wait_for(lambda: status().get("listening") == "on", alive=d.alive), "talk is on from the start, the microphone listens")
+
+        # 1. The task asks in words: its question is read.
+        n = reads()
+        ask(sock, {"op": "say", "id": tid, "text": ASKS})
+        c.check(wait_for(lambda: info(tid).get("asks"), alive=d.alive), "the task waits for the user's answer in words (%s)" % info(tid).get("asks"))
+        c.check(wait_for(lambda: reads() > n, alive=d.alive), "the window reads it in the talk with the dispatcher")
+        c.check(wait_for(lambda: status().get("speaking") is not None, alive=d.alive), "its speech is heard")
+        # 2. «Да.» over the reading answers nothing.
+        say("Да.")
+        c.check(wait_for(quiet, alive=d.alive), "the reading ends")
+        c.check(voiced(tid) == [] and "got:" not in texts(tid), "«Да.» over the reading answered nothing (%s)" % voiced(tid))
+        spoken = re.search(r"speak ticket=\d+ [^\n]*text=Задача «Автономность Диспетчера» спрашивает: Перезапустить ли вам проверку"
+                           r" на чистой сборке\?", log())
+        c.check(spoken is not None, "what was read is the service's question")
+        # The «Да.» over it had it read again; heard whole now.
+        c.check(wait_for(lambda: log().count("whole=true") >= 1, alive=d.alive), "the question is heard to its end")
+        wait_for(quiet, alive=d.alive)
+        first = ask(sock, {"op": "asked", "id": tid}).get("token")
+        c.check(bool(first), "the service names the question by its token (%s)" % first)
+        # 3. One phrase, by its name: the task gets exactly it, once.
+        phrase = "Ответь да задаче %d." % tid
+        before = users(did)
+        say(phrase)
+        c.check(wait_for(lambda: "got: " + phrase in texts(tid), alive=d.alive), "the task got the answer (%s)" % texts(tid)[-80:])
+        c.check("got: %s [aloud]" % phrase in texts(tid), "its agent heard it under NovaOS's mark, not as the words written (%s)" % texts(tid)[-80:])
+        c.check([i.get("aloud", {}).get("question") for i in journal(tid) if i.get("type") == "user" and i.get("text") == phrase] == [first],
+                "the journal keeps its origin: the question it answers")
+        c.check(voiced(tid) == [phrase], "the task's journal keeps the words (%s)" % voiced(tid))
+        c.check(users(tid).count(phrase) == 1, "once, the words as they were said: an ordinary choice (%s)" % users(tid)[-1:])
+        c.check(phrase not in users(did)[len(before):], "the dispatcher was not told the answer as its own (%s)" % users(did)[len(before):])
+        c.check(wait_for(lambda: "ok=true" in log() and "the service told what it did with the answer said aloud" in log(), alive=d.alive),
+                "stage one, written, is told")
+        c.check(wait_for(lambda: "the task took the answer said aloud" in log(), alive=d.alive), "stage two, taken, is told after it")
+        # 4. Said again: nothing more reaches the task (the dispatcher hears it: its stand-in «sends» it, refused here).
+        wait_for(quiet, alive=d.alive)
+        say(phrase)
+        c.check(wait_for(lambda: "the question was read approval=codex-" in log(), alive=d.alive), "the dispatcher's own card about it is read")
+        wait_for(quiet, alive=d.alive)
+        say("Нет.")
+        # The secretary heard it (22.11): its stand-in «sent» it and was refused.
+        sid = next((s["id"] for s in ask(sock, {"op": "list"}).get("sessions", []) if s.get("voice_of") == did), None)
+        c.check(wait_for(lambda: sid is not None and "not confirmed" in texts(sid), alive=d.alive),
+                "and refused (%s)" % (texts(sid)[-60:] if sid else "no secretary"))
+        c.check(users(tid).count(phrase) == 1 and voiced(tid) == [phrase], "said again: nothing more reaches the task")
+        # 5. An old token: refused by the service.
+        wait_for(quiet, alive=d.alive)
+        ask(sock, {"op": "say", "id": tid, "text": "ask: Влить его?"})
+        c.check(wait_for(lambda: info(tid).get("asks"), alive=d.alive), "the task asks again")
+        stale = ask(sock, {"op": "answer_said", "id": tid, "approval": first, "decision": "allow", "heard": "Да."})
+        c.check(stale.get("kind") == "error", "a yes named by an old token is refused (%s)" % stale)
+        # 6. The second question is read by itself; named by its title, one phrase answers it.
+        c.check(wait_for(lambda: log().count("the question was read approval=asks:") >= 2, alive=d.alive), "the second question is read to its end")
+        wait_for(quiet, alive=d.alive)
+        say("Скажи задаче «Автономность Диспетчера»: да.")
+        c.check(wait_for(lambda: "got: Скажи задаче" in texts(tid).split("Влить его?")[-1], alive=d.alive),
+                "by its title, one phrase answers the second question (%s)" % texts(tid)[-60:])
+        # 7. Consent to publish asked in words: not read, not answered aloud, it waits for its card.
+        wait_for(quiet, alive=d.alive)
+        n = reads()
+        ask(sock, {"op": "say", "id": tid, "text": PUBLISH})
+        c.check(wait_for(lambda: "опубликовать" in (info(tid).get("asks") or ""), alive=d.alive), "the task asks to publish, in words")
+        time.sleep(SETTLE_S)
+        c.check(reads() == n, "it is not read aloud")
+        no = ask(sock, {"op": "asked", "id": tid})
+        c.check(no.get("kind") == "error", "the service gives no words of it to read (%s)" % no)
+        say("Ответь да задаче %d." % tid)
+        c.check(wait_for(lambda: "a task named whose question is not answered aloud" in log(), alive=d.alive), "named, the user is told it waits for its card")
+        time.sleep(SETTLE_S)
+        c.check("got:" not in texts(tid).split("опубликовать этот PR?")[-1] and info(tid).get("asks"), "nothing reached the task, it still waits")
+        # Answered in its chat (the standard way); the next questions as before.
+        wait_for(quiet, alive=d.alive)
+        ask(sock, {"op": "say", "id": tid, "text": "не публикуй пока"})
+        c.check(wait_for(lambda: not info(tid).get("asks"), alive=d.alive), "answered in its chat")
+        c.check(wait_for(lambda: "got: не публикуй пока [written]" in texts(tid), alive=d.alive),
+                "a written answer is heard plain, told apart from one said aloud (%s)" % texts(tid)[-60:])
+        c.check(not any(i.get("aloud") for i in journal(tid) if i.get("type") == "user" and i.get("text") == "не публикуй пока"),
+                "and has no origin of a voice")
+        # 8. Read whole, then the autopilot turned on: one phrase by its name still answers it.
+        wait_for(quiet, alive=d.alive)
+        ask(sock, {"op": "say", "id": tid, "text": "ask: Собрать заново?"})
+        c.check(wait_for(lambda: log().count("the question was read approval=asks:") >= 3, alive=d.alive), "the third question is read to its end")
+        wait_for(quiet, alive=d.alive)
+        c.check(ask(sock, {"op": "autopilot", "id": did, "on": True}).get("kind") == "ok", "«Автопилот» on (the check's own service)")
+        users_before = len(users(tid))
+        say("Ответь да задаче %d." % tid)
+        c.check(wait_for(lambda: "got: Ответь да задаче" in texts(tid).split("Собрать заново?")[-1], alive=d.alive),
+                "on autopilot, read before: one phrase answers it (%s)" % texts(tid)[-60:])
+        c.check(len(users(tid)) == users_before + 1, "once (%s)" % users(tid)[users_before:])
+        # 9. Autopilot, not read yet: not read by itself; named, read; «Да.» after it answers.
+        wait_for(quiet, alive=d.alive)
+        n = reads()
+        ask(sock, {"op": "say", "id": tid, "text": "ask: Перезапустить прогон?"})
+        c.check(wait_for(lambda: info(tid).get("asks"), alive=d.alive), "the task asks on autopilot")
+        time.sleep(SETTLE_S)
+        c.check(reads() == n, "on autopilot it is not read by itself")
+        say("Ответь да задаче %d." % tid)
+        c.check(wait_for(lambda: reads() > n, alive=d.alive), "named: it is read now")
+        c.check(wait_for(quiet, alive=d.alive), "the reading ends")
+        c.check("got:" not in texts(tid).split("Перезапустить прогон?")[-1], "named before it was read: nothing answered yet")
+        say("Да.")
+        c.check(wait_for(lambda: "got: Да. [aloud]" in texts(tid).split("Перезапустить прогон?")[-1], alive=d.alive), "«Да.» after the reading answers it")
+        # 10. A card that may send (closed by default, reviews 617, 621): named, not read and not allowed.
+        wait_for(quiet, alive=d.alive)
+        # «Автономно» runs commands without a card since 20.11 (`codex/modes.rs`, `unasked`): the task asks first now.
+        c.check(ask(sock, {"op": "configure", "id": tid, "autonomy": "ask"}).get("kind") == "ok", "the task asks before it runs a command")
+        ask(sock, {"op": "say", "id": tid, "text": "run: gh pr create --fill"})
+        c.check(wait_for(lambda: info(tid).get("state") == "waiting", alive=d.alive), "the task asks to run «gh pr create --fill»")
+        time.sleep(SETTLE_S)
+        named = log().count("a task named whose question is not answered aloud")
+        say("Ответь да задаче %d." % tid)
+        c.check(wait_for(lambda: log().count("a task named whose question is not answered aloud") > named, alive=d.alive),
+                "named, the user is told it waits for its card")
+        time.sleep(SETTLE_S)
+        c.check("ran: gh" not in texts(tid) and info(tid).get("state") == "waiting", "nothing ran: the card waits for a click")
+        pending = ask(sock, {"op": "brief", "id": tid}).get("brief", {}).get("pending", [])
+        refused = [ask(sock, {"op": "answer_said", "id": tid, "approval": p["id"], "decision": "allow", "heard": "Да."}) for p in pending]
+        c.check(refused and all(r.get("kind") == "error" for r in refused), "the service refuses a yes said aloud to it too (%s)" % refused)
+        for p in ask(sock, {"op": "brief", "id": tid}).get("brief", {}).get("pending", []):
+            ask(sock, {"op": "answer", "id": tid, "approval": p["id"], "decision": "deny"})
+        c.check(wait_for(lambda: "not run" in texts(tid), alive=d.alive), "declined on its card (%s)" % texts(tid)[-40:])
+        # A command, whatever its program, runs more than its card shows (review 621): it waits for the click too.
+        wait_for(quiet, alive=d.alive)
+        ask(sock, {"op": "say", "id": tid, "text": "run: cargo test"})
+        c.check(wait_for(lambda: info(tid).get("state") == "waiting", alive=d.alive), "the task asks to run «cargo test»")
+        time.sleep(SETTLE_S)
+        named = log().count("a task named whose question is not answered aloud")
+        say("Ответь да задаче %d." % tid)
+        c.check(wait_for(lambda: log().count("a task named whose question is not answered aloud") > named, alive=d.alive),
+                "named, the user is told it waits for its card")
+        time.sleep(SETTLE_S)
+        c.check("ran: cargo test" not in texts(tid), "nothing ran")
+        # 11. The window killed in the middle of an answer (#1709): the window back tells the agent it was not heard.
+        wait_for(quiet, alive=d.alive)
+        answer = "Сборка зелёная, тесты прошли, пакеты обновлены, отчёт лежит в папке проекта. " * 3 + "Продолжать?"
+        say("ask: " + answer)
+        c.check(wait_for(lambda: "Сборка зелёная" in texts(sid) and status().get("speaking") is not None, alive=d.alive),
+                "the secretary's long answer is being said")
+        # Its own words said back over it: taken for the speakers' echo, not sent, and the line shows so (#1115).
+        sent_before = len(users(sid))
+        say("Сборка зелёная, тесты прошли, пакеты обновлены")
+        c.check(wait_for(lambda: "the line shows a phrase taken for echo" in log(), alive=d.alive), "words of the answer itself: taken for echo, shown")
+        c.check(len(users(sid)) == sent_before, "and not sent")
+        win = d.window(lambda w: "nova-brain" in json.dumps(w))
+        c.check(win is not None and d.shot("11-echo", "--window", str(win["id"])) is not None, "the screen with the phrase taken for echo")
+        with open(kept) as f:
+            speaking = (json.load(f).get("speaking") or {}).get("session")
+        c.check(speaking == sid, "what keeps the talk names the answer being said (%s)" % speaking)
+        brain.send_signal(signal.SIGKILL)
+        brain.wait()
+        c.check(not any(i.get("type") == "unheard" for i in journal(sid)), "killed: it said nothing on its way out")
+        d.spawn([BRAIN], log="nova-brain-again.log")
+        c.check(wait_for(lambda: any(i.get("type") == "unheard" and "Сборка зелёная" in i.get("text", "") for i in journal(sid)),
+                         alive=d.alive), "the window back tells the secretary its answer was not heard")
+    shutil.rmtree(work, ignore_errors=True)
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that «Разговор» goes on speaking after nova-agentd restarts
+(#1354) against a headless NovaOS whose voice is `nova-voxd --fake` and
+whose service is `fake_agentd`, with the real `nova-brain` window:
+
+- talk turned on (⌘⇧R) in chat 5: the fake microphone says a phrase, the
+  service answers it and the window speaks the answer («talk: speak»);
+- the service restarted (`fake_agentd`'s `SOCKET.drop`: every connection
+  cut, the journals kept, as the real service keeps them), then a message to the session talked with: the window's talk connects again by
+  itself and the answer is spoken too, with talk never turned off and on.
+
+Before #1354 the talk's own connection to the journal stayed dead after
+the service went: phrases were sent, answers came into the chat, and none
+was spoken until talk was turned off and on.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-voxd -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/check-talk-service-restart [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/). Needs a GPU render
+node, dbus-run-session and gdbus (the accessibility bus is its own).
+"""
+
+import json
+import os
+import re
+import socket
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, Checks, Desk, need, own_session_bus, wait_for  # noqa: E402
+from brain_desk import Brain  # noqa: E402
+
+VOXD = os.path.join(RELEASE, "nova-voxd")
+CHAT = 5
+c = Checks()
+
+
+def spoken(log):
+    """The answers the window gave to the voice, in its log, oldest first."""
+    try:
+        with open(log, errors="replace") as f:
+            text = re.sub(r"\x1b\[[0-9;]*m", "", f.read())
+    except OSError:
+        return []
+    return [line for line in text.splitlines() if "talk: speak" in line]
+
+
+def talked_to(log):
+    """The session the window talks with (the dispatcher, when there is one)."""
+    try:
+        with open(log, errors="replace") as f:
+            text = re.sub(r"\x1b\[[0-9;]*m", "", f.read())
+    except OSError:
+        return None
+    found = re.findall(r"another session is talked to .*to=Some\((\d+)\)", text)
+    return int(found[-1]) if found else None
+
+
+def say(path, chat, text):
+    """A message to `chat` on a connection of its own, as another window sends it."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(30)
+    s.connect(path)
+    s.sendall((json.dumps({"op": "say", "id": chat, "text": text}) + "\n").encode())
+    s.recv(1 << 16)
+    s.close()
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-talk-service-restart-")
+    need(VOXD, "nova-voxd (cargo build --release -p nova-voxd)")
+    fake = os.path.join(tempfile.mkdtemp(prefix="talk-voxd-"), "nova-voxd")
+    with open(fake, "w") as f:
+        f.write("#!/bin/sh\nexec %s --fake \"$@\"\n" % VOXD)
+    os.chmod(fake, 0o755)
+    own_session_bus()
+    settings = {"theme": "light", "dust": False, "motion": False, "speech": {"engine": "soniox", "voice": "Kirill", "agents": False}}
+    # One phrase: a microphone that never stops talking cuts every answer off.
+    env = {"NOVA_VOXD": fake, "NOVA_FAKE_KEYS": "soniox", "NOVA_FAKE_PHRASES": "1"}
+    with Desk("talksvc", out, settings=settings, env=env) as d:
+        b = Brain(d)
+        log = os.path.join(d.out, "nova-brain.log")
+        c.check(b.open(["--session", str(CHAT)]) is not None, "the window shows chat %d" % CHAT)
+        d.keys("super+shift+r")
+        c.check(wait_for(lambda: len(spoken(log)) > 0, alive=d.alive), "talk on: an answer of the service is spoken (%d)" % len(spoken(log)))
+
+        # The service restarts, as an install does: every connection is cut,
+        # and its journals stay (the real service keeps them on disk).
+        before = len(spoken(log))
+        cut = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        cut.connect(b.sock + ".drop")
+        cut.close()
+        c.check(wait_for(lambda: "connections cut" in open(os.path.join(d.out, "fake_agentd.log")).read(), alive=d.alive),
+                "the service restarted: the window's connections are cut")
+        target = talked_to(log)
+        c.check(target is not None, "talk follows session %s" % target)
+        say(b.sock, target or CHAT, "Что нового?")
+        c.check(wait_for(lambda: len(spoken(log)) > before, alive=d.alive),
+                "after the restart the next answer is spoken too, talk untouched (%d new)" % (len(spoken(log)) - before))
+        c.check(b.p.poll() is None, "the window lived through it")
+        b.close()
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check managing programs in «Программы» on a headless NovaOS: the rules
+that rename and hide programs (foot is «Терминал», XTerm hidden, Ubuntu's
+«Install Steam» is «Steam»), the packages programs come from,
+the menu of an icon (a right click: hide, show hidden ones, remove), the
+confirmation and progress of a removal, and the control socket's
+`app_list`, `hide_app` and `remove_app`.
+
+The programs are .desktop files in a folder of the check's own (one a
+"flatpak" by where it lies); `nova-sysd` runs in its fake mode under the
+headless backend, so nothing is really removed.
+
+Every wait is for an event, never for a time (`scripts/headless_wait.py`,
+#1214): «Программы» is an app of its own, and what the compositor lists
+reaches its window a moment later. So the check clicks where the window
+says its icons and menu rows are (`shell_hits`, told after each frame it
+drew), once they are the ones the compositor lists; a removal is watched
+on a subscription, and the fake nova-sysd is held still while the check
+looks at one.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-sysd -p nova-programs-app --bins
+    scripts/check-apps [SHOTS_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/). Screenshots of
+the menu, the confirmation and the progress go to SHOTS_DIR when given.
+"""
+
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_wait import Activity, Stuck, idle, until  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+SHOTS = sys.argv[1] if len(sys.argv) > 1 else None
+W, H = 1280, 800
+# NOVA_CHECK_APPS_STARVE=1: «Программы» is stopped (SIGSTOP) the moment the
+# compositor's list changed and let go only when the check clicks, so its
+# window is always a list behind when the check looks: the loaded runner's
+# worst case, every time (#1214). The waits for the drawn icons let it run.
+STARVE = os.environ.get("NOVA_CHECK_APPS_STARVE") == "1"
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def desktop(path, name, extra=""):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=%s\nExec=true\n%s" % (name, extra))
+
+
+TMP = tempfile.mkdtemp(prefix="apps-check-")
+HOME = os.path.join(TMP, "home")
+SYS = os.path.join(TMP, "usr")
+FLATPAK = os.path.join(TMP, "flatpak", "exports", "share")
+os.makedirs(HOME)
+os.makedirs(os.path.join(TMP, "config", "nova"))
+with open(os.path.join(TMP, "config", "nova", "settings.json"), "w") as f:
+    json.dump({"dust": False, "motion": False, "theme": "light"}, f)
+for file, name in [("foot.desktop", "Foot"), ("footclient.desktop", "Foot Client"), ("debian-xterm.desktop", "XTerm"), ("steam.desktop", "Install Steam"), ("notes.desktop", "Заметки")]:
+    desktop(os.path.join(SYS, "applications", file), name)
+desktop(os.path.join(FLATPAK, "applications", "org.example.Paint.desktop"), "Paint")
+desktop(os.path.join(FLATPAK, "applications", "broken.Tool.desktop"), "Broken Tool")
+# What the compositor lists once it scanned the folders above.
+SCANNED = {"Терминал", "Foot Client", "XTerm", "Steam", "Заметки", "Paint", "Broken Tool"}
+
+
+def ipc_line(sock, req):
+    sock.sendall((json.dumps(req) + "\n").encode())
+
+
+def pids_named(name):
+    """The check's processes called `name` (/proc/PID/comm)."""
+    found = []
+    for pid in Activity().tree():
+        try:
+            with open("/proc/%d/comm" % pid) as f:
+                if f.read().strip() == name:
+                    found.append(pid)
+        except OSError:
+            pass
+    return found
+
+
+def signal_all(name, sig):
+    for pid in pids_named(name):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            pass
+
+
+class Removals(threading.Thread):
+    """Every removal the compositor tells its subscribers of, as it tells it
+    (`AppsChanged`, then `app_list` on the same connection): the fake
+    nova-sysd's removal is over in a second and a half, and a look now and
+    then misses it on a loaded machine. A removal of the package named in
+    `hold` (the program's name) stops nova-sysd (SIGSTOP) the moment it is seen, so the check
+    looks at it in progress for as long as it needs; `release()` lets it go.
+    `starve` stops «Программы» on each change instead (NOVA_CHECK_APPS_STARVE)."""
+
+    def __init__(self, path, starve=False):
+        super().__init__(daemon=True)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(path)
+        ipc_line(self.sock, {"op": "subscribe"})
+        self.starve = starve
+        self.lock = threading.Lock()
+        self.seen, self.hold, self.held = [], None, None
+
+    def run(self):
+        buf = b""
+        while True:
+            try:
+                chunk = self.sock.recv(1 << 20)
+            except OSError:
+                return
+            if not chunk:
+                return
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                self.heard(json.loads(line))
+
+    def heard(self, msg):
+        if msg.get("kind") == "event" and msg.get("event", {}).get("type") == "apps_changed":
+            if self.starve:
+                signal_all("nova-programs", signal.SIGSTOP)
+            ipc_line(self.sock, {"op": "app_list"})
+            return
+        if msg.get("kind") != "app_list":
+            return
+        removing = msg.get("removing")
+        name = (removing or {}).get("name")
+        with self.lock:
+            if name and name not in self.seen:
+                self.seen.append(name)
+            if name and name == self.hold and self.held is None:
+                signal_all("nova-sysd", signal.SIGSTOP)
+                self.held = name
+
+    def holding(self, name):
+        with self.lock:
+            self.hold, self.held = name, None
+
+    def held_now(self):
+        with self.lock:
+            return self.held
+
+    def release(self):
+        with self.lock:
+            self.hold = self.held = None
+        signal_all("nova-sysd", signal.SIGCONT)
+
+
+class Run:
+    """One headless NovaOS on a socket of its own, «Программы» open."""
+
+    def __init__(self):
+        self.socket = "wayland-appscheck-%d" % os.getpid()
+        env = dict(os.environ)
+        for key in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "NOVA_SYSD_FAKE"):
+            env.pop(key, None)
+        env.update(
+            NOVA_WAYLAND_SOCKET=self.socket,
+            HOME=HOME,
+            XDG_CONFIG_HOME=os.path.join(TMP, "config"),
+            XDG_STATE_HOME=os.path.join(TMP, "state"),
+            XDG_DATA_HOME=os.path.join(HOME, ".local", "share"),
+            XDG_DATA_DIRS=SYS + ":" + FLATPAK,
+            LANG="ru_RU.UTF-8",
+        )
+        self.log = tempfile.NamedTemporaryFile(prefix="apps-", suffix=".log", delete=False)
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "%dx%d" % (W, H), "--scale", "1", "--apps"], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.sock = os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket)
+        self.env = dict(env, NOVA_COMP_SOCKET=self.sock)
+        self.removals = None
+        try:
+            until(lambda: os.path.exists(self.sock), "nova-comp's control socket", waiting_on=[self.comp])
+            until(lambda: SCANNED <= set(self.apps()), "the programs scanned", waiting_on=[self.comp], show=lambda: sorted(self.apps()))
+        except Stuck as e:
+            raise SystemExit("nova-comp did not start: %s, see %s" % (e, self.log.name))
+        self.removals = Removals(self.sock, starve=STARVE)
+        self.removals.start()
+
+    def wait(self, cond, what, show=None):
+        """`cond()`'s first truthy value (`headless_wait.until`), or None with
+        the failure told when it cannot come."""
+        try:
+            return until(cond, what, waiting_on=[self.comp], show=show)
+        except Stuck as e:
+            check(False, str(e))
+            return None
+
+    def ipc(self, req):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(10)
+        s.connect(self.sock)
+        ipc_line(s, req)
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = s.recv(1 << 20)
+            if not chunk:
+                break
+            data += chunk
+        s.close()
+        return json.loads(data)
+
+    def ctl(self, *args):
+        p = subprocess.run([CTL, *args], env=self.env, capture_output=True, text=True, timeout=30)
+        return p.returncode, p.stdout + p.stderr
+
+    def apps(self):
+        return {a["name"]: a for a in self.ipc({"op": "app_list"})["apps"]}
+
+    def hits(self):
+        """The places of NovaOS's chrome and of «Программы» as last drawn."""
+        return self.ipc({"op": "shell_hits"}).get("hits", [])
+
+    def listed(self):
+        """The names «Программы» is to show now, as the compositor lists them."""
+        got = self.ipc({"op": "app_list"})
+        return {a["name"] for a in got["apps"] if got.get("show_hidden") or not a["hidden"]}
+
+    def drawn_icons(self):
+        """{name: hit} of the icons «Программы» drew last, when they are the
+        ones listed now and no menu or question stands over them; else None."""
+        want, hits = self.listed(), self.hits()
+        if any(h["action"].startswith("Apps(") for h in hits):
+            return None
+        icons = {}
+        for h in hits:
+            if h["action"].startswith("LaunchApp("):
+                name = next((n for n in want if h["label"] == n or h["label"].endswith(" " + n)), None)
+                if name is None:
+                    return None
+                icons[name] = h
+        return icons if set(icons) == want else None
+
+    def icons(self):
+        """The icons once «Программы» drew what the compositor lists, and
+        is done drawing: a new list also gives its window a new size, and the
+        window may draw the list before it takes the size. So the check takes
+        the places only after the processes went quiet (`idle`), when no
+        frame is left to come, and looks again if the list moved on."""
+        if STARVE:
+            signal_all("nova-programs", signal.SIGCONT)
+        what = "«Программы» to draw the programs listed"
+        show = lambda: [h["label"] for h in self.hits() if h["action"].startswith(("LaunchApp", "Apps"))]  # noqa: E731
+        while self.wait(self.drawn_icons, what, show=show) is not None:
+            try:
+                idle(what, waiting_on=[self.comp])
+            except Stuck as e:
+                check(False, str(e))
+                return {}
+            icons = self.drawn_icons()
+            if icons is not None:
+                return icons
+        return {}
+
+    def place(self, action):
+        """The place doing exactly `action`, once «Программы» drew it."""
+        return self.wait(lambda: next((h for h in self.hits() if h["action"] == action), None), "«Программы» to draw %s" % action)
+
+    def click(self, hit, right=False):
+        """A click in the middle of `hit` (nothing when it never came)."""
+        if STARVE:
+            signal_all("nova-programs", signal.SIGCONT)
+        if hit:
+            x, y = round(hit["x"] + hit["w"] / 2), round(hit["y"] + hit["h"] / 2)
+            self.ctl("pointer", str(x), str(y), "--right-click" if right else "--click")
+
+    def menu_of(self, name):
+        """Open the menu of `name`'s icon; the index «Программы» knows it by."""
+        icon = self.icons().get(name)
+        check(icon is not None, "%s has an icon" % name)
+        if icon is None:
+            return None
+        self.click(icon, right=True)
+        return int(icon["action"][len("LaunchApp("):-1])
+
+    def shot(self, name):
+        if SHOTS:
+            os.makedirs(SHOTS, exist_ok=True)
+            self.ctl("settle")
+            self.ctl("screenshot", os.path.join(SHOTS, name + ".png"))
+
+    def removal(self):
+        state = self.ipc({"op": "system"}).get("state", {})
+        return state.get("packages", {}).get("value", {}).get("removal")
+
+    def finish(self):
+        if self.removals:
+            self.removals.release()
+        signal_all("nova-programs", signal.SIGCONT)
+        self.comp.terminate()
+        try:
+            self.comp.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.comp.kill()
+
+
+def rules():
+    print("rules and packages (app_list)")
+    apps = r.apps()
+    check("Терминал" in apps and "Foot" not in apps, "foot is «Терминал»")
+    check(apps.get("XTerm", {}).get("hidden") is True, "XTerm is hidden")
+    check(apps.get("Foot Client", {}).get("hidden") is True, "foot's client is hidden")
+    check("Steam" in apps and "Install Steam" not in apps, "«Install Steam» is «Steam»")
+    paint = apps.get("Paint", {})
+    check(paint.get("package") == {"origin": "flatpak", "name": "org.example.Paint"}, "Paint is a flatpak: %s" % paint.get("package"))
+    check(paint.get("file") == "org.example.Paint.desktop", "with its .desktop file")
+    check("package" not in apps.get("Заметки", {}), "Заметки is no package's")
+    names = r.ipc({"op": "apps"}).get("apps", [])
+    check("XTerm" not in names and "Paint" in names, "apps leaves hidden ones out")
+    code, out = r.ctl("apps", "--all")
+    check(code == 0 and "Paint\torg.example.Paint.desktop\tflatpak org.example.Paint" in out, "nova-ctl apps --all")
+
+
+def kept_rules(want):
+    """apps.json once it is `want` (the compositor writes it off its thread,
+    after the change), else as it was last read."""
+    path = os.path.join(TMP, "config", "nova", "apps.json")
+    last = [None]
+
+    def read():
+        try:
+            with open(path) as f:
+                last[0] = json.load(f)
+        except (OSError, ValueError):
+            return None
+        return last[0] == want
+
+    r.wait(read, "apps.json to keep %s" % want, show=lambda: last[0])
+    return last[0]
+
+
+def hiding():
+    print("hiding and showing through the control socket")
+    check(r.ipc({"op": "hide_app", "name": "Paint", "hidden": True}) == {"kind": "ok"}, "hide Paint")
+    check(r.apps()["Paint"]["hidden"] is True, "it is hidden")
+    want = {"rules": [{"app": "org.example.Paint.desktop", "hide": True}]}
+    kept = kept_rules(want)
+    check(kept == want, "the choice is kept: %s" % kept)
+    check(r.ipc({"op": "hide_app", "name": "org.example.Paint", "hidden": False}) == {"kind": "ok"}, "show it again by its file")
+    check(r.apps()["Paint"]["hidden"] is False, "it is shown")
+    check(r.ipc({"op": "hide_app", "name": "XTerm", "hidden": False}) == {"kind": "ok"}, "show XTerm, which NovaOS hides")
+    want = {"rules": [{"app": "debian-xterm.desktop", "hide": False}]}
+    kept = kept_rules(want)
+    check(kept == want, "only what differs from NovaOS is kept: %s" % kept)
+    r.ipc({"op": "hide_app", "name": "XTerm", "hidden": True})
+    check(r.ipc({"op": "hide_app", "name": "Pai", "hidden": True}).get("kind") == "error", "no guessing at a name")
+
+
+def menu():
+    print("the menu of an icon")
+    i = r.menu_of("Paint")
+    r.shot("1-menu")
+    r.click(r.place("Apps(Hide(%s))" % i))
+    check(r.wait(lambda: r.apps()["Paint"]["hidden"] is True, "Paint hidden") is not None, "«Скрыть» hides Paint")
+    i = r.menu_of("Steam")
+    r.click(r.place("Apps(ShowHidden(true))"))
+    r.wait(lambda: r.ipc({"op": "app_list"}).get("show_hidden") is True, "hidden programs shown")
+    r.shot("2-hidden-shown")
+    i = r.menu_of("Paint")
+    r.shot("3-menu-of-hidden")
+    r.click(r.place("Apps(Unhide(%s))" % i))
+    check(r.wait(lambda: r.apps()["Paint"]["hidden"] is False, "Paint shown") is not None, "«Показать» shows it again")
+    r.menu_of("XTerm")
+    r.click(r.place("Apps(ShowHidden(false))"))  # «Не показывать скрытые»
+    r.wait(lambda: r.ipc({"op": "app_list"}).get("show_hidden") is False, "hidden programs left out")
+    # Esc closes an open menu, not the window.
+    i = r.menu_of("Steam")
+    r.place("Apps(Hide(%s))" % i)
+    r.ctl("keyboard", "1")
+    check(bool(r.icons()), "Esc closes the menu, not the window")
+    r.shot("4-esc-closed-the-menu")
+
+
+def removing():
+    print("removing (fake nova-sysd)")
+    check(r.ipc({"op": "remove_app", "name": "Заметки"}).get("kind") == "error", "a program of no package is not removed")
+    check(r.ipc({"op": "remove_app", "name": "Pain"}).get("kind") == "error", "no guessing at what to remove")
+    # Through the menu: the card asks first.
+    i = r.menu_of("Paint")
+    r.click(r.place("Apps(AskRemove(%s))" % i))
+    confirm = r.place("Apps(ConfirmRemove)")
+    r.shot("5-confirm")
+    check(r.removal() is None and not r.removals.seen, "nothing is removed before the yes")
+    r.removals.holding("Paint")
+    r.click(confirm)
+    held = r.wait(r.removals.held_now, "the removal of Paint", show=lambda: r.removals.seen)
+    removal = r.removal()
+    check(held is not None and (removal or {}).get("package", {}).get("name") == "org.example.Paint", "Paint is being removed: %s" % removal)
+    r.shot("6-progress")
+    busy = r.ipc({"op": "remove_app", "name": "Broken Tool"})
+    check(busy.get("kind") == "error" and "удаляется" in busy.get("message", ""), "one removal at a time: %s" % busy.get("message"))
+    r.removals.release()
+    check(r.wait(lambda: r.removal() is None, "the removal of Paint to end") is not None, "the removal is over")
+    r.shot("7-done")
+    # An agent's removal that fails.
+    r.removals.holding("Broken Tool")
+    check(r.ipc({"op": "remove_app", "name": "Broken Tool"}) == {"kind": "ok"}, "an agent starts a removal")
+    r.wait(r.removals.held_now, "the removal of Broken Tool", show=lambda: r.removals.seen)
+    code, out = r.ctl("system")
+    check("removing    flatpak broken.Tool" in out, "nova-ctl system shows it: %s" % [l for l in out.splitlines() if l.startswith("removing")])
+    r.removals.release()
+    r.wait(lambda: r.removal() is None, "the removal of Broken Tool to end")
+    log = open(r.log.name).read()
+    check("removing a program" in log and "broken.Tool" in log, "the log tells what was removed")
+    check(r.ipc({"op": "set_system", "change": {"remove": {"origin": "apt", "name": "xterm"}}}).get("kind") == "error", "set_system does not remove programs")
+
+
+r = Run()
+try:
+    rules()
+    hiding()
+    menu()
+    removing()
+finally:
+    r.finish()
+    shutil.rmtree(TMP, ignore_errors=True)
+
+if failures:
+    print("\n%d failed (log: %s)" % (len(failures), r.log.name))
+    sys.exit(1)
+print("\nall passed")

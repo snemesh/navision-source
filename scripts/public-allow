@@ -1,0 +1,44 @@
+# What scripts/check-public finds and is public on purpose: one row each,
+#   rule  path-glob  regex-of-the-text  # why
+# The path is inside the artifact («scripts/get-novaos», «target/release/nova-comp»,
+# «Remote Navision.app/Contents/MacOS/remote-navision») or of the checkout with --tree.
+# A row says why it may go out; a row nobody can say that for is a fix in the code.
+
+# The public source repository (FSL-1.1-ALv2, opened 28.11): the site and the builds' page link to it.
+private-repo  *index.html  ^snemesh/navision-source$  # the site's «Source code» links
+private-repo  *README.md  ^snemesh/navision-source$  # the builds' page: where the source is
+
+# A CI job's name the train waits for (.github/workflows/install.yml), not an address.
+machine-name  scripts/ci-train  ^buildserver$  # «Install on buildserver»
+
+# Third parties' own public notices inside the programs.
+personal-mail  target/release/*  ^jimmac@gmail\.com$  # Jakub Steiner, the cursor theme's licence (OFL)
+personal-mail  Remote*Navision.app/*  ^jimmac@gmail\.com$  # the same licence in the Mac app
+lan-address  *  ^10\.0\.0\.0$  # a network's address in a library, no machine
+personal-mail  *THIRD-PARTY-LICENSES.txt  .  # the copyright lines of the crates' licences, which must go with the programs
+
+# The licensor's name and address in the Notice of LICENSE (FSL-1.1-ALv2, docs/LICENSING.md):
+# the licence names who grants it; it goes with every build (licenses/LICENSE) and the site.
+personal-mail  *LICENSE  ^snemesh@gmail\.com$  # «Copyright 2026 Sergey Nemesh <…>»: the licensor's address, on purpose
+person  *LICENSE  ^(?:Sergey|Nemesh)$  # the licensor's name in the same line
+personal-mail  docs/LICENSING.md  ^snemesh@gmail\.com$  # the same Notice, quoted in the licence's description
+
+# The copyright holder of every source file of ours (scripts/license-headers, LICENSE_ID and HOLDER):
+# the licence header names the author and his address in each file on purpose.
+# Only on a licence header line of ours («// Copyright (c) 2026 Name <address>», scripts/public_audit.py
+# LICENCE_LINE): the same address or name anywhere else is a finding.
+licence-line  *  ^snemesh@gmail\.com$  # the holder's address in the licence header line of every file
+licence-line  *  ^Nemesh$  # the holder's name in the same line
+# The constant that writes those lines (HOLDER in scripts/license-headers): its value is the header's text, not a line of one.
+personal-mail  scripts/license-headers  ^snemesh@gmail\.com$  # HOLDER: the holder's address the header is written with
+person  scripts/license-headers  ^Nemesh$  # HOLDER: the holder's name the header is written with
+
+# This list itself: each of its texts is one of the rows above.
+*  scripts/public-allow  .  # the rows name what they let out
+
+# The scanner's own tests: made-up samples of each rule (jdoe, 10.x, …), the ones it must find.
+*  scripts/tests/test_check_public.py  .  # samples, no one's
+
+# What reads as a key in the sources (scripts/secret_shapes.py, `check-public --source`): only a third party's
+# own file, kept as its authors wrote it. Ours hold none: a test builds its sample from parts.
+secret-value  vendor/foot/doc/foot.ini.5.scd  ^[0-9a-f]{32}$  # foot's manual: an xdg-activation token of its example output, no credential

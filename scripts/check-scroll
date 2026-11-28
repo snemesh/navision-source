@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that the wheel scrolls «Файлы» smoothly (`docs/TEST-PLAN.md`,
+«Плавность», smooth-scroll): one notch over `/usr/bin` (a few thousand
+rows) gives a run of frames whose offset grows step by step and eases to a
+stop, not one jump of a whole notch, as on macOS.
+
+Two witnesses, against a headless NovaOS of the check's own:
+- the app's commits: `WAYLAND_DEBUG=1` of nova-files, the
+  `wl_surface.commit` lines that follow one notch (a jump is 1–2 commits,
+  an animation one per frame until it rests);
+- the frames: a burst of screenshots after the notch, each compared with
+  the one before the notch: how far the rows moved (`motion_frames.shift`).
+  A smooth scroll is caught between 0 and its final offset at least twice.
+
+It also checks that it ends: after the motion the app commits nothing for
+a second (rule 2: nothing animates once still).
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-files-app --bins
+    scripts/check-scroll [OUT_DIR]
+"""
+
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, Checks, Desk, metric, need, skip, timed_check, wait_for  # noqa: E402
+import motion_frames as mf  # noqa: E402
+
+FILES = os.environ.get("NOVA_FILES") or os.path.join(RELEASE, "nova-files")
+FOLDER = "/usr/bin"
+# libwayland's WAYLAND_DEBUG lines: `[MS] ... -> wl_surface#N.commit()` and
+# `[MS] wl_pointer#N.axis(TIME, AXIS, VALUE)`, MS on the client's clock.
+COMMIT = re.compile(r"^\[\s*([\d.]+)\].*-> wl_surface[#@]\d+\.commit\(\)", re.M)
+AXIS = re.compile(r"^\[\s*([\d.]+)\] wl_pointer[#@]\d+\.axis\(", re.M)
+# The compositor's frame callbacks to the window (not EGL's own queue):
+# `[MS] wl_callback#N.done(TIME)`.
+DONE = re.compile(r"^\[\s*([\d.]+)\] wl_callback[#@]\d+\.done\(", re.M)
+# nova_app::scroll's own line for a frame that moved (`RUST_LOG`): where it put the offset.
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+SCROLLED = re.compile(r"scroll frame.*?\bat=([-\d.]+).*?\bmoved=([-\d.e]+)")
+# Screenshots taken one after another right after the notch: each is
+# ~20-40 ms headless, so 12 cover ~0.3-0.5 s, longer than a wheel's ease
+# on macOS (~0.2-0.3 s for one notch).
+BURST = 12
+# Furthest the rows may move in one notch, in px: a notch is 15 px today; a
+# smooth scroll may carry momentum but not a screen in one notch.
+MOST = 200
+# What one notch scrolls, px: a notch moved all the way, not stopped
+# short when its last step was under a pixel (#627).
+NOTCH = 15
+# How long one notch moves, ms: shorter is still a jump of two or three
+# frames, longer feels sluggish (TEST-PLAN 23.1; macOS eases ~200 ms).
+MOTION_MS = (120, 300)
+# A frame of a 60 Hz monitor, ms.
+FRAME_MS = 1000 / 60
+# Rest after the motion: a still list commits nothing for this long.
+QUIET = 1.0
+
+
+def commits(log):
+    with open(log, errors="replace") as f:
+        return len(COMMIT.findall(f.read()))
+
+
+def after_axis(log):
+    """(commits after the first wheel event, ms from it to the last of them)."""
+    with open(log, errors="replace") as f:
+        text = f.read()
+    axis = AXIS.search(text)
+    if not axis:
+        return 0, 0.0
+    t0 = float(axis.group(1))
+    times = [float(t) for t in COMMIT.findall(text) if float(t) >= t0]
+    return len(times), (times[-1] - t0) if times else 0.0
+
+
+def timeline(log, slow):
+    """After the first wheel event, each commit (`c`) and frame callback
+    (`f`) at its ms in the motion's own time, and the offsets
+    nova_app::scroll drew: when a notch moves too short or too long, the
+    line says whether frames stopped coming, came late or the glide ended
+    early (#627)."""
+    with open(log, errors="replace") as f:
+        text = f.read()
+    axis = AXIS.search(text)
+    if not axis:
+        return "no wheel event in the log"
+    t0 = float(axis.group(1))
+    events = sorted([(float(t), "c") for t in COMMIT.findall(text) if float(t) >= t0] + [(float(t), "f") for t in DONE.findall(text) if float(t) >= t0])
+    marks = " ".join("%s%.0f" % (k, (t - t0) / slow) for t, k in events[:60])
+    plain = ANSI.sub("", text[axis.start():])
+    offsets = " ".join("%.1f" % float(a) for a, _ in SCROLLED.findall(plain)[:40])
+    return "%s; offsets %s" % (marks, offsets or "(none logged)")
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-scroll-")
+    need(FILES, "nova-files")
+    if not os.path.isdir(FOLDER) or len(os.listdir(FOLDER)) < 200:
+        skip("%s is missing or too short to scroll" % FOLDER)
+    c = Checks()
+    with Desk("scroll", out, size=(1600, 1000), slow=True) as d:
+        log = os.path.join(out, "nova-files.wl.log")
+        p = d.spawn([FILES, "--view", "list", "--folder", FOLDER], env={"WAYLAND_DEBUG": "1", "RUST_LOG": "info,nova_app::scroll=debug"}, log=os.path.basename(log))
+        w = d.wait_window(lambda w: w.get("app_id") == "nova-files", alive=lambda: d.alive() and p.poll() is None)
+        if not w:
+            raise SystemExit("nova-files showed no window, see " + log)
+        d.ctl("move", w["id"], 100, 60, 1200, 860)
+        d.settle()
+        w = d.window(lambda x: x["id"] == w["id"])
+        f = w["frame"]
+        # The list: right of the sidebar, below the toolbar and header.
+        x0, x1 = f["x"] + f["w"] * 0.35, f["x"] + f["w"] * 0.9
+        y0, y1 = f["y"] + 140, f["y"] + f["h"] - 60
+        before = d.shot("before")
+        if before is None:
+            raise SystemExit("no screenshot, see " + d.log_path)
+        prof0 = mf.row_profile(before, x0, x1, y0, y1)
+        d.gesture({"kind": "scroll", "at": {"x": (x0 + x1) / 2, "y": (y0 + y1) / 2}, "dy": 1})
+        burst = [png for png in (d.shot("burst-%02d" % i) for i in range(BURST)) if png]
+        d.settle()
+        rest = d.shot("rest")
+        # The motion is over once the app has been quiet for QUIET.
+        last = [commits(log), time.monotonic()]
+
+        def quiet():
+            n = commits(log)
+            if n != last[0]:
+                last[:] = [n, time.monotonic()]
+            return time.monotonic() - last[1] >= QUIET
+        wait_for(quiet, alive=lambda: p.poll() is None)
+        moved, motion_ms = after_axis(log)
+        # The app's own time: its motion ran d.slow times slower.
+        motion_ms /= d.slow
+        final = mf.shift(prof0, mf.row_profile(rest, x0, x1, y0, y1), MOST)[0]
+        seen = [mf.shift(prof0, mf.row_profile(png, x0, x1, y0, y1), MOST)[0] for png in burst]
+        print("        offsets in the burst: %s; at rest %d px" % (", ".join(map(str, seen)), final))
+        print("        commits after one notch: %d, the last %.0f ms after the wheel event" % (moved, motion_ms))
+        print("        after the wheel, ms: %s" % timeline(log, d.slow))
+        between = sorted(set(s for s in seen if 0 < abs(s) < abs(final)), key=abs)
+        metric("scroll_notch_px", final, "px")
+        metric("scroll_notch_commits", moved, "commits")
+        metric("scroll_notch_between_frames", len(between), "frames")
+        metric("scroll_notch_ms", round(motion_ms), "ms")
+        c.check(final != 0, "one notch scrolled the list: %d px" % final)
+        c.check(abs(final) == NOTCH, "and all the way: %d px of %d" % (abs(final), NOTCH))
+        c.check(moved >= 4, "the app drew the notch as a motion: %d commits (a jump is 1-2)" % moved)
+        c.check(len(between) >= 2, "caught on its way at least twice: %s" % between)
+        # In the order the frames came: never back, never past the end.
+        steps = [b - a for a, b in zip([0] + seen, seen + [final])]
+        c.check(all(s * final >= 0 for s in steps) and all(abs(s) <= abs(final) for s in seen), "the offset only goes one way: %s" % seen)
+        # At 60 Hz the last commit comes on the frame after the list is
+        # there, up to a frame later; slowed, frames come many times more
+        # often in the motion's own time and that frame is not added.
+        low = MOTION_MS[0] - (FRAME_MS if d.slow != 1 else 0)
+        # The last commit's time measures the machine as much as the motion
+        # where frames are drawn on the CPU (`judges_time`): judged on a GPU.
+        timed_check(c, low <= motion_ms <= MOTION_MS[1], "one notch moves for %.0f ms (%d-%d ms; macOS ~200)" % (motion_ms, low, MOTION_MS[1]))
+        mid = next((i for i, s in enumerate(seen) if 0 < abs(s) < abs(final)), None)
+        if mid is not None:
+            shutil.copy(os.path.join(out, "burst-%02d.png" % mid), os.path.join(out, "scroll-mid.png"))
+        n = commits(log)
+        time.sleep(QUIET)
+        c.check(commits(log) == n, "and once still the app commits nothing")
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

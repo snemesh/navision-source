@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that nova-agentd survives agent CLIs that misbehave, on a private
+service with a fake `claude` (a shell script first on PATH):
+
+  a. a CLI that never reads its input: a long message to it (more than a
+     pipe holds) and a second one do not hang the hub — `nova-ctl agent
+     list` answers at once, and another session is made and talked to;
+  b. a CLI that started processes of its own, one of them deaf to SIGTERM:
+     closing the session leaves none of them (its whole process group is
+     gone, looked up in /proc by a marker in their command lines);
+  c. a CLI that prints one 50 MB line without a newline: the service lives
+     on, answers, and its peak memory (VmHWM) stays under MEMORY_CAP;
+  d. a long journal (JOURNAL_ENTRIES entries, written as the service would
+     before it starts) replays to a new watcher whole and in order while a
+     watcher that does not read holds its replay, and the hub answers others
+     meanwhile. Whether the replay goes in pieces is not seen on the wire
+     (lines are lines): that part is only for unit tests.
+
+On main (before the agentd rework, ../agentd-rework-21c2c4) a) and b) FAIL:
+the hub writes to the CLI's stdin itself and blocks on a full pipe, and a
+stopped CLI's group gets SIGTERM only, never SIGKILL, once the CLI exited.
+
+Nothing touches the user's own service: each part runs its own nova-agentd
+(`--socket`, `--state`) in its own runtime folder, home and config, with
+NOVA_AGENT_CAGE=0 and no session bus.
+
+    cargo build --release --workspace --bins --examples
+    scripts/check-agentd-stuck-cli [OUT_DIR]
+"""
+
+import json
+import os
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+from check_agent_env import agent_env
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import CTL, RELEASE, Checks, need, wait_for  # noqa: E402
+
+AGENTD = os.environ.get("NOVA_AGENTD") or os.path.join(RELEASE, "nova-agentd")
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="agentd-stuck-")
+os.makedirs(OUT, exist_ok=True)
+# A sleep of our own: its length is the marker /proc is searched for.
+MARK = "86400.%d" % os.getpid()
+
+# How long a reply of the hub may take: it answers in milliseconds, but this
+# machine builds a dozen branches at once (load 90-160 seen), where a
+# process may wait seconds for a CPU. Longer than this is a hang.
+PROMPT = 20.0
+# The service's start: a few threads and three sockets, well under a second
+# when quiet; nova-mcp is asked for its tools on start, which may take a
+# while under load. Waited only while the process lives.
+START_WAIT = 60.0
+# A closed CLI's group: the service gives the CLI 3 s to finish, then
+# SIGTERM and 3 s more, then SIGKILL; plus the load's slack.
+STOP_WAIT = 30.0
+# 50 MB through a pipe the service reads: a second when quiet. Waited
+# only while both the service and the fake CLI live.
+BIG_WAIT = 180.0
+BIG_BYTES = 50 * 1024 * 1024
+# The service's own memory is tens of MB; a 50 MB line kept whole once (or
+# twice, while a String grows) still fits, one kept again per copy does not.
+MEMORY_CAP = 256 * 1024 * 1024
+# More than one message of a pipe (64 KB) by far, under the wire's limits.
+LONG_MESSAGE = 2 * 1024 * 1024
+JOURNAL_ENTRIES = 20000
+ENTRY_TEXT = 1000
+# Reading back a 20 MB journal and sending it: seconds on a loaded machine.
+REPLAY_WAIT = 120.0
+
+FAKE = r"""#!/bin/sh
+# A stand-in for Claude Code: what it does is named by a `mode` file in the
+# session's folder. Any other call (auth status, a chat's name) says little.
+case " $* " in
+*" --input-format "*) ;;
+*) echo '{"loggedIn":false,"authMethod":"none"}'; exit 0 ;;
+esac
+echo $$ > "$PWD/cli.pid"
+case "$(cat "$PWD/mode" 2>/dev/null)" in
+stuck) exec sleep "$MARK" ;;
+tree)
+    sh -c "trap '' TERM HUP INT; exec sleep $MARK" </dev/null >/dev/null 2>&1 &
+    sleep "$MARK" </dev/null >/dev/null 2>&1 &
+    exec cat >/dev/null ;;
+bigline)
+    head -c "$BIG_BYTES" /dev/zero | tr '\0' x
+    : > "$PWD/printed"
+    exec sleep "$MARK" ;;
+*) exec cat >/dev/null ;;
+esac
+"""
+
+
+def marked():
+    """Pids of our marked sleeps still alive (zombies are gone enough)."""
+    pids = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            cmd = open("/proc/%s/cmdline" % pid, "rb").read().split(b"\0")
+            state = open("/proc/%s/stat" % pid).read().rsplit(")", 1)[1].split()[0]
+        except OSError:
+            continue
+        if MARK.encode() in cmd and state != "Z":
+            pids.append(int(pid))
+    return pids
+
+
+def status(pid, field):
+    try:
+        for line in open("/proc/%d/status" % pid):
+            if line.startswith(field + ":"):
+                return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
+class Client:
+    """One connection to the service: JSON lines, entries kept apart."""
+
+    def __init__(self, path):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect(path)
+        self.buf, self.entries = b"", []
+
+    def send(self, req):
+        self.sock.sendall(json.dumps(req).encode() + b"\n")
+
+    def line(self, until):
+        while b"\n" not in self.buf:
+            left = until - time.time()
+            if left <= 0 or not select.select([self.sock], [], [], left)[0]:
+                return None
+            chunk = self.sock.recv(1 << 20)
+            if not chunk:
+                return None
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(line)
+
+    def reply(self, limit=PROMPT):
+        until = time.time() + limit
+        while True:
+            msg = self.line(until)
+            if msg is None or msg.get("kind") != "entry":
+                return msg
+            self.entries.append(msg)
+
+    def ask(self, req, limit=PROMPT):
+        self.send(req)
+        return self.reply(limit)
+
+
+class Service:
+    """A nova-agentd of its own, with the fake CLI first on its PATH."""
+
+    def __init__(self, name):
+        self.name = name
+        self.rt = tempfile.mkdtemp(prefix="ag.", dir="/tmp")  # a socket's path is short
+        self.home = tempfile.mkdtemp(prefix="agentd-%s-" % name)
+        self.state = os.path.join(self.home, "state", "nova", "agents")
+        os.makedirs(self.state)
+        os.makedirs(os.path.join(self.home, "config", "nova"))
+        os.makedirs(os.path.join(self.rt, "nova"), mode=0o700)
+        bin_dir = os.path.join(self.home, "bin")
+        os.makedirs(bin_dir)
+        with open(os.path.join(bin_dir, "claude"), "w") as f:
+            f.write(FAKE)
+        os.chmod(os.path.join(bin_dir, "claude"), 0o755)
+        self.sock = os.path.join(self.rt, "nova", "agent.sock")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("NOVA_", "WAYLAND", "DBUS_"))}
+        env.update(XDG_RUNTIME_DIR=self.rt, XDG_STATE_HOME=os.path.join(self.home, "state"),
+                   XDG_CONFIG_HOME=os.path.join(self.home, "config"),
+                   NOVA_AGENT_CAGE="0", NOVA_AGENT_SOCKET=self.sock, DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent",
+                   MARK=MARK, BIG_BYTES=str(BIG_BYTES))
+        self.env = agent_env(env, self.home, bin_dir)
+        self.proc = None
+
+    def start(self):
+        self.log = open(os.path.join(OUT, "agentd-%s.log" % self.name), "w")
+        self.proc = subprocess.Popen([AGENTD, "--socket", self.sock, "--state", self.state], env=self.env, cwd=self.home,
+                                     stdout=self.log, stderr=subprocess.STDOUT)
+        if not wait_for(lambda: os.path.exists(self.sock), START_WAIT, self.alive):
+            raise SystemExit("%s: nova-agentd did not start, see %s" % (self.name, self.log.name))
+        return self
+
+    def alive(self):
+        return self.proc.poll() is None
+
+    def client(self):
+        return Client(self.sock)
+
+    def folder(self, mode):
+        path = os.path.join(self.home, mode)
+        os.makedirs(path, exist_ok=True)
+        with open(os.path.join(path, "mode"), "w") as f:
+            f.write(mode)
+        return path
+
+    def create(self, client, mode):
+        msg = client.ask({"op": "create", "provider": "claude", "cwd": self.folder(mode), "model": None, "autonomy": "ask"})
+        return msg.get("id") if msg and msg.get("kind") == "created" else None
+
+    def ctl_list(self):
+        """`nova-ctl agent list` against this service: (answered, seconds)."""
+        t0 = time.time()
+        try:
+            p = subprocess.run([CTL, "agent", "list"], env=self.env, capture_output=True, text=True, timeout=PROMPT)
+            return p.returncode == 0, time.time() - t0
+        except subprocess.TimeoutExpired:
+            return False, time.time() - t0
+
+    def stop(self):
+        if self.proc and self.alive():
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=30)  # the hub gets 15 s to write its journals down
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        for pid in marked():
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            except OSError:
+                pass
+        shutil.rmtree(self.rt, True)
+        shutil.rmtree(self.home, True)
+
+
+def stuck(c):
+    print("a. a CLI that never reads")
+    s = Service("stuck").start()
+    try:
+        a = s.client()
+        first = s.create(a, "stuck")
+        c.check(first is not None, "a session is made")
+        a.send({"op": "say", "id": first, "text": "x" * LONG_MESSAGE})
+        a.send({"op": "say", "id": first, "text": "and a second message"})
+        wait_for(lambda: os.path.exists(os.path.join(s.home, "stuck", "cli.pid")), PROMPT, s.alive)
+        ok, secs = s.ctl_list()
+        c.check(ok, "nova-ctl agent list answers while the CLI does not read (%.1f s)" % secs)
+        b = s.client()
+        other = s.create(b, "idle")
+        c.check(other is not None, "another session is made meanwhile")
+        said = other is not None and b.ask({"op": "say", "id": other, "text": "hello"})
+        c.check(bool(said) and said.get("kind") == "ok", "and talked to: %s" % said)
+        replies = [a.reply(), a.reply()]
+        c.check(all(r and r.get("kind") in ("ok", "error") for r in replies), "both messages to the stuck CLI are answered (queued or refused): %s"
+                % [r and r.get("kind") for r in replies])
+        c.check(s.alive(), "the service lives")
+    finally:
+        s.stop()
+
+
+def tree(c):
+    print("b. a CLI with processes of its own")
+    s = Service("tree").start()
+    try:
+        a = s.client()
+        sid = s.create(a, "tree")
+        a.ask({"op": "say", "id": sid, "text": "go"})
+        c.check(wait_for(lambda: len(marked()) >= 2, PROMPT, s.alive) is not None, "the CLI started its two sleeps")
+        cli = os.path.join(s.home, "tree", "cli.pid")
+        # The CLI is at work: a working tree is archived only with the
+        # user's word (`with_work`, #1203); a plain close is refused.
+        closed = a.ask({"op": "close_tree", "id": sid, "with_work": True})
+        c.check(bool(closed) and closed.get("kind") == "ok", "the session closes: %s" % closed)
+        gone = wait_for(lambda: not marked() or None, STOP_WAIT, s.alive)
+        c.check(gone is not None, "nothing of its group is left within %.0f s (left: %s)" % (STOP_WAIT, marked()))
+        pid = int(open(cli).read()) if os.path.exists(cli) else 0
+        c.check(pid and not os.path.exists("/proc/%d" % pid), "the CLI itself is gone and reaped")
+    finally:
+        s.stop()
+
+
+def bigline(c):
+    print("c. a CLI that prints 50 MB without a newline")
+    s = Service("bigline").start()
+    try:
+        base = status(s.proc.pid, "VmRSS")
+        a = s.client()
+        sid = s.create(a, "bigline")
+        a.ask({"op": "say", "id": sid, "text": "go"})
+        printed = os.path.join(s.home, "bigline", "printed")
+        done = wait_for(lambda: os.path.exists(printed), BIG_WAIT, s.alive)
+        c.check(done is not None, "the service took the whole line (the CLI got it all out)")
+        c.check(s.alive(), "the service lives")
+        ok, secs = s.ctl_list()
+        c.check(ok, "and answers (%.1f s)" % secs)
+        peak = status(s.proc.pid, "VmHWM")
+        c.check(0 < peak < MEMORY_CAP, "its peak memory %d MB (from %d MB) stays under %d MB" % (peak >> 20, base >> 20, MEMORY_CAP >> 20))
+        a.ask({"op": "close_tree", "id": sid, "with_work": True})
+    finally:
+        s.stop()
+
+
+def journal(c):
+    print("d. a long journal replayed to a new watcher")
+    s = Service("journal")
+    info = {"id": 1, "provider": "claude", "cwd": s.folder("idle"), "model": None, "title": "long", "state": "asleep", "created": 1, "updated": 1}
+    with open(os.path.join(s.state, "1.json"), "w") as f:
+        json.dump({"info": info, "closed": False}, f)
+    with open(os.path.join(s.state, "1.jsonl"), "w") as f:
+        for seq in range(1, JOURNAL_ENTRIES + 1):
+            f.write(json.dumps({"seq": seq, "at": seq, "item": {"type": "user", "text": "%06d " % seq + "ж" * (ENTRY_TEXT // 2)}}) + "\n")
+    s.start()
+    try:
+        slow = s.client()
+        slow.send({"op": "attach", "id": 1, "after": 0})  # and reads nothing for now
+        ok, secs = s.ctl_list()
+        c.check(ok, "the hub answers while a watcher holds its replay (%.1f s)" % secs)
+        w = s.client()
+        until = time.time() + REPLAY_WAIT
+        w.send({"op": "attach", "id": 1, "after": 0})
+        attached = None
+        while (attached is None or len(w.entries) < JOURNAL_ENTRIES) and time.time() < until:
+            msg = w.line(until)
+            if msg is None:
+                break
+            if msg.get("kind") == "entry":
+                w.entries.append(msg)
+            else:
+                attached = msg
+        seqs = [e["entry"]["seq"] for e in w.entries]
+        c.check(attached is not None and attached.get("kind") == "attached" and attached.get("last_seq") == JOURNAL_ENTRIES,
+                "the new watcher is attached up to %s" % (attached and attached.get("last_seq")))
+        c.check(seqs == list(range(1, JOURNAL_ENTRIES + 1)), "it got all %d entries in order (%d came)" % (JOURNAL_ENTRIES, len(seqs)))
+        c.check(s.alive(), "the service lives")
+    finally:
+        s.stop()
+
+
+def main():
+    need(AGENTD, "nova-agentd")
+    need(CTL, "nova-ctl")
+    c = Checks()
+    for part in (stuck, tree, bigline, journal):
+        part(c)
+    c.finish(OUT)
+
+
+if __name__ == "__main__":
+    main()

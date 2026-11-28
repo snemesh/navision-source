@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that a window which only draws new buffers costs only its own
+content: a terminal printing all the time makes NovaOS remake that
+window's elements in the last frame's scene, not build the whole scene of
+the shell again (`crates/nova-comp/src/render/keep.rs`), and under a
+fullscreen window, which hides it, it costs nothing at all.
+
+Each scenario starts its own `nova-comp --backend headless` with
+`NOVA_PROFILE=1`, star dust and motion off, on a socket and in a runtime folder of
+its own, and a foot printing the time every 20 ms. The `frame stats` line
+of the settled period (5-10 s) counts the frames by what they built:
+`content` ones, while the terminal prints, and `full` ones only for what
+else changed (the clock's minute may turn over once). With a second foot
+fullscreen over it, the printing one is drawn nowhere, and no frame
+builds the scene for it. A window that commits on every frame callback
+(`frame_probe`, as a browser or Electron does while it animates), with the
+wallpaper's waves and stars moving as on the user's desktop, costs only its
+content and the wallpaper redrawn under it: no full frames. While an agent
+works (`fake_agentd`, when built), the top bar's ring steps 15 times a
+second and builds the scene for that alone. A 4K window of Files opening
+over the window that commits (glass over it: its body, its buttons) keeps
+every frame's work on the main thread under 4 ms: the scene, the windows'
+content and the glass made anew, each backdrop one submission to the GPU
+(`crates/nova-render/src/backdrop/chain.rs`). Every full frame has a cause in
+the profile's line (`scene marked by [...]`, `kept refused [...]`). Last,
+`--bench` brings a kept scene up to date in place many times and compares
+it with one built anew: the same elements, in the same order, at the same
+places.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-files-app --bins --example frame_probe
+    cargo build --release -p nova-brain-app --example fake_agentd   # optional
+    scripts/check-content [OUT_DIR]
+
+Logs stay in OUT_DIR (a temporary directory by default). The binaries come
+from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP and NOVA_CTL name
+them. Needs a GPU render node and foot.
+"""
+
+import atexit
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_wait import QUIET, Stuck, until  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+PROBE = os.path.join(TARGET, "release", "examples", "frame_probe")
+AGENTD = os.path.join(TARGET, "release", "examples", "fake_agentd")
+FILES = os.path.join(TARGET, "release", "nova-files")
+# The worst frame of a window opening, on the main thread: a frame of a
+# 120 Hz monitor is 8.3 ms, and the late draw leaves half of it to the frame.
+OPEN_MS = 4.0
+COST = re.compile(r"build avg [\d.]+ max ([\d.]+) ms, content [\d.]+ max ([\d.]+) ms, steps max \(avg\).*?glass ([\d.]+)")
+# Short, as a socket's path must be.
+RUNTIME = tempfile.mkdtemp(prefix="cnt-", dir=os.environ["XDG_RUNTIME_DIR"])
+atexit.register(shutil.rmtree, RUNTIME, True)
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="content-")
+os.makedirs(OUT, exist_ok=True)
+# Statistics come every 5 s; the second period (5-10 s) is the settled one:
+# a run lasts until its log has that line, however long the machine takes.
+SETTLED = 1
+# How long the frame probe draws, from its start: past the settled period
+# (10 s) with room for a slow start. The run ends it once it has its line.
+PROBE_FOR = 16
+STATS = re.compile(r"frame stats .*?frames (\d+) \(full (\d+), content (\d+), wallpaper (\d+), cursor (\d+), empty (\d+)\)"
+                   r".*?scene marked by \[([^\]]*)\], kept refused \[([^\]]*)\]")
+PRINT = "while :; do date +%T.%N; sleep 0.02; done"
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Run:
+    """One headless NovaOS, stopped once its profile told the settled period."""
+
+    def __init__(self, name, settings=None, extra=None):
+        self.name = name
+        self.socket = "wayland-cnt-%d-%s" % (os.getpid(), name)
+        conf = tempfile.mkdtemp(prefix="content-conf-")
+        os.makedirs(os.path.join(conf, "config", "nova"))
+        os.makedirs(os.path.join(conf, "state"))
+        with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+            # Without motion (unless asked) the waves stand still, so the
+            # frames counted are the windows' alone.
+            json.dump(settings or {"dust": False, "motion": False}, f)
+        env = dict(os.environ)
+        env.pop("NOVA_COMP_SOCKET", None)
+        env.pop("WAYLAND_DISPLAY", None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, NOVA_PROFILE="1", XDG_RUNTIME_DIR=RUNTIME,
+                   XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+        env.update(extra or {})
+        self.path = os.path.join(OUT, name + ".log")
+        self.log = open(self.path, "w")
+        args = [COMP, "--backend", "headless", "--size", "1920x1080"]
+        self.comp = subprocess.Popen(args, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.procs = []
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        try:
+            until(lambda: self.ctl("version").returncode == 0, "%s: nova-comp to answer" % name, waiting_on=[self.comp])
+        except Stuck as e:
+            raise SystemExit("%s: nova-comp did not start (%s), see %s" % (name, e, self.path))
+
+    def client(self, *argv):
+        self.procs.append(subprocess.Popen(argv, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+
+    def foot(self, title, *command):
+        self.procs.append(subprocess.Popen(["foot", "--title", title, *command], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *map(str, args)], env=self.env, capture_output=True, text=True)
+
+    def window(self, title):
+        """The id of the window titled `title`, once its app drew it; None
+        (the reason printed) when it does not come."""
+        def drawn():
+            wins = [w for w in json.loads(self.ctl("windows", "--json").stdout or "[]") if w["title"] == title and w.get("drawn")]
+            return wins[0]["id"] if wins else None
+        try:
+            return until(drawn, "%s: the window %s" % (self.name, title), waiting_on=[self.comp])
+        except Stuck as e:
+            print("  wait  %s" % e)
+            return None
+
+    def periods(self):
+        return [m.groups() for m in map(STATS.search, open(self.path)) if m]
+
+    def period(self, n):
+        """Until the profile told period `n` (from 0, 5 s each), or the run
+        cannot get there (nova-comp exited, or nothing runs any more)."""
+        try:
+            # A quiet desk does nothing between the statistics' own deadlines (5 s).
+            until(lambda: len(self.periods()) > n, "%s: frame stats of period %d" % (self.name, n), waiting_on=[self.comp], quiet=5 + QUIET)
+        except Stuck as e:
+            print("  wait  %s" % e)
+
+    def costs(self, period=1):
+        """The worst scene build, content frame and glass of a period, ms."""
+        lines = [m.groups() for m in map(COST.search, open(self.path)) if m]
+        return tuple(map(float, lines[period])) if len(lines) > period else None
+
+    def settled(self):
+        """The frame counters of the settled period, by name, once the
+        profile told it; the run is stopped then (SIGTERM, as a session's)."""
+        self.period(SETTLED)
+        for p in self.procs:
+            p.kill()
+            p.wait()
+        if self.comp.poll() is None:
+            self.comp.terminate()
+            try:
+                until(lambda: self.comp.poll() is not None, "%s: nova-comp to exit on SIGTERM" % self.name)
+            except Stuck as e:
+                print("  wait  %s; killed" % e)
+                self.comp.kill()
+                self.comp.wait()
+        self.log.close()
+        periods = self.periods()
+        if len(periods) < 2:
+            raise SystemExit("%s: no settled frame stats in %s" % (self.name, self.path))
+        names = ("frames", "full", "content", "wallpaper", "cursor", "empty")
+        settled = dict(zip(names, map(int, periods[1][:6])))
+        settled["marked"], settled["refused"] = causes(periods[1][6]), causes(periods[1][7])
+        return settled
+
+
+def causes(tally):
+    """`agents 75, commit 1` as {"agents": 75, "commit": 1}."""
+    pairs = (part.rsplit(" ", 1) for part in tally.split(", ") if part)
+    return {cause: int(n) for cause, n in pairs}
+
+
+def explained(s):
+    """Every full frame of the settled period has a cause in the profile
+    (two spare: a mark taken by a frame of the period before)."""
+    told = sum(s["marked"].values()) + sum(s["refused"].values())
+    check(s["full"] <= told + 2, "every full frame has a cause (%d full, marked by %s, refused %s)" % (s["full"], s["marked"], s["refused"]))
+
+
+def bench_content():
+    """The `BENCH content` line of a headless bench with two printing terminals."""
+    runtime = tempfile.mkdtemp(prefix="cntb-", dir=RUNTIME)
+    conf = tempfile.mkdtemp(prefix="content-conf-")
+    os.makedirs(os.path.join(conf, "config", "nova"))
+    with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+        json.dump({"dust": False}, f)
+    env = dict(os.environ, NOVA_WAYLAND_SOCKET="wayland-cntb-%d" % os.getpid(), XDG_RUNTIME_DIR=runtime,
+               XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+    env.pop("WAYLAND_DISPLAY", None)
+    args = [COMP, "--backend", "headless", "--size", "1920x1080", "--scale", "2", "--after", "4", "--bench", "30",
+            "--spawn", "foot sh -c '%s'" % PRINT, "--spawn", "foot sh -c '%s'" % PRINT]
+    # The bench exits by itself after 4 s and 30 frames; 120 s only cuts a
+    # bench that hangs (two foot clients on a loaded machine take seconds),
+    # and TimeoutExpired then fails the check with the command it ran.
+    out = subprocess.run(args, env=env, capture_output=True, text=True, timeout=120).stdout
+    return next((l for l in out.splitlines() if l.startswith("BENCH content")), "no BENCH content line")
+
+
+def main():
+    for path in (COMP, CTL):
+        if not os.access(path, os.X_OK):
+            raise SystemExit("%s is not built: cargo build --release -p nova-comp -p nova-ctl --bins" % path)
+    if shutil.which("foot") is None:
+        raise SystemExit("foot is not installed")
+    for path in (PROBE,):
+        if not os.access(path, os.X_OK):
+            raise SystemExit("%s is not built: cargo build --release -p nova-comp --example frame_probe" % path)
+    # The wallpaper as the user's desktop has it: waves drifting, stars twinkling.
+    moving = {"dust": True, "motion": True}
+    fast = Run("fast", moving)
+    fast.client(PROBE, "--for", str(PROBE_FOR))
+    agents = None
+    if os.access(AGENTD, os.X_OK):
+        sock = os.path.join(RUNTIME, "agent.sock")
+        agentd = subprocess.Popen([AGENTD, sock], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        atexit.register(agentd.kill)
+        try:
+            until(lambda: os.path.exists(sock), "fake_agentd's socket", waiting_on=[agentd])
+        except Stuck as e:
+            print("  wait  %s" % e)
+        agents = Run("agents", moving, {"NOVA_AGENT_SOCKET": sock})
+        agents.client(PROBE, "--for", str(PROBE_FOR))
+    opening = None
+    if os.access(FILES, os.X_OK):
+        opening = Run("opening", moving)
+        opening.client(PROBE, "--for", str(PROBE_FOR))
+    printing = Run("printing")
+    printing.foot("printing", "sh", "-c", PRINT)
+    covered = Run("covered")
+    covered.foot("printing", "sh", "-c", PRINT)
+
+    # Covered from the start, so the settled period sees it covered.
+    if covered.window("printing") is not None:
+        covered.foot("cover")
+        top = covered.window("cover")
+        if top is not None:
+            covered.ctl("fullscreen", top)
+    if opening is not None:
+        # In the settled period, over the probe's window: once the first has been told.
+        opening.period(SETTLED - 1)
+        opening.ctl("open", "/usr/bin")
+
+    print("A window committing on every frame, the wallpaper moving:")
+    s = fast.settled()
+    print("  settled period: %s" % s)
+    check(s["content"] >= 250, "its frames are content frames, the wallpaper redrawn under them (%d)" % s["content"])
+    check(s["full"] <= 2, "the shell's scene is not built again for them (%d full frames)" % s["full"])
+    check(not s["refused"], "the kept scene is never refused (%s)" % s["refused"])
+    explained(s)
+
+    if agents is None:
+        print("An agent at work: skipped, fake_agentd is not built")
+    else:
+        print("The same while an agent works (the top bar's ring turns):")
+        s = agents.settled()
+        print("  settled period: %s" % s)
+        check(s["full"] <= 80, "only the ring's 15 steps a second build the scene (%d full frames)" % s["full"])
+        check(set(s["marked"]) <= {"agents", "clock"}, "and they are the ring's (marked by %s)" % s["marked"])
+        explained(s)
+
+    if opening is None:
+        print("A window opening: skipped, nova-files is not built")
+    else:
+        print("A 4K window of Files opening over the window that commits:")
+        opening.settled()
+        cost = opening.costs()
+        print("  worst of the period it opens in (build, content, glass ms): %s" % (cost,))
+        if os.environ.get("NOVA_SOFTWARE_RENDER") == "1":
+            # llvmpipe draws on this CPU: the times measure the runner, not
+            # NovaOS (CI compares no times on it, docs/test-baseline/ci/).
+            print("  info  software render: %s ms not judged against %.0f ms" % (cost, OPEN_MS))
+        else:
+            check(cost is not None and max(cost) <= OPEN_MS, "no frame's work on the main thread over %.0f ms" % OPEN_MS)
+
+    print("A terminal printing every 20 ms:")
+    s = printing.settled()
+    print("  settled period: %s" % s)
+    check(s["content"] >= 50, "its new buffers are drawn as content frames (%d)" % s["content"])
+    check(s["full"] <= 2, "the shell's scene is not built again for them (%d full frames)" % s["full"])
+    explained(s)
+
+    print("The same terminal under a fullscreen one:")
+    s = covered.settled()
+    print("  settled period: %s" % s)
+    check(s["full"] <= 2, "what nobody sees builds no scene (%d full frames)" % s["full"])
+
+    print("The kept scene against one built anew (--bench):")
+    bench = bench_content()
+    print("  " + bench)
+    check("same as a full build: yes" in bench, "after its windows' content was made anew in place, it has the elements a full build has")
+
+    if failures:
+        print("\n%d check(s) failed; logs in %s" % (len(failures), OUT))
+        sys.exit(1)
+    print("\nall checks passed; logs in %s" % OUT)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+# Copies across crates that scripts/check-hygiene knows of, one group a line:
+# the files, then `  # why it stays` (or what is to be done). Remove a line when
+# its copy is gone; a new copy belongs in a shared crate, not here.
+crates/nova-disks/src/udisks/bus.rs | crates/nova-sysd/src/dbus.rs  # поток слежения за сигналами D-Bus по двум правилам: кандидат в общий помощник zbus
+crates/nova-edit/src/field.rs | crates/nova-text/src/buffer.rs  # правка поля и документа: область сессии «Редактор», обобщить по трейту текста
+crates/nova-keeper/src/screen/mod.rs | crates/nova-term-view/src/alacritty.rs  # размер сетки терминала (Size), был скрыт строкой #[cfg(test)]: кандидат в общий крейт терминала
+crates/nova-launch/src/reap.rs | crates/nova-outbox/src/lib.rs  # цикл poll с пробуждающим сокетом в двух потоках-исполнителях: кандидат в общий помощник
+crates/nova-mediad/src/mpris/signals.rs | crates/nova-trayd/src/sni/signals.rs  # поток сигналов шины службы: кандидат в общий помощник zbus вместе с nova-sysd/src/dbus.rs
+crates/nova-mediad/src/serve.rs | crates/nova-trayd/src/serve/mod.rs  # сбор пачки событий за окно GATHER: у каждой службы свои события
+crates/nova-polkit-agent/src/main.rs | crates/nova-portal/src/main.rs  # разбор --help и флагов в main: мал, у каждой программы свои флаги
+crates/nova-rootd/src/authority.rs | crates/nova-wifid/src/polkit.rs  # типы CheckAuthorization polkit в двух службах root (доверенная база): кандидат в nova-polkit
+crates/nova-system/src/link.rs | crates/nova-voice/src/link.rs  # склейка вокруг nova_child::Link: что значит потеря службы, решает каждый клиент

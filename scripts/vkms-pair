@@ -1,0 +1,88 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Two vkms devices through configfs, for scripts/check-multi-gpu: each one
+# CRTC with a primary, an overlay and a cursor plane, a virtual connector
+# and a writeback, as `modprobe vkms enable_cursor=1 enable_overlay=1
+# enable_writeback=1` makes its one. Needs root and a kernel whose vkms has
+# configfs (6.17 on); their cards are opened to everyone (chmod 666) — they
+# are virtual displays of checks, nobody's monitor.
+#
+#   sudo scripts/vkms-pair up     # nova-a, nova-b
+#   sudo scripts/vkms-pair off nova-b; sudo scripts/vkms-pair on nova-b
+#   sudo scripts/vkms-pair down
+set -eu
+ROOT=/sys/kernel/config/vkms
+NAMES="nova-a nova-b"
+# Their cards open to everyone however often they come back (check-multi-gpu
+# turns nova-b off and on): udev sets the mode before the compositor hears.
+RULE=/run/udev/rules.d/70-nova-vkms-pair.rules
+
+card_of() {
+    for c in /sys/class/drm/card[0-9]*; do
+        case "$c" in *-*) continue ;; esac
+        [ "$(basename "$(readlink -f "$c/device")")" = "$1" ] && echo "/dev/dri/$(basename "$c")"
+    done
+    return 0
+}
+
+up() {
+    modprobe vkms
+    mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+    [ -d "$ROOT" ] || { echo "this kernel's vkms has no configfs ($ROOT)" >&2; exit 1; }
+    mkdir -p "$(dirname "$RULE")"
+    echo 'SUBSYSTEM=="drm", KERNEL=="card*", DEVPATH=="/devices/faux/nova-*", MODE="0666"' >"$RULE"
+    udevadm control --reload 2>/dev/null || true
+    for n in $NAMES; do
+        d=$ROOT/$n
+        if [ -d "$d" ] && [ "$(cat "$d/enabled")" = 1 ]; then
+            echo "$n: $(card_of "$n") (already up)"
+            continue
+        fi
+        mkdir -p "$d"
+        for x in planes/primary planes/overlay planes/cursor crtcs/crtc0 encoders/enc0 connectors/con0; do mkdir -p "$d/$x"; done
+        echo 1 >"$d/planes/primary/type"
+        echo 0 >"$d/planes/overlay/type"
+        echo 2 >"$d/planes/cursor/type"
+        for p in primary overlay cursor; do ln -sf "$d/crtcs/crtc0" "$d/planes/$p/possible_crtcs/"; done
+        ln -sf "$d/crtcs/crtc0" "$d/encoders/enc0/possible_crtcs/"
+        ln -sf "$d/encoders/enc0" "$d/connectors/con0/possible_encoders/"
+        echo 1 >"$d/crtcs/crtc0/writeback"
+        echo 1 >"$d/enabled"
+        udevadm settle 2>/dev/null || true
+        card=$(card_of "$n")
+        chmod 666 "$card"
+        echo "$n: $card"
+    done
+}
+
+down() {
+    for n in $NAMES; do
+        d=$ROOT/$n
+        [ -d "$d" ] || continue
+        echo 0 >"$d/enabled"
+        for p in primary overlay cursor; do rm -f "$d/planes/$p/possible_crtcs/crtc0"; done
+        rm -f "$d/encoders/enc0/possible_crtcs/crtc0" "$d/connectors/con0/possible_encoders/enc0"
+        for x in planes/primary planes/overlay planes/cursor crtcs/crtc0 encoders/enc0 connectors/con0; do rmdir "$d/$x" 2>/dev/null || true; done
+        rmdir "$d"
+        echo "$n: down"
+    done
+    rm -f "$RULE"
+    udevadm control --reload 2>/dev/null || true
+}
+
+# Turn a device off or on again, as a GPU unplugged and plugged back
+# (check-multi-gpu): `vkms-pair off nova-b`, `vkms-pair on nova-b`.
+switch() {
+    [ -d "$ROOT/$2" ] || { echo "no device $2" >&2; exit 1; }
+    echo "$1" >"$ROOT/$2/enabled"
+    udevadm settle 2>/dev/null || true
+}
+
+case "${1:-}" in
+    up) up ;;
+    down) down ;;
+    off) switch 0 "${2:?device}" ;;
+    on) switch 1 "${2:?device}" ;;
+    *) echo "usage: $0 up|down|off NAME|on NAME" >&2; exit 2 ;;
+esac

@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check Settings → Внешний вид against a headless NovaOS: the accent row
+and the glass sliders work with the pointer, land in settings.json, recolour
+the shell in both themes, and reach an app that is already open; agents set
+them with `nova-ctl accent` and `nova-ctl glass`.
+
+A headless NovaOS of its own starts with Settings open on «Внешний вид»
+(`--settings 0`); its virtual pointer (`nova-ctl pointer`) clicks a swatch
+and drags the sliders; `nova-ctl screenshot` takes the frames. Swatches are
+found by their colours, the rest of the section from them.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-files-app --bins
+    scripts/check-appearance [OUT_DIR]
+
+Frames stay in OUT_DIR (a temporary directory by default). The binaries come
+from $CARGO_TARGET_DIR (else target/). Needs a GPU render node.
+"""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+FILES = os.path.join(TARGET, "release", "nova-files")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="appearance-")
+os.makedirs(OUT, exist_ok=True)
+CONF = tempfile.mkdtemp(prefix="appearance-conf-")
+SETTINGS = os.path.join(CONF, "config", "nova", "settings.json")
+os.makedirs(os.path.dirname(SETTINGS))
+os.makedirs(os.path.join(CONF, "state"))
+with open(SETTINGS, "w") as f:
+    # A still wallpaper: frames drawn seconds apart are the same.
+    json.dump({"theme": "light", "dust": False, "motion": False}, f)
+
+# design/tokens.json `color.accents`: (id, light top, deep base).
+ACCENTS = [("indigo", 0x7F97F8, 0x4B5DDF), ("violet", 0xA68AF7, 0x7A4AE6), ("rose", 0xF28CB4, 0xE3578E),
+           ("orange", 0xF9AE78, 0xF27F3D), ("emerald", 0x3FD0A4, 0x02A37D), ("graphite", 0x8C93A6, 0x5B6272)]
+SIZE = (1920, 1080)
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def rgb(c):
+    return ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF)
+
+
+def mid(a, b):
+    return tuple((x + y) / 2 for x, y in zip(rgb(a), rgb(b)))
+
+
+def near(p, want, tolerance):
+    return all(abs(a - b) <= tolerance for a, b in zip(p, want))
+
+
+class Png:
+    """Every pixel of an RGBA PNG NovaOS wrote (rows filtered None or Sub)."""
+
+    def __init__(self, path):
+        data = open(path, "rb").read()
+        pos, idat = 8, []
+        while pos < len(data):
+            length = int.from_bytes(data[pos:pos + 4], "big")
+            kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + length]
+            pos += 12 + length
+            if kind == b"IHDR":
+                self.w, self.h = int.from_bytes(body[:4], "big"), int.from_bytes(body[4:8], "big")
+            elif kind == b"IDAT":
+                idat.append(body)
+        raw, stride = zlib.decompress(b"".join(idat)), self.w * 4
+        self.rows = []
+        for y in range(self.h):
+            kind, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+            if kind == 1:
+                for i in range(4, stride):
+                    line[i] = (line[i] + line[i - 4]) & 0xFF
+            elif kind != 0:
+                raise ValueError("row filter %d: only None and Sub are decoded" % kind)
+            self.rows.append(line)
+
+    def px(self, x, y):
+        line = self.rows[int(y)]
+        return tuple(line[int(x) * 4:int(x) * 4 + 3])
+
+    def count(self, want, tolerance, box=None):
+        x0, y0, x1, y1 = box or (0, 0, self.w, self.h)
+        return sum(1 for y in range(y0, y1, 2) for x in range(x0, x1, 2) if near(self.px(x, y), want, tolerance))
+
+
+def runs(xs):
+    """Contiguous stretches of `xs` (sorted), as (centre, length)."""
+    out, first = [], None
+    for i, x in enumerate(xs):
+        if first is None:
+            first = x
+        if i + 1 == len(xs) or xs[i + 1] > x + 1:
+            out.append(((first + x) / 2, x - first + 1))
+            first = None
+    return out
+
+
+def swatch_row(png, y):
+    """In row `y`, one stretch per accent, left to right 38 px apart (28 px swatches, 10 between)."""
+    groups = []
+    for _, top, base in ACCENTS:
+        want = mid(top, base)
+        xs = [x for x in range(600, png.w - 200) if near(png.px(x, y), want, 10)]
+        groups.append([g for g in runs(xs) if 6 <= g[1] <= 30])
+    for first in groups[0]:
+        seq = [first]
+        for g in groups[1:]:
+            nxt = [c for c in g if 34 <= c[0] - seq[-1][0] <= 42]
+            if not nxt:
+                break
+            seq.append(nxt[0])
+        if len(seq) == len(ACCENTS):
+            return [c for c, _ in seq]
+    return None
+
+
+def swatches(png):
+    """The centres of the six swatches: the middle of the rows where the row is found."""
+    rows = [(y, swatch_row(png, y)) for y in range(150, 760)]
+    rows = [(y, r) for y, r in rows if r]
+    if not rows:
+        return None
+    y, row = rows[len(rows) // 2]
+    return [(x, y) for x in row]
+
+
+class Run:
+    """A headless NovaOS of its own (the desktop on the monitor is never touched)."""
+
+    def __init__(self):
+        self.socket = "wayland-lookcheck-%d" % os.getpid()
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(name, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(CONF, "config"), XDG_STATE_HOME=os.path.join(CONF, "state"))
+        self.log = open(os.path.join(OUT, "comp.log"), "w")
+        args = [COMP, "--backend", "headless", "--size", "%dx%d" % SIZE, "--settings", "0"]
+        self.comp = subprocess.Popen(args, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket)
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        self.bg = []
+        time.sleep(1.0)
+
+    def ctl(self, *argv):
+        p = subprocess.run([CTL, *argv], env=self.env, capture_output=True, timeout=30)
+        return p.returncode, (p.stdout + p.stderr).decode(errors="replace")
+
+    def ipc(self, req):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(10)
+        s.connect(os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket))
+        s.sendall((json.dumps(req) + "\n").encode())
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = s.recv(1 << 20)
+            if not chunk:
+                break
+            data += chunk
+        s.close()
+        return json.loads(data)
+
+    def pointer(self, x, y, *flags):
+        code, out = self.ctl("pointer", str(round(x)), str(round(y)), *flags)
+        if code != 0:
+            check(False, "pointer %s %s %s: %s" % (x, y, flags, out.strip()))
+        time.sleep(0.15)
+
+    def shot(self, name):
+        time.sleep(0.4)
+        path = os.path.join(OUT, name)
+        code, out = self.ctl("screenshot", path)
+        check(code == 0, "%s captured (%s)" % (name, out.strip() or "ok"))
+        return Png(path) if code == 0 else None
+
+    def finish(self):
+        for p in self.bg:
+            p.kill()
+        self.comp.kill()
+        self.comp.wait()
+        self.log.close()
+
+
+def saved():
+    with open(SETTINGS) as f:
+        return json.load(f)
+
+
+def saved_when(ok, timeout=3.0):
+    """settings.json once `ok` holds for it, or as it is at `timeout`:
+    NovaOS answers first and writes the file from a thread of its own."""
+    until = time.time() + timeout
+    while True:
+        s = saved()
+        if ok(s) or time.time() > until:
+            return s
+        time.sleep(0.05)
+
+
+def saved_throughout(ok, span=0.4):
+    """settings.json as it stays for `span` seconds while `ok` holds for it,
+    or the first state `ok` does not hold for: a write that would break it
+    has time to land."""
+    until = time.time() + span
+    while True:
+        s = saved()
+        if not ok(s) or time.time() > until:
+            return s
+        time.sleep(0.05)
+
+
+def main():
+    for path in (COMP, CTL, FILES):
+        if not os.access(path, os.X_OK):
+            raise SystemExit("%s is not built: cargo build --release -p nova-comp -p nova-ctl -p nova-files-app --bins" % path)
+    run = Run()
+    try:
+        scenario(run)
+    finally:
+        run.finish()
+    print("frames and logs in", OUT)
+    if failures:
+        print("%d check(s) failed" % len(failures))
+        sys.exit(1)
+    print("all checks passed")
+
+
+def scenario(run):
+    print("the accent row: six swatches, Индиго ringed until the user picks")
+    png = run.shot("light-indigo.png")
+    found = swatches(png) if png else None
+    check(found is not None, "six swatches in a row: %s" % found)
+    if not found:
+        return
+    (x0, y), (x5, _) = found[0], found[-1]
+    gap = (x5 - x0) / 5
+    check(abs(gap - 38) <= 2, "28 px apart by 10: %.1f" % gap)
+    # The ring: 1.5 px, 3 px off a 28 px swatch, around the chosen one only.
+    ring_at = lambda cx: png.px(cx, y - 14 - 3.75)
+    tile = png.px(x0, y - 14 - 9)
+    ringed = [i for i, (cx, _) in enumerate(found) if sum(abs(a - b) for a, b in zip(ring_at(cx), tile)) > 60]
+    check(ringed == [0], "only Индиго is ringed: %s" % ringed)
+    indigo_before = png.count(rgb(0x4B5DDF), 12, (0, 0, SIZE[0], SIZE[1]))
+
+    print("a click on Роза: saved, ringed, and every accent surface follows")
+    run.pointer(found[2][0], y, "--click")
+    png = run.shot("light-rose.png")
+    s = saved_when(lambda s: s.get("accent") == "rose")
+    check(s.get("accent") == "rose", "settings.json says rose: %s" % s.get("accent"))
+    if png:
+        tile = png.px(x0, y - 14 - 9)
+        ringed = [i for i, (cx, _) in enumerate(found) if sum(abs(a - b) for a, b in zip(png.px(cx, y - 17.75), tile)) > 60]
+        check(ringed == [2], "now Роза is ringed: %s" % ringed)
+        indigo_after = png.count(rgb(0x4B5DDF), 12)
+        rose = png.count(rgb(0xE3578E), 14)
+        check(indigo_after < indigo_before / 3 and rose > 300, "switches and icons turned rose: indigo %d → %d px, rose %d px" % (indigo_before, indigo_after, rose))
+
+    # The section from the swatches: the group's right edge is 16 px past the
+    # last swatch; the slider «Прозрачность» is found by what it does.
+    def hit(what):
+        code, out = run.ctl("hits", "--json", what)
+        return next(iter(json.loads(out) if code == 0 and out.strip().startswith("[") else []), None)
+    track = hit("Slide(Transparency")
+    check(track is not None, "the slider «Прозрачность» is there to hold: %s" % track)
+    if track is None:
+        return
+    right = x5 + 14 + 16
+    col = track["w"]
+    track_y = track["y"] + track["h"] / 2
+    # Bare window between the group and the window's edge (28 px), clear of its hairline.
+    clear = (right + 14, y)
+    before = png.px(*clear)
+
+    print("«Прозрачность» dragged to 0: the window glass goes matte, the value is saved on release")
+    tx = track["x"]
+    run.pointer(tx + col * 0.6, track_y, "--press")
+    run.pointer(tx + col * 0.3, track_y)
+    run.pointer(tx - 30, track_y)
+    held = run.shot("light-rose-sliding.png")
+    s = saved_throughout(lambda s: s.get("glass", {}).get("transparency") is None)
+    check(s.get("glass", {}).get("transparency") is None, "nothing saved while the pointer holds it: %s" % s.get("glass"))
+    run.pointer(tx - 30, track_y, "--release")
+    s = saved_when(lambda s: s.get("glass", {}).get("transparency") == 0)
+    check(s.get("glass", {}).get("transparency") == 0, "saved on release: %s" % s.get("glass"))
+    png = run.shot("light-rose-matte.png")
+    if png and held:
+        after = png.px(*clear)
+        check(near(after, rgb(0xF8F9FF), 3) and not near(before, rgb(0xF8F9FF), 3), "the window is its own colour, no wallpaper in it: %s → %s" % (before, after))
+        tip = held.count((255, 255, 255), 0, (int(tx - 30), int(track_y - 50), int(tx + 30), int(track_y - 15)))
+        check(tip > 0, "a tip with the value over the knob while held (%d white px)" % tip)
+
+    print("«Размытие» dragged to its end: saved, the other slider kept")
+    blur = hit("Slide(Blur")
+    check(blur is not None, "the slider «Размытие» is there to hold")
+    bx = blur["x"] if blur else track["x"] + col + 28
+    run.pointer(bx + col * 0.6, track_y, "--press")
+    run.pointer(bx + col + 40, track_y)
+    run.pointer(bx + col + 40, track_y, "--release")
+    s = saved_when(lambda s: s.get("glass") == {"transparency": 0.0, "blur": 60.0})
+    check(s.get("glass") == {"transparency": 0.0, "blur": 60.0}, "both in settings.json: %s" % s.get("glass"))
+
+    print("«Уменьшить прозрачность» stills the sliders")
+    solid = hit("Toggle(Solid)")
+    check(solid is not None, "the switch «Уменьшить прозрачность» is there")
+    if solid:
+        run.pointer(solid["x"] + solid["w"] / 2, solid["y"] + solid["h"] / 2, "--click")
+    s = saved_when(lambda s: s.get("solid") is True)
+    check(s.get("solid") is True, "solid on: %s" % s.get("solid"))
+    run.pointer(tx + col * 0.5, track_y, "--click")
+    s = saved_throughout(lambda s: s.get("glass", {}).get("transparency") == 0)
+    check(s.get("glass", {}).get("transparency") == 0, "a click on a still slider changes nothing: %s" % s.get("glass"))
+    run.shot("light-rose-solid.png")
+    solid = hit("Toggle(Solid)")
+    check(solid is not None, "the switch «Уменьшить прозрачность» is there")
+    if solid:
+        run.pointer(solid["x"] + solid["w"] / 2, solid["y"] + solid["h"] / 2, "--click")
+
+    print("the dark theme: the accent stays, its ring turns light")
+    code, out = run.ctl("theme", "dark")
+    check(code == 0, "nova-ctl theme dark: %s" % (out.strip() or "ok"))
+    png = run.shot("dark-rose.png")
+    if png:
+        check(png.count(rgb(0xE3578E), 14) > 300, "the switches are rose on dark too")
+        ring = png.px(found[2][0], y - 17.75)
+        check(sum(ring) > sum(rgb(0xE3578E)), "the ring leans toward the light text: %s" % (ring,))
+
+    print("an open app follows: Файлы takes Изумруд as soon as it is picked")
+    before = {w["id"] for w in run.ipc({"op": "windows"})["windows"]}
+    run.ipc({"op": "spawn", "command": FILES})
+    window = None
+    until = time.time() + 10
+    while time.time() < until and window is None:
+        new = [w for w in run.ipc({"op": "windows"})["windows"] if w["id"] not in before]
+        window = new[0] if new else None
+        time.sleep(0.2)
+    check(window is not None, "Файлы opened")
+    if window is None:
+        return
+    # Beside Settings, where nothing covers its toolbar.
+    run.ctl("move", str(window["id"]), "1466", "120", "448", "560")
+    time.sleep(1.5)
+    run.pointer(found[4][0], y, "--click")
+    s = saved_when(lambda s: s.get("accent") == "emerald")
+    check(s.get("accent") == "emerald", "settings.json says emerald: %s" % s.get("accent"))
+    time.sleep(1.0)
+    png = run.shot("dark-emerald-files.png")
+    if png:
+        # The round «Спросить» button: emerald glass (88 % over a dark sheet) in the toolbar.
+        glass = tuple(0.88 * a + 0.12 * b for a, b in zip(rgb(0x02A37D), rgb(0x262946)))
+        box = (1466, 120, 1914, 260)
+        em = png.count(tuple(round(v * 0.9) for v in glass), 30, box)
+        check(em > 20, "its «Спросить» button is emerald (%d px)" % em)
+
+    print("agents: nova-ctl accent and glass, as Settings")
+    code, out = run.ctl("accent", "graphite")
+    s = saved_when(lambda s: s.get("accent") == "graphite")
+    check(code == 0 and s.get("accent") == "graphite", "nova-ctl accent graphite: %s %s" % (out.strip() or "ok", s.get("accent")))
+    code, out = run.ctl("accent", "teal")
+    check(code != 0 and "indigo, violet, rose, orange, emerald, graphite" in out, "an accent there is not is refused with the ids: %s" % out.strip())
+    code, out = run.ctl("glass", "--transparency", "60", "--blur", "36")
+    s = saved_when(lambda s: s.get("glass") == {"transparency": 60.0, "blur": 36.0})
+    check(code == 0 and s.get("glass") == {"transparency": 60.0, "blur": 36.0}, "nova-ctl glass: %s %s" % (out.strip() or "ok", s.get("glass")))
+    run.shot("dark-graphite.png")
+
+
+main()

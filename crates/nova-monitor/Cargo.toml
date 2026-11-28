@@ -1,0 +1,15 @@
+[package]
+name = "nova-monitor"
+description = "NovaOS's «Мониторинг» model: what the machine is doing, read from /proc, /sys and the journal without root"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = "0.2"
+nova-child = { path = "../nova-child" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

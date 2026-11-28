@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that what waits for the person is never lost
+(`crates/nova-agentd/src/hub/decisions/`, `docs/system-brain/dispatcher.md`,
+«Решения, которые ждут человека»): a nova-agentd of this checkout on a
+socket and state of its own (never the user's), a project whose dispatcher
+and chats run on `scripts/fake-acp-agent`, and, through the service's
+socket and the dispatcher's own tools:
+
+- a chat the user started themselves ends its turn with «Влить его?» (chats
+  377 and 374 on 2026-11-14 slept on such words unseen): it waits for the
+  user, and the project's dispatcher is told so, as the user's chat;
+- a report that ends with advice («сообщите, если повторится») waits for
+  nobody;
+- a task of the dispatcher waits on a permission card;
+- `decisions` (`nova-dispatch`) and `nova-ctl agent waiting` list both, with
+  whose each is and who answers it;
+- `ask_later` puts the chat's question off, and refuses a chat that
+  waits for nothing; put off, it is listed as such;
+- the service is stopped (SIGTERM) and started again: both still wait —
+  the card went with its agent, what it asked did not;
+- the user's answer to the chat ends its wait;
+- the dispatcher's own question (B4, 2026-11-18: «опубликовать сборку в
+  TestFlight от вашего имени?» waited and held its news, yet the list
+  showed only a task's card): listed for the person by `nova-ctl agent
+  waiting` and for the dispatcher by `decisions` as its own question that
+  only the person answers; its tools refuse to answer, tell or put it
+  off, on autopilot and off; the person's answer ends it.
+
+    cargo build -p nova-agentd -p nova-ctl -p nova-mcp   # nova-mcp builds nova-dispatch
+    scripts/check-agentd-decisions [--bin DIR] [OUT_DIR]
+
+DIR: where the binaries are (the newer of target/debug and target/release).
+Needs python3 only: no GPU, no display, no subscription. Exit 0 passed, 1 failed.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_script(name):
+    """A script without the .py suffix as a module (its helpers, not its main)."""
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(SCRIPTS, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+# The service's link, a journal followed and the step's limit: those of
+# check-brain-acp; the dispatcher's tools as check-agentd-promises calls them.
+acp = load_script("check-brain-acp")
+promises = load_script("check-agentd-promises")
+Fail, Link, Watch, kind, STEP, FAKE = acp.Fail, acp.Link, acp.Watch, acp.kind, acp.STEP, acp.FAKE
+UPDATES = "[обновления задач]"
+ASKS = "Имена подписок сделаны. Чтобы дошло до сеанса, нужен PR с меткой train. Влить его?"
+OWN = "Нужно ваше решение: опубликовать сборку в TestFlight от вашего имени?"
+ADVICE = "Починил разрыв сообщений, PR влит. Сообщите, если разрыв повторится."
+
+
+def main():
+    args = sys.argv[1:]
+    checks, failed = [], []
+
+    def check(name, ok, detail=""):
+        checks.append((name, ok, detail))
+        print(("ok    " if ok else "FAIL  ") + name + ("" if ok else ": " + detail), flush=True)
+        if not ok:
+            failed.append(name)
+
+    try:
+        bin_dir = acp.bins(args)
+    except Fail as e:
+        print(e)
+        return 1
+    out = args[0] if args else tempfile.mkdtemp(prefix="check-agentd-decisions-")
+    os.makedirs(out, exist_ok=True)
+    # A short private folder: a socket path has 108 bytes at most.
+    run = tempfile.mkdtemp(prefix="ndec-", dir="/tmp")
+    os.chmod(run, 0o700)
+    home = tempfile.mkdtemp(prefix="check-agentd-decisions-home-")
+    config, state, work = (os.path.join(home, d) for d in ("config", "state", "work"))
+    for d in (os.path.join(config, "nova"), state, work):
+        os.makedirs(d)
+    # The fake agent writes its log in a folder of the check's home: in the
+    # cage (nova_cage) the home's own files are read-only (#845), and so is
+    # /tmp when the home lies in it.
+    os.makedirs(os.path.join(home, "log"))
+    log = os.path.join(home, "log", "fake-acp.log")
+    open(log, "w").close()
+    # What the dispatcher ends the turns the service woke with (B4); empty: «echo».
+    plan = os.path.join(home, "log", "updates-say")
+    open(plan, "w").close()
+    agents = {"github": "off", "agents": [
+        {"id": "fake-acp", "label": "Fake ACP", "command": shutil.which("python3"), "args": [FAKE], "env": {"FAKE_ACP_LOG": log, "FAKE_ACP_UPDATES_SAY": plan},
+         "modes": {"auto": "yolo"}},
+    ]}
+    with open(os.path.join(config, "nova", "agents.json"), "w") as f:
+        json.dump(agents, f)
+    env = dict(os.environ, NOVA_SANDBOX=acp.CAGED, HOME=home, XDG_CONFIG_HOME=config, XDG_STATE_HOME=state, NOVA_AGENT_SOCKET=os.path.join(run, "agent.sock"))
+    sock = env["NOVA_AGENT_SOCKET"]
+    agents_dir = os.path.join(state, "agents")
+    service_log = open(os.path.join(out, "agentd.log"), "w")
+
+    def start():
+        return promises.start_service(bin_dir, sock, agents_dir, env, service_log, out)
+
+    stop = promises.stop_service
+
+    def updates_told():
+        """The messages of updates the fake agents were told."""
+        told = []
+        for m in map(json.loads, open(log)):
+            if m.get("method") == "session/prompt":
+                said = "".join(p.get("text", "") for p in m["params"]["prompt"]).rsplit("</instructions>", 1)[-1]
+                if said.startswith(UPDATES):
+                    told.append(said)
+        return told
+
+    def session(link, sid):
+        return next(s for s in link.ask({"op": "list"})["sessions"] if s["id"] == sid)
+
+    class Follow:
+        """The list of sessions as the service tells it changes (`follow_sessions`):
+        a wait here is for the service's own word, never for the clock."""
+
+        def __init__(self):
+            self.link = Link(sock)
+            self.sessions = {}
+            self.take(self.link.ask({"op": "follow_sessions"}))
+            while not self.sessions and not self.whole:
+                self.take(self.link.next())
+
+        whole = False
+
+        def take(self, msg):
+            if msg.get("kind") == "sessions":
+                self.whole = True
+                self.sessions = {s["id"]: s for s in msg["sessions"]}
+            elif msg.get("kind") == "listed":
+                for s in msg.get("changed", []):
+                    self.sessions[s["id"]] = s
+                for sid in msg.get("removed", []):
+                    self.sessions.pop(sid, None)
+
+        def until(self, what, test):
+            """Until the list says `test`; the service's silence for STEP
+            fails in `Link.next`, saying so."""
+            try:
+                while not test(self.sessions):
+                    self.take(self.link.next())
+            except Fail as e:
+                raise Fail("%s: %s" % (what, e))
+            return self.sessions
+
+    service = None
+    try:
+        service = start()
+        link = Link(sock)
+        project = {"id": "", "name": "Решения", "folders": [work], "instructions": "",
+                   "roles": {"dispatcher": {"provider": "fake-acp"}, "tasks": {"provider": "fake-acp"}}}
+        pid = link.ask({"op": "save_project", "project": project})["project"]["id"]
+        disp = link.ask({"op": "dispatcher", "project": pid})["id"]
+
+        def chat(text, parent=None):
+            made = {"op": "create", "provider": "fake-acp", "cwd": work, "model": None, "autonomy": "ask"}
+            if parent:
+                made["parent"] = parent
+            sid = link.ask(made)["id"]
+            link.ask({"op": "say", "id": sid, "text": text})
+            return sid
+
+        # Nobody has these chats open: no window is attached to them.
+        follow = Follow()
+        asked = chat(ASKS)
+        follow.until("the user's chat ends its turn asking", lambda s: s.get(asked, {}).get("asks"))
+        now = session(link, asked)
+        check("the user's own chat that ends with «Влить его?» waits for the user", "Влить его?" in now.get("asks", "") and not now.get("parent"),
+              str(now))
+        # New work can be told before the chat asks its question. Wait for
+        # the wait's own update, not the dispatcher's answer to earlier news.
+        def wait_told():
+            return [t for t in updates_told() if "Задача %d " % asked in t and "ждёт ответа человека" in t]
+
+        follow.until("the dispatcher hears the chat's question", lambda s: bool(wait_told()))
+        told = wait_told()
+        check("its project's dispatcher is told, as the user's chat", "ждёт ответа человека" in told[0] and "это чат человека" in told[0], told[0])
+
+        advised = chat(ADVICE)
+        follow.until("the report's turn ends", lambda s: s.get(advised, {}).get("state") == "idle" and s[advised].get("title"))
+        check("a report that ends with advice waits for nobody", not session(link, advised).get("asks"), str(session(link, advised)))
+
+        card = chat("run make", parent=disp)
+        follow.until("the task's permission card", lambda s: s.get(card, {}).get("state") == "waiting")
+
+        tools = os.path.join(bin_dir, "nova-dispatch")
+        door = os.path.join(os.path.dirname(sock), "dispatch", "agent.sock")
+        tools_env = dict(env, NOVA_AGENT_SOCKET=door, NOVA_DISPATCHER_ID=str(disp), NOVA_DISPATCHER_PROJECT=pid)
+        listed, = promises.dispatch_tools(tools, tools_env, [("decisions", {})])
+        lines = {int(l.split()[0]): l for l in listed.splitlines() if l.split() and l.split()[0].isdigit()}
+        check("decisions lists both and nothing else", set(lines) == {asked, card} and "Waiting for the user now (2)" in listed, listed)
+        check("the chat: the user's own, in words, theirs to answer",
+              "the user's own chat" in lines.get(asked, "") and "asking in words" in lines.get(asked, "") and "only they decide" in lines.get(asked, ""),
+              lines.get(asked, ""))
+        check("the task: the dispatcher's, a permission it passes the answer to",
+              "your task" in lines.get(card, "") and "waits for permission [approval " in lines.get(card, "") and "answer_task" in lines.get(card, ""),
+              lines.get(card, ""))
+        ctl = subprocess.run([os.path.join(bin_dir, "nova-ctl"), "agent", "waiting"], env=env, capture_output=True, text=True, timeout=STEP).stdout
+        check("nova-ctl agent waiting shows both to the user", len(ctl.splitlines()) == 2 and "Влить его?" in ctl and "make" in ctl, ctl)
+
+        refused, put_off, after = promises.dispatch_tools(tools, tools_env, [
+            ("ask_later", {"id": advised, "hours": 3}), ("ask_later", {"id": asked, "hours": 3}), ("decisions", {})])
+        check("ask_later refuses a chat that waits for nothing", refused.startswith("error: ") and "откладывать нечего" in refused, refused)
+        check("ask_later puts the question off", put_off.startswith("Put off until "), put_off)
+        check("put off, it is listed as such and still open", "Waiting for the user now (1)" in after and "Put off by the user (1)" in after
+              and "put off until" in after, after)
+        check("and it left the window's lists until then", bool(session(link, asked).get("snoozed")), str(session(link, asked)))
+        link.ask({"op": "snooze", "id": asked, "until": None})
+
+        stop(service)
+        service = start()
+        link = Link(sock)
+        chats = {s["id"]: s for s in link.ask({"op": "list"})["sessions"]}
+        check("after a restart the chat still waits with its question", "Влить его?" in chats[asked].get("asks", "") and chats[asked]["state"] == "asleep",
+              str(chats[asked]))
+        check("and the task whose card went with its agent still waits", "make" in chats[card].get("asks", ""), str(chats[card]))
+        again, = promises.dispatch_tools(tools, tools_env, [("decisions", {})])
+        check("decisions lists both again, no card left to answer", "Waiting for the user now (2)" in again and "[approval " not in again, again)
+
+        follow = Follow()
+        link.ask({"op": "say", "id": asked, "text": "да, вливай"})
+        follow.until("the chat at work on the user's word", lambda s: s[asked]["state"] == "working")
+        follow.until("the chat's answer to the user's word", lambda s: s[asked]["state"] == "idle")
+        check("the user's answer ends the wait", not session(link, asked).get("asks"), str(session(link, asked)))
+        left, = promises.dispatch_tools(tools, tools_env, [("decisions", {})])
+        check("and only the task is left in the list", "Waiting for the user now (1)" in left and "\n%d " % card in left, left)
+
+        # B4: on autopilot the dispatcher ends the turns its task's news woke asking the
+        # person for their own consent; told once to decide it itself, it asks again, and
+        # the question is the person's (`hub/autopilot/own_question`).
+        link.ask({"op": "autopilot", "id": disp, "on": True})
+        with open(plan, "w") as f:
+            f.write((OWN + "\n") * 2)
+        chat("hello", parent=disp)
+        follow.until("the dispatcher's own question waits for the person", lambda s: s[disp].get("asks"))
+        ctl = subprocess.run([os.path.join(bin_dir, "nova-ctl"), "agent", "waiting"], env=env, capture_output=True, text=True, timeout=STEP).stdout
+        check("B4 nova-ctl agent waiting shows the person the dispatcher's own question", "TestFlight" in ctl, ctl)
+        for autopilot in (True, False):
+            link.ask({"op": "autopilot", "id": disp, "on": autopilot})
+            mine = promises.dispatch_tools(tools, tools_env, [
+                ("decisions", {}), ("answer_task", {"id": disp, "answer": "Да"}),
+                ("tell_task", {"id": disp, "text": "да, публикуй"}), ("ask_later", {"id": disp, "hours": 3})])
+            own = next((l for l in mine[0].splitlines() if l.startswith("%d " % disp)), "")
+            check("B4 autopilot %s: decisions shows its own question, the person's to answer" % autopilot,
+                  "your own question to the user" in own and "TestFlight" in own and "only the user answers it" in own, mine[0])
+            check("B4 autopilot %s: its tools answer, tell and put off none of it" % autopilot,
+                  all(r.startswith("error: ") for r in mine[1:]) and bool(session(link, disp).get("asks")), " | ".join(mine[1:]))
+        link.ask({"op": "say", "id": disp, "text": "Публикацию отложи"})
+        follow.until("the dispatcher answers the person", lambda s: s[disp]["state"] == "idle" and not s[disp].get("asks"))
+        gone, = promises.dispatch_tools(tools, tools_env, [("decisions", {})])
+        check("B4 the person's answer ends the dispatcher's wait", "TestFlight" not in gone, gone)
+    except (Fail, StopIteration, KeyError, subprocess.TimeoutExpired, OSError, ValueError) as e:
+        check("ran to the end", False, repr(e))
+    finally:
+        if service:
+            stop(service)
+        shutil.rmtree(run, ignore_errors=True)
+        if os.path.exists(log):
+            shutil.copy(log, os.path.join(out, "fake-acp.log"))
+        shutil.rmtree(home, ignore_errors=True)
+    with open(os.path.join(out, "report.md"), "w") as f:
+        f.write("# check-agentd-decisions\n\n" + "\n".join("- %s %s%s" % ("✓" if ok else "✗", n, "" if ok else ": " + d) for n, ok, d in checks) + "\n")
+    print("%d checks, %d failed; %s/report.md" % (len(checks), len(failed), out))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

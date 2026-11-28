@@ -1,0 +1,13 @@
+[package]
+name = "nova-jobs"
+description = "How many jobs a window's threads are still at, counted by its waker: what a window's tests wait for instead of a clock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# A job's thread is a worker: its panic fails the job, not the program.
+nova-panic.workspace = true
+
+[lints]
+workspace = true

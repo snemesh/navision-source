@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that NovaOS's own interface is there for agents and screen readers:
+Files (nova-files, on nova-app's AccessKit adapter) and the shell's chrome,
+read with nova-mcp's ui_tree / ui_find against a headless NovaOS.
+
+Runs in a session bus and a runtime folder of its own (dbus-run-session,
+settings in memory), so neither the accessibility setting it turns on nor
+the accessibility bus it starts touch the user's session.
+Checked:
+
+- with nobody listening, Files puts nothing on the accessibility bus and
+  `org.a11y.Status.IsEnabled` stays off;
+- ui_find on Files turns it on and finds the search field and the rows by
+  name, with bounds inside the window's content, and nova-mcp turns it off
+  again when it ends; a click of the hands at a row's centre selects it;
+- AT-SPI's own actions reach the app: Action.DoAction on a row selects it,
+  EditableText.SetTextContents on the search field searches;
+- ui_find without a window finds the dock's «Файлы» in the chrome, and
+  ui_tree without one lists the top bar's controls;
+- ui_act at work, one call each: a row named by its words is selected
+  through AT-SPI and the answer says it changed; the search field filled by
+  its #id searches; the chrome (window_id 0) is not filled; how_to gives
+  set_system for «включить ночной режим» (times of the calls are printed);
+- Settings → Wi‑Fi (nova-sysd --fake) names each «Подключить» and «Забыть»
+  with its network, its switch «Wi‑Fi» and «Обновить» is a button (#712);
+  the search field tells what is typed in it; a switch that is on says
+  so (a toggle button [pressed], #716);
+- the accessibility bus restarted under a running Files (#1579): its
+  launcher and bus killed, a new launcher on with the setting already on
+  (no change of it to hear): Files is on the new bus again, ui_find finds
+  its rows and AT-SPI's click selects one, the same process;
+- idle cost: Files' context switches in 10 idle seconds without the
+  adapter (`NOVA_ACCESS=0`), with it and nobody listening, and with a
+  client listening: the same.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-mcp -p nova-files-app -p nova-settings-app -p nova-sysd
+    scripts/check-own-a11y [OUT_DIR] [bus-restart]
+
+With `bus-restart` only that part runs.
+
+Binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL, NOVA_MCP, NOVA_FILES and NOVA_SETTINGS name them. Needs a GPU render node,
+at-spi2-core, dbus-run-session and gdbus.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import headless_wait  # noqa: E402
+from atspi_calls import Atspi, gdbus  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+BIN = lambda name, env: os.environ.get(env) or os.path.join(TARGET, "release", name)
+COMP, CTL, MCP, FILES = BIN("nova-comp", "NOVA_COMP"), BIN("nova-ctl", "NOVA_CTL"), BIN("nova-mcp", "NOVA_MCP"), BIN("nova-files", "NOVA_FILES")
+SETTINGS = BIN("nova-settings", "NOVA_SETTINGS")
+# evdev codes of the letters typed into Settings' search field.
+LETTERS = {"d": "32", "o": "24", "c": "46", "k": "37"}
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+INNER = "NOVA_OWN_A11Y_INNER"
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def set_enabled(on):
+    """Turn the setting on or off, as an assistive client (Orca) does."""
+    gdbus("--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus", "--method", "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", "IsEnabled", "<%s>" % ("true" if on else "false"))
+
+
+def a11y_enabled():
+    out = gdbus("--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus", "--method", "org.freedesktop.DBus.Properties.Get", "org.a11y.Status", "IsEnabled")
+    return out is not None and "true" in out
+
+
+class Desktop:
+    """A headless NovaOS of its own."""
+
+    count = 0
+
+    def __init__(self, out):
+        self.out = out
+        Desktop.count += 1
+        self.socket = "wayland-ownally-%d-%d" % (os.getpid(), Desktop.count)
+        conf = tempfile.mkdtemp(prefix="conf-", dir=out)
+        os.makedirs(os.path.join(conf, "config", "nova"))
+        os.makedirs(os.path.join(conf, "state"))
+        with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+            f.write('{"theme": "light"}')
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY", "AT_SPI_BUS_ADDRESS", "NOVA_ACCESS"):
+            env.pop(name, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+        self.log = open(os.path.join(out, "nova-comp.log"), "w")
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "1920x1080"], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        until = time.time() + 10
+        while not os.path.exists(os.path.join(RUNTIME, self.socket)):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        self.apps = []
+
+    def start(self, name, args, **extra):
+        log = open(os.path.join(self.out, name + ".log"), "w")
+        p = subprocess.Popen(args, env=dict(self.env, **extra), stdout=log, stderr=subprocess.STDOUT)
+        self.apps.append(p)
+        return p
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *args], env=self.env, capture_output=True, text=True, timeout=30)
+
+    def windows(self):
+        r = self.ctl("windows", "--json")
+        return json.loads(r.stdout) if r.returncode == 0 else []
+
+    def wait_window(self, app_id, timeout=25):
+        until = time.time() + timeout
+        while time.time() < until:
+            for w in self.windows():
+                if w["app_id"] == app_id:
+                    time.sleep(1.0)
+                    return next(x for x in self.windows() if x["id"] == w["id"])
+            time.sleep(0.2)
+        return None
+
+    def mcp(self, *calls):
+        """Answers of nova-mcp tool calls, in one process: (text, is_error) each."""
+        p = subprocess.Popen([MCP], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.env, text=True)
+        lines = [json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check-own-a11y", "version": "1"}}})]
+        # These tests deliberately drive apps on their private outer desktop.
+        p.stdin.write(lines.pop() + "\n")
+        p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": -1, "method": "tools/call",
+                                 "params": {"name": "desk_use", "arguments": {"target": "user", "why": "this check reads its own headless desktop"}}}) + "\n")
+        p.stdin.flush()
+        while json.loads(p.stdout.readline()).get("id") != -1:
+            pass
+        for i, (name, args) in enumerate(calls, 1):
+            lines.append(json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": name, "arguments": args}}))
+        out, _ = p.communicate("\n".join(lines) + "\n", timeout=90)
+        replies = {r["id"]: r for r in map(json.loads, out.splitlines())}
+        answers = []
+        for i in range(1, len(calls) + 1):
+            result = replies[i]["result"]
+            answers.append(("".join(c.get("text", "") for c in result["content"]), bool(result.get("isError"))))
+        with open(os.path.join(self.out, "answers.txt"), "a") as f:
+            for (name, args), (text, err) in zip(calls, answers):
+                f.write("=== %s %s error=%s\n%s\n" % (name, json.dumps(args), err, text))
+        return answers
+
+    def close(self):
+        for p in self.apps:
+            p.terminate()
+        self.comp.terminate()
+        self.comp.wait()
+
+
+def element(text, pattern):
+    """(x, y, w, h) of the first line matching `pattern`, or None."""
+    for line in text.splitlines():
+        if re.search(pattern, line):
+            m = re.search(r" · (-?\d+),(-?\d+) (\d+)×(\d+)", line)
+            return tuple(map(int, m.groups())) if m else None
+    return None
+
+
+def inside(b, c):
+    return b is not None and c["x"] <= b[0] and c["y"] <= b[1] and b[0] + b[2] <= c["x"] + c["w"] + 1 and b[1] + b[3] <= c["y"] + c["h"] + 1
+
+
+def wakeups(pid, seconds):
+    """Context switches of every thread of `pid` over `seconds` of idling."""
+
+    def count():
+        total = 0
+        for t in os.listdir("/proc/%d/task" % pid):
+            try:
+                with open("/proc/%d/task/%s/status" % (pid, t)) as f:
+                    for line in f:
+                        if line.startswith(("voluntary_ctxt_switches", "nonvoluntary_ctxt_switches")):
+                            total += int(line.split()[1])
+            except FileNotFoundError:
+                pass
+        return total
+
+    before = count()
+    time.sleep(seconds)
+    return count() - before, len(os.listdir("/proc/%d/task" % pid))
+
+
+def folder(out):
+    d = os.path.join(out, "Папка")
+    os.makedirs(os.path.join(d, "Проекты"), exist_ok=True)
+    for name in ("отчёт.txt", "план.md"):
+        with open(os.path.join(d, name), "w") as f:
+            f.write("x")
+    return d
+
+
+def idle_cost(out):
+    """Files idling with nobody listening, with and without the adapter."""
+    d = Desktop(out)
+    try:
+        cost = {}
+        runs = (("without the adapter (NOVA_ACCESS=0)", {"NOVA_ACCESS": "0"}, False), ("with the adapter, nobody listening", {}, False), ("with the adapter, a client listening", {}, True))
+        for label, extra, listening in runs:
+            set_enabled(listening)
+            p = d.start("files-idle", [FILES, "--view", "list", "--folder", folder(out)], **extra)
+            w = d.wait_window("nova-files")
+            if w is None:
+                check(False, "Files opens to idle")
+                return
+            time.sleep(3)
+            cost[label] = wakeups(p.pid, 10)
+            p.terminate()
+            p.wait()
+            time.sleep(1)
+        for label, (switches, threads) in cost.items():
+            print("  info  Files idle 10 s %s: %d context switches, %d threads" % (label, switches, threads))
+        a, b = cost["without the adapter (NOVA_ACCESS=0)"][0], cost["with the adapter, nobody listening"][0]
+        check(b <= a + 5, "the adapter adds no wakeups while nobody listens (%d vs %d)" % (b, a))
+        c = cost["with the adapter, a client listening"][0]
+        check(c <= a + 5, "an idle window costs nothing while a client listens either (%d vs %d)" % (c, a))
+    finally:
+        set_enabled(False)
+        d.close()
+
+
+def settings_wifi(out):
+    """Settings → Wi‑Fi on nova-sysd --fake (networks «Дом‑5G», «Nova Studio»,
+    «Гость»; «Дача» saved): what a screen reader hears there (#712)."""
+    d = Desktop(out)
+    try:
+        d.start("settings", [SETTINGS, "wifi"])
+        w = d.wait_window("nova-settings")
+        check(w is not None, "the Settings window opens on Wi‑Fi")
+        if w is None:
+            return
+        time.sleep(2.0)
+        (tree, _), = d.mcp(("ui_tree", {"window_id": w["id"]}))
+        for net in ("Дом‑5G", "Гость"):
+            check(re.search(r'"%s: Подключить"' % net, tree) is not None, "«Подключить» of «%s» says the network" % net)
+        check(re.search(r'"Подключить"', tree) is None, "no «Подключить» without its network: %s" % re.findall(r'.*"Подключить".*', tree))
+        check(re.search(r'toggle button "Wi‑Fi"', tree) is not None, "the radio's switch is «Wi‑Fi»: %s" % re.findall(r".*toggle button.*", tree))
+        check(re.search(r'toggle button "Wi‑Fi" \[pressed\]', tree) is not None, "the switch says the radio is on (#716)")
+        (chrome, _), = d.mcp(("ui_find", {"text": "Wi‑Fi", "role": "toggle button"}))
+        check(re.search(r'toggle button "Wi‑Fi" \(System\(Wifi\(false\)\)\) \[pressed\]', chrome) is not None, "so does the chrome's tree, without a window: %s" % re.findall(r".*Wi‑Fi.*", chrome)[:2])
+        check("Переключатель" not in tree, "no switch is just «Переключатель»")
+        check(re.search(r'(?<!toggle )button "Обновить"', tree) is not None, "«Обновить» is a button, not a switch")
+        mine = element(tree, r'"Мои сети')
+        check(mine is not None, "the tab «Мои сети» is there")
+        if mine:
+            d.ctl("pointer", str(mine[0] + mine[2] // 2), str(mine[1] + mine[3] // 2), "--click")
+            time.sleep(1.0)
+            (tree, _), = d.mcp(("ui_tree", {"window_id": w["id"]}))
+            check(re.search(r'(?<!toggle )button "Дача: Забыть"', tree) is not None, "«Забыть» is a button naming «Дача»: %s" % re.findall(r".*Забыть.*", tree))
+        (search, _), = d.mcp(("ui_find", {"window_id": w["id"], "text": "Поиск"}))
+        field = element(search, r'entry "Поиск"')
+        check(field is not None, "the search field is in the tree")
+        if field:
+            d.ctl("pointer", str(field[0] + field[2] // 2), str(field[1] + field[3] // 2), "--click")
+            time.sleep(0.4)
+            d.ctl("keyboard", *[c for ch in "dock" for c in ("+" + LETTERS[ch], "-" + LETTERS[ch])])
+            time.sleep(0.8)
+            (search, _), = d.mcp(("ui_find", {"window_id": w["id"], "text": "Поиск"}))
+            fields = re.findall(r'.*entry "Поиск".*', search)
+            check(len(fields) == 1 and re.search(r'entry "Поиск" \[focused\] = "dock"', fields[0]) is not None, "one search field, telling what is typed: %s" % fields)
+    finally:
+        d.close()
+
+
+def acts(out):
+    """ui_act and how_to: the work manner, without eyes or hands."""
+    d = Desktop(out)
+    try:
+        d.start("files-acts", [FILES, "--view", "list", "--folder", folder(out)])
+        w = d.wait_window("nova-files")
+        check(w is not None, "the Files window opens for ui_act")
+        if w is None:
+            return
+        time.sleep(1)
+        started = time.time()
+        (pressed, err), = d.mcp(("ui_act", {"window_id": w["id"], "text": "отчёт.txt", "role": "list item"}))
+        took = time.time() - started
+        print("        ui_act press took %.2f s (a fresh nova-mcp, the tree read twice)" % took)
+        check(not err and pressed.startswith("Pressed ") and "(the hands" not in pressed, "ui_act presses the row through the app: %s" % pressed[:200])
+        check(re.search(r'list item "отчёт\.txt" \[selected\]', pressed) is not None, "and its answer says the row is selected now: %s" % pressed[-400:])
+        (search, _), = d.mcp(("ui_find", {"window_id": w["id"], "text": "Поиск"}))
+        field = re.search(r'#(\w{4}) entry "Поиск"', search)
+        check(field is not None, "the search field has an id")
+        if field:
+            (filled, err), = d.mcp(("ui_act", {"window_id": w["id"], "id": field.group(1), "action": "set_text", "value": "план"}))
+            check(not err and filled.startswith("Filled "), "ui_act fills the field by its id: %s" % filled[:200])
+            check(re.search(r'entry "Поиск".*= "план"', filled) is not None and "Gone" in filled, "and says the field holds it and rows went: %s" % filled[-400:])
+        (chrome, err), = d.mcp(("ui_act", {"window_id": 0, "text": "Файлы", "role": "button", "action": "set_text", "value": "x"}))
+        check(err and "no fields" in chrome, "window_id 0 is the chrome, and it has no fields to fill: %s" % chrome[:200])
+        started = time.time()
+        (how, err), = d.mcp(("how_to", {"task": "включить ночной режим"}))
+        print("        how_to took %.2f s" % (time.time() - started))
+        check(not err and how.startswith('Call: set_system {"night": true}'), "how_to gives the call: %s" % how[:200])
+    finally:
+        d.close()
+
+
+def launcher_pid():
+    """The process that owns `org.a11y.Bus` on this session bus."""
+    owner = gdbus("--dest", "org.freedesktop.DBus", "--object-path", "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.GetNameOwner", "org.a11y.Bus")
+    name = owner and re.search(r"'([^']*)'", owner)
+    out = name and gdbus("--dest", "org.freedesktop.DBus", "--object-path", "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.GetConnectionUnixProcessID", name.group(1))
+    m = out and re.search(r"(\d+),\)", out)
+    return int(m.group(1)) if m else None
+
+
+def kill_launcher():
+    """End the accessibility bus as `systemctl --user restart at-spi-dbus-bus`
+    does: its launcher and the bus daemon it started."""
+    pid = launcher_pid()
+    if pid is None:
+        return False
+    children = []
+    for t in os.listdir("/proc/%d/task" % pid):
+        with open("/proc/%d/task/%s/children" % (pid, t)) as f:
+            children += [int(c) for c in f.read().split()]
+    for p in [pid, *children]:
+        try:
+            os.kill(p, 15)
+        except ProcessLookupError:
+            pass
+    return waited(lambda: launcher_pid() is None, "the launcher to go") is not None
+
+
+def waited(cond, what, procs=()):
+    """`cond()`'s first truthy value, waited for as an event
+    (headless_wait.until); None when it does not come."""
+    try:
+        return headless_wait.until(cond, what, waiting_on=procs)
+    except headless_wait.Stuck as e:
+        print("        " + str(e))
+        return None
+
+
+def bus_restart(out):
+    """The accessibility bus restarted under a running window (#1579): it
+    is on the new bus again without being restarted."""
+    d = Desktop(out)
+    launcher = None
+    try:
+        set_enabled(True)
+        files = d.start("files-restart", [FILES, "--view", "list", "--folder", folder(out)])
+        w = d.wait_window("nova-files")
+        check(w is not None, "the Files window opens before the restart")
+        if w is None:
+            return
+        bus = Atspi()
+        before = waited(lambda: bus.apps_of(files.pid), "Files on the accessibility bus", [files])
+        check(before is not None and len(before) == 1, "Files is on the accessibility bus before the restart")
+        check(kill_launcher(), "the accessibility bus's launcher is gone")
+        # The new launcher reads the setting from its settings store: on from
+        # its start, as after a restart in a session where it was on.
+        conf = tempfile.mkdtemp(prefix="a11y-conf-", dir=out)
+        os.makedirs(os.path.join(conf, "glib-2.0", "settings"))
+        with open(os.path.join(conf, "glib-2.0", "settings", "keyfile"), "w") as f:
+            f.write("[org/gnome/desktop/interface]\ntoolkit-accessibility=true\n")
+        env = dict(os.environ, GSETTINGS_BACKEND="keyfile", XDG_CONFIG_HOME=conf)
+        log = open(os.path.join(out, "launcher.log"), "w")
+        launcher = subprocess.Popen(["/usr/libexec/at-spi-bus-launcher", "--launch-immediately"], env=env, stdout=log, stderr=subprocess.STDOUT)
+        owns = waited(lambda: launcher_pid() == launcher.pid, "the new launcher on the session bus", [launcher])
+        check(bool(owns) and a11y_enabled(), "a new launcher owns the bus with the setting on")
+        new = Atspi()
+        apps = waited(lambda: new.apps_of(files.pid), "Files on the new accessibility bus", [files, launcher]) or []
+        check(len(apps) == 1, "Files is on the new accessibility bus, not restarted (pid %d)" % files.pid)
+        (row, err), = d.mcp(("ui_find", {"window_id": w["id"], "text": "отчёт.txt"}))
+        check(not err and re.search(r'list item "отчёт\.txt"', row) is not None, "ui_find finds its row again: %s" % row[:200])
+        target = apps and new.find(apps[0][0], apps[0][1], "отчёт.txt")
+        check(bool(target), "the row is an AT-SPI element on the new bus")
+        if target:
+            new.call(apps[0][0], target, "org.a11y.atspi.Action.DoAction", "0")
+            selected = lambda: re.search(r'list item "отчёт\.txt" \[selected\]', d.mcp(("ui_find", {"window_id": w["id"], "text": "отчёт.txt"}))[0][0])
+            check(waited(selected, "the row selected", [files]) is not None, "AT-SPI's click on the new bus selects the row")
+        check(files.poll() is None, "the same Files process all along")
+    finally:
+        if launcher:
+            kill_launcher()
+        set_enabled(False)
+        d.close()
+
+
+def main(out):
+    check(not a11y_enabled(), "nobody listens at the start (IsEnabled off)")
+    d = Desktop(out)
+    try:
+        files = d.start("files", [FILES, "--view", "list", "--folder", folder(out)])
+        w = d.wait_window("nova-files")
+        check(w is not None, "the Files window opens")
+        if w is None:
+            return
+        c = w["content"]
+        time.sleep(1)
+        check(not a11y_enabled(), "Files alone turns nothing on")
+        (search, err), (row, _), (tree, _), (dock, _), (bar, _) = d.mcp(
+            ("ui_find", {"window_id": w["id"], "text": "Поиск"}),
+            ("ui_find", {"window_id": w["id"], "text": "план.md"}),
+            ("ui_tree", {"window_id": w["id"]}),
+            ("ui_find", {"text": "Файлы"}),
+            ("ui_tree", {}),
+        )
+        check(not err and "found by its process" in search, "ui_find reaches Files by its process")
+        field = element(search, r'entry "Поиск"')
+        check(inside(field, c), "the search field is in the window's content: %s in %s" % (field, c))
+        plan = element(row, r'list item "план\.md"')
+        check(inside(plan, c), "the row «план.md» is in the content: %s" % (plan,))
+        check(re.search(r'list item "Проекты"', tree) is not None and re.search(r'page tab "Список" \[selected\]', tree) is not None, "the tree has the folder row and the chosen view")
+        check(re.search(r'button "Файлы" \(OpenFiles\)', dock) is not None, "the chrome's dock icon «Файлы» is found without a window")
+        check(re.search(r'"Выключение" \(OpenPower\)', bar) is not None, "the chrome's tree has the power button")
+        check(not a11y_enabled(), "nova-mcp turns the setting off again when it ends")
+        # From here on an assistive client of the check's own keeps it on,
+        # as Orca would: nova-mcp then leaves it alone.
+        set_enabled(True)
+        time.sleep(1.0)
+
+        # The hands click the row's centre: the row is selected.
+        if plan:
+            x, y = plan[0] + plan[2] // 2, plan[1] + plan[3] // 2
+            d.ctl("pointer", str(x), str(y), "--click")
+            time.sleep(0.6)
+            (row, _), = d.mcp(("ui_find", {"window_id": w["id"], "text": "план.md"}))
+            check(re.search(r'list item "план\.md" \[selected\]', row) is not None, "a click at the row's centre selects it")
+
+        # An assistive client acts through AT-SPI itself.
+        bus = Atspi()
+        apps, target, until = [], None, time.time() + 5
+        while time.time() < until and target is None:
+            apps = bus.apps_of(files.pid)
+            target = apps and bus.find(apps[0][0], apps[0][1], "отчёт.txt")
+            time.sleep(0.2)
+        check(len(apps) == 1, "Files is on the accessibility bus once")
+        if apps:
+            dest, root = apps[0]
+            check(target is not None, "the row «отчёт.txt» is an AT-SPI element")
+            if target:
+                bus.call(dest, target, "org.a11y.atspi.Action.DoAction", "0")
+                time.sleep(0.6)
+                (row, _), = d.mcp(("ui_find", {"window_id": w["id"], "text": "отчёт.txt"}))
+                check(re.search(r'list item "отчёт\.txt" \[selected\]', row) is not None, "AT-SPI's click on the row selects it in Files")
+            entry = bus.find(dest, root, "Поиск")
+            if entry:
+                bus.call(dest, entry, "org.a11y.atspi.EditableText.SetTextContents", "'план'")
+                time.sleep(0.6)
+                (search, _), (gone, _) = d.mcp(("ui_find", {"window_id": w["id"], "text": "Поиск"}), ("ui_find", {"window_id": w["id"], "text": "отчёт.txt"}))
+                check(re.search(r'entry "Поиск" \[focused\] = "план"', search) is not None, "AT-SPI's text for the search field searches: %s" % (re.findall(r".*Поиск.*", search)[-1:],))
+                check("Nothing matches" in gone, "the search left «отчёт.txt» out")
+    finally:
+        d.close()
+    acts(out)
+    settings_wifi(out)
+    idle_cost(out)
+
+
+if os.environ.get(INNER) != "1":
+    for tool in ("dbus-run-session", "gdbus"):
+        if not shutil.which(tool):
+            raise SystemExit("%s is missing" % tool)
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-own-a11y-")
+    os.makedirs(out, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if k not in ("AT_SPI_BUS_ADDRESS", "DBUS_SESSION_BUS_ADDRESS")}
+    # A runtime folder of its own (short, for socket paths): the session's
+    # accessibility bus lives at $XDG_RUNTIME_DIR/at-spi/bus_0, and a second
+    # launcher there would take the user's socket away when it ends.
+    runtime = tempfile.mkdtemp(prefix="noa-", dir="/tmp")
+    env.update({INNER: "1", "GSETTINGS_BACKEND": "memory", "XDG_RUNTIME_DIR": runtime})
+    try:
+        code = subprocess.run(["dbus-run-session", "--", sys.executable, os.path.abspath(__file__), out, *sys.argv[2:]], env=env).returncode
+    finally:
+        shutil.rmtree(runtime, ignore_errors=True)
+    sys.exit(code)
+
+OUT = sys.argv[1]
+if sys.argv[2:] == ["bus-restart"]:
+    bus_restart(OUT)
+else:
+    main(OUT)
+    bus_restart(OUT)
+print("answers in %s" % os.path.join(OUT, "answers.txt"))
+if failures:
+    print("%d failed" % len(failures))
+    sys.exit(1)
+print("all passed")

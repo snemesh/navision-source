@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the layout inside NovaOS's own app windows at the sizes tiles give
+them, at monitor scales 1, 1.5 and 2, in the light and the dark theme,
+against a headless NovaOS of its own per scale.
+
+Each app on `nova-app` — Files, the file chooser (Files `--pick`, open and
+save), Editor, Помощник (with `fake_agentd`), Disks (over the fake disks,
+`NOVA_DISKS_FAKE=instant`), Разметка, Settings and «Программы» — is opened
+alone and placed with `nova-ctl move` at each size of SIZES: widths 380,
+480, 640 and 900 px and the work area's at its full height, heights 300
+and 500 at 900 px wide, and the smallest tile 380×300. At each one:
+
+- the frame: `nova-ctl screenshot --region` over the body (with what
+  shows through its glass);
+- the layout: what nova-app's probe wrote (`NOVA_LAYOUT_PROBE`,
+  `crates/nova-app/src/client/probe.rs`: body size, scale, theme, the
+  declared min_size, every text with its measured box and clip, the
+  controls as assistive clients get them);
+- the accessibility tree: nova-mcp's `ui_tree` (AT-SPI, desktop px).
+
+Findings (`scripts/layout_audit.py`): a control or an AT-SPI element out of
+the window, two controls overlapping, text cut by the window's edge
+without «…», text wider than its control, two lines of text on each other,
+empty or zero boxes and unnamed buttons, a body smaller than the app's
+min_size or no min_size at all. Findings known and not fixed yet are in
+KNOWN with the reason; the rest fail the check. The gallery is
+OUT/index.html (`scripts/layout_gallery.py`): every frame by app, size,
+scale and theme, findings outlined and drawn over the frame.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-mcp -p nova-files-app -p nova-editor-app \\
+        -p nova-brain-app -p nova-disks-app -p nova-shot-app -p nova-settings-app -p nova-programs-app --bins --examples
+    scripts/check-app-layouts [OUT_DIR] [--apps files,editor,...] [--scales 1,1.5,2] [--themes light,dark]
+    scripts/check-app-layouts [OUT_DIR] --again    # judge the frames in OUT_DIR anew, no NovaOS
+
+OUT_DIR defaults to /srv/scratch/claude-tmp/app-layouts. Runs in a session bus
+of its own (dbus-run-session), as check-own-a11y: the accessibility it
+turns on never reaches the user's session. Needs a GPU render node,
+dbus-run-session and at-spi2-core.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, ROOT, Desk, Mcp, need, own_session_bus, wait_for  # noqa: E402
+import layout_audit as audit  # noqa: E402
+import layout_gallery  # noqa: E402
+
+BIN = lambda name: os.environ.get("NOVA_" + name.upper().replace("-", "_")) or os.path.join(RELEASE, name)
+MCP = os.path.join(RELEASE, "nova-mcp")
+
+# The frame sizes of the sweep, logical px; None: the work area's. The
+# widths are the columns a 1920 px work area splits into (5, 4, 3, 2
+# columns and one); the heights are rows of a grid or master layout.
+SIZES = [(380, None), (480, None), (640, None), (900, None), (None, None), (900, 300), (900, 500), (380, 300)]
+SCALES = [1.0, 1.5, 2.0]
+THEMES = ["light", "dark"]
+DESK = (1920, 1080)
+# The desks' settings: light theme to start with, no star dust, and no
+# motion. fake_agentd (Помощник's service here) keeps sessions waiting for
+# an answer, and while an agent works or waits the top bar's ring turns
+# (`nova-comp/src/agent/service/mod.rs`, `agents_tick`): every step is a scene
+# change, so each `nova-ctl settle` ran out its 10 s and the sweep took
+# about 3 minutes an app from Помощник on (it looked hung). With «Меньше
+# движения» the ring stands still and nothing else here needs motion: the
+# frames are taken once the window holds its size.
+LOOK = {"theme": "light", "dust": False, "motion": False}
+
+# Known findings not fixed here, by app ("*": any) and a regex on the
+# finding's sig, with why and whose they are. A known finding is shown in
+# the gallery in orange and does not fail the check.
+KNOWN = []
+# A body smaller than the app's min_size was the compositor's doing until it
+# kept xdg_toplevel.set_min_size (sn/layout-fixes): `nova-ctl move` now
+# stops at the client's minimum, and a tile with no room for it floats over
+# the others at its minimum. A frame below min_size fails like any other.
+
+
+def known(app, f, below):
+    for a, pattern, why in KNOWN:
+        if a in (app, "*") and re.search(pattern, f["sig"]):
+            return why
+    return None
+
+
+def fixtures(out):
+    """A folder with long names for Files and the picker, a file for the
+    Editor, a picture for Разметка."""
+    d = os.path.join(out, "fixture", "Документы с очень длинным названием папки")
+    os.makedirs(os.path.join(d, "Проекты"), exist_ok=True)
+    os.makedirs(os.path.join(d, "Фотографии из отпуска на море 2026"), exist_ok=True)
+    for name in ("отчёт.txt", "план работ на третий квартал с подробной разбивкой по неделям.md", "снимок экрана 2026-10-27 в 11.20.31.png", "a.rs"):
+        with open(os.path.join(d, name), "w") as f:
+            f.write("x\n")
+    text = os.path.join(out, "fixture", "пример.rs")
+    shutil.copy(os.path.join(ROOT, "crates", "nova-app", "src", "lib.rs"), text)
+    return d, text
+
+
+class App:
+    """One app of the sweep: how it starts on a desk."""
+
+    def __init__(self, key, title, app_id, binary, argv=(), env=None, stdin=None, ignore=()):
+        self.key, self.title, self.app_id, self.binary = key, title, app_id, binary
+        self.argv, self.env, self.stdin, self.ignore = list(argv), env or {}, stdin, ignore
+        self.brain = None
+
+    def start(self, d, probe):
+        env = dict(self.env, NOVA_LAYOUT_PROBE=probe)
+        if self.key == "brain":
+            from brain_desk import Brain
+            if self.brain is None or self.brain.desk is not d:
+                self.brain = Brain(d)
+            log = open(os.path.join(d.out, "nova-brain.log"), "a")
+            p = subprocess.Popen([self.binary, "--session", "4"], env=dict(d.env, **env), stdout=log, stderr=log)
+        else:
+            log = open(os.path.join(d.out, self.key + ".log"), "a")
+            p = subprocess.Popen([self.binary, *self.argv], env=dict(d.env, **env), stdout=subprocess.DEVNULL if self.stdin else log,
+                                 stderr=log, stdin=subprocess.PIPE if self.stdin else None, text=True)
+            if self.stdin:
+                p.stdin.write(json.dumps(self.stdin, ensure_ascii=False) + "\n")
+                p.stdin.flush()
+        d.procs.append(p)
+        return p
+
+
+def apps(folder, text, picture):
+    files = BIN("nova-files")
+    return [
+        App("files", "Файлы", "nova-files", files, ["--view", "list", "--folder", folder]),
+        App("picker-open", "Окно выбора: открыть", "nova-files", files, ["--pick"],
+            stdin={"mode": "open", "title": "Открыть файл", "folder": folder, "multiple": True,
+                   "filters": [{"name": "Картинки", "globs": ["*.png", "*.jpg"]}, {"name": "Все файлы", "globs": ["*"]}]}),
+        App("picker-save", "Окно выбора: сохранить", "nova-files", files, ["--pick"],
+            stdin={"mode": "save", "title": "Сохранить как", "folder": folder, "name": "Очень длинное имя отчёта за третий квартал.pdf"}),
+        App("editor", "Редактор", "nova-editor", BIN("nova-editor"), [text]),
+        App("brain", "Помощник", "nova-brain", BIN("nova-brain")),
+        App("disks", "Диски", "nova-disks", BIN("nova-disks"), env={"NOVA_DISKS_FAKE": "instant"}),
+        App("shot", "Разметка", "nova-shot", BIN("nova-shot"), [picture]),
+        App("settings", "Настройки", "nova-settings", BIN("nova-settings")),
+        App("programs", "Программы", "nova-programs", BIN("nova-programs")),
+    ]
+
+
+def read_probe(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def stable_window(d, wid):
+    """The window once its frame holds still for two looks."""
+    last = [None]
+
+    def look():
+        w = d.window(lambda x: x["id"] == wid)
+        f = w and (w["frame"]["w"], w["frame"]["h"], w["surface"]["w"], w["surface"]["h"])
+        same = f is not None and f == last[0]
+        last[0] = f
+        return w if same else None
+    return wait_for(look, alive=d.alive)
+
+
+def drawn_at(d, wid, probe, theme=None):
+    """The probe once it shows the window's surface size (and `theme`)."""
+    def look():
+        w = d.window(lambda x: x["id"] == wid)
+        p = read_probe(probe)
+        if not w or not p:
+            return None
+        s = w["surface"]
+        if abs(p["size"][0] - s["w"]) > 1 or abs(p["size"][1] - s["h"]) > 1 or (theme and p["mode"] != theme):
+            return None
+        return p
+    return wait_for(look, alive=d.alive)
+
+
+def sweep_app(d, mcp, app, scale, themes, work, out):
+    """Every size and theme of `app` on desk `d`: the frame, the probe and
+    the tree of each in `out/<app>/`. Returns how many were taken and what
+    failed."""
+    shots = 0
+    probe = os.path.join(d.out, "probe-%s.json" % app.key)
+    if os.path.exists(probe):
+        os.unlink(probe)
+    p = app.start(d, probe)
+    w = d.wait_window(lambda x: x.get("app_id") == app.app_id, alive=lambda: d.alive() and p.poll() is None)
+    if w is None:
+        print("  FAIL  %s: the window did not open at ×%g (see %s)" % (app.title, scale, d.out))
+        return shots, ["%s: окно не открылось при ×%g" % (app.title, scale)]
+    d.settle()
+    wid = w["id"]
+    for theme in themes:
+        d.ctl("theme", theme)
+        if not drawn_at(d, wid, probe, theme):
+            print("  FAIL  %s: no frame in the %s theme" % (app.title, theme))
+            continue
+        for asked in SIZES:
+            fw = asked[0] or work["w"]
+            fh = asked[1] or work["h"]
+            label = "%s×%s" % (asked[0] or "вся", asked[1] or "вся")
+            d.ctl("move", wid, work["x"], work["y"], fw, fh)
+            win = stable_window(d, wid)
+            pr = win and drawn_at(d, wid, probe, theme)
+            if pr is None or p.poll() is not None:
+                print("  FAIL  %s %s ×%g %s: no frame (alive %s)" % (app.title, label, scale, theme, p.poll() is None))
+                continue
+            d.settle()
+            win, pr = d.window(lambda x: x["id"] == wid), read_probe(probe)
+            name = "%s/%s-s%g-%s" % (app.key, label.replace("×", "x"), scale, theme)
+            os.makedirs(os.path.join(out, app.key), exist_ok=True)
+            # The screen where the body is, not the window alone: a body of
+            # glass (Разметка's) shows what is under it, as the user sees it.
+            sf = win["surface"]
+            d.ctl("screenshot", os.path.join(out, name + ".png"), "--region", "%g,%g,%g,%g" % (sf["x"], sf["y"], sf["w"], sf["h"]))
+            with open(os.path.join(out, name + ".probe.json"), "w") as f:
+                json.dump(pr, f, ensure_ascii=False)
+            tree = mcp.call("ui_tree", window_id=wid) if mcp else None
+            with open(os.path.join(out, name + ".tree.txt"), "w") as f:
+                f.write(tree or "(ui_tree did not answer)\n")
+            got = (win["frame"]["w"], win["frame"]["h"])
+            if abs(got[0] - fw) > 1 or abs(got[1] - fh) > 1:
+                print("  info  %s %s ×%g: asked %g×%g, the compositor gave %g×%g" % (app.title, label, scale, fw, fh, *got))
+            shots += 1
+    p.terminate()
+    try:
+        p.wait(timeout=5)  # SIGTERM was sent; a window that ignores it is killed
+    except subprocess.TimeoutExpired:
+        p.kill()
+    d.procs.remove(p)
+    return shots, []
+
+
+# A frame's files: `<app>/<W>x<H>-s<scale>-<theme>.{png,probe.json,tree.txt}`.
+SHOT = re.compile(r"^(?P<size>[^-]+)-s(?P<scale>[\d.]+)-(?P<theme>light|dark)\.probe\.json$")
+# The window's place in the tree's first line: «content at X,Y W×H».
+CONTENT = re.compile(r"content at (-?[\d.]+),(-?[\d.]+) ([\d.]+)×([\d.]+)")
+
+
+def analyse(out, sweep):
+    """The findings of every frame in `out`, from its files only (no NovaOS
+    needed: `--again` judges a sweep anew after KNOWN or the rules change)."""
+    from brain_desk import parse_tree
+    shots = []
+    order = {s: i for i, s in enumerate("%s×%s" % (w or "вся", h or "вся") for w, h in SIZES)}
+    for app in sweep:
+        folder = os.path.join(out, app.key)
+        if not os.path.isdir(folder):
+            continue
+        mine = []
+        for f in os.listdir(folder):
+            m = SHOT.match(f)
+            if not m:
+                continue
+            base = os.path.join(app.key, f[: -len(".probe.json")])
+            pr = read_probe(os.path.join(out, base + ".probe.json"))
+            if pr is None:
+                continue
+            label, scale, theme = m.group("size").replace("x", "×"), float(m.group("scale")), m.group("theme")
+            found = audit.probe_findings(pr, app.ignore)
+            try:
+                with open(os.path.join(out, base + ".tree.txt")) as t:
+                    tree = t.read()
+            except OSError:
+                tree = ""
+            c = CONTENT.search(tree)
+            if c:
+                surface = dict(zip("xywh", map(float, c.groups())))
+                found += audit.atspi_findings(parse_tree(tree), surface)
+            mw, mh = pr["min_size"]
+            below = pr["size"][0] < mw - 0.5 or pr["size"][1] < mh - 0.5
+            for f in found:
+                f["known"] = known(app.key, f, below)
+            mine.append({"app": app.key, "title": "%s · %s (тело %g×%g) · ×%g · %s" % (app.title, label, pr["size"][0], pr["size"][1], scale, theme),
+                         "size": label, "scale": scale, "theme": theme, "png": base + ".png", "body": pr["size"], "below_min": below, "findings": found})
+        mine.sort(key=lambda s: (order.get(s["size"], 99), s["scale"], s["theme"] != "light"))
+        shots += mine
+    return shots
+
+
+def option(name, default):
+    if name in sys.argv:
+        i = sys.argv.index(name)
+        value = sys.argv[i + 1]
+        del sys.argv[i:i + 2]
+        return value.split(",")
+    return default
+
+
+def main():
+    again = "--again" in sys.argv
+    if again:
+        sys.argv.remove("--again")
+    else:
+        own_session_bus()
+    only = option("--apps", None)
+    scales = [float(s) for s in option("--scales", [str(s) for s in SCALES])]
+    themes = option("--themes", THEMES)
+    out = sys.argv[1] if len(sys.argv) > 1 else "/srv/scratch/claude-tmp/app-layouts"
+    os.makedirs(out, exist_ok=True)
+    # The desks' homes go beside the output, not to /tmp (a tmpfs with a quota).
+    tempfile.tempdir = os.path.join(out, ".tmp")
+    os.makedirs(tempfile.tempdir, exist_ok=True)
+    folder, text = fixtures(out)
+    picture = os.path.join(out, "fixture", "picture.png")
+    sweep = [a for a in apps(folder, text, picture) if not only or a.key in only]
+    failures = []
+    for i, scale in enumerate([] if again else scales):
+        print("scale ×%g" % scale, flush=True)
+        with Desk("al%ds%d" % (os.getpid(), i), os.path.join(out, "desk-%g" % scale), size=DESK, scale=scale,
+                  settings=LOOK) as d:
+            work = d.ctl_json("outputs")[0]["work_area"]
+            if not os.path.exists(picture):
+                d.shot("picture")
+                shutil.copy(os.path.join(d.out, "picture.png"), picture)
+            need(MCP, "nova-mcp")
+            mcp = Mcp(d, MCP)
+            try:
+                for app in sweep:
+                    need(app.binary, app.title)
+                    taken, failed = sweep_app(d, mcp, app, scale, themes, work, out)
+                    failures += failed
+                    print("  %-24s %2d frames" % (app.title, taken), flush=True)
+            finally:
+                mcp.close()
+    shots = analyse(out, sweep)
+    titles = [(a.key, a.title) for a in sweep]
+    page = layout_gallery.write(out, shots, audit.KINDS, titles)
+    report(shots, titles, failures)
+    print("gallery: " + page)
+    bad = failures or any(not f["known"] for s in shots for f in s["findings"])
+    print("FAILED" if bad else "all passed")
+    sys.exit(1 if bad else 0)
+
+
+def report(shots, titles, failures):
+    """Findings grouped by app and flaw, with where they show."""
+    for key, title in titles:
+        seen = {}
+        for s in shots:
+            if s["app"] != key:
+                continue
+            for f in s["findings"]:
+                # Known where the frame is below min_size, new where it is not.
+                seen.setdefault((f["sig"], bool(f["known"])), (f, []))[1].append("%s ×%g %s" % (s["size"], s["scale"], s["theme"]))
+        if not seen:
+            continue
+        print("\n%s" % title)
+        for f, where in seen.values():
+            print("  %s %s: %s\n        %d: %s" % ("known" if f["known"] else "FAIL ", audit.KINDS.get(f["kind"], f["kind"]), f["what"], len(where), ", ".join(where[:8]) + (" …" if len(where) > 8 else "")))
+    for f in failures:
+        print("FAIL  " + f)
+
+
+if __name__ == "__main__":
+    main()

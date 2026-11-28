@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""How fast another program's window comes to a Remote Navision client over
+a slow path, on a server with no GPU: a headless `nova-comp --backend
+remote`, `nova-remoted` started by `nova-remote attach`, a test window
+(`remote_window`) that scrolls on its frame callbacks, and a client with no
+window (`remote_probe`) that comes through `scripts/udp-delay` (RTT/2 each
+way; no rights to `tc` needed). Cases: straight, 15 ms and 40 ms each way
+(RTT 30 and 80).
+
+For each case it prints the probe's `METRIC fps=… inflight=… bytes=…
+jitter=… past_reach=…` lines (the first seconds left out) and checks that
+the window comes at least MIN_FPS frames a second (the criterion of
+04-backlog: ≥ 50 at RTT 80). Only here, by hand or on the bench server: CI
+checks the logic of the pace (pace.rs's tests), not a network.
+
+First, alone on the machine (before the session starts), the acceptance
+test of a video region, which runs in real time and so is `#[ignore]`d
+(nova-remoted's `synthetic_720p30_through_the_path`, T62): a noisy 720p
+film at 30 frames a second holds at least 25 frames a second as JPEG. It
+is built and run by `cargo test --release` here; its `METRIC
+remote_video_720p30 …` line is printed with the summary. PACE_VIDEO=0
+leaves it out.
+
+    cargo build --release -p nova-comp -p nova-remoted --bins --example remote_window --example remote_probe
+    scripts/check-remote-pace [OUT_DIR]
+
+PACE_MIN_FPS (50) and PACE_SECONDS (8, per case) change the defaults.
+Logs stay in OUT_DIR (a temporary directory by default). The binaries come
+from $CARGO_TARGET_DIR (else target/).
+"""
+
+import json
+import os
+import shutil
+import signal
+import socket as net
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+REMOTE = os.path.join(TARGET, "release", "nova-remote")
+REMOTED = os.path.join(TARGET, "release", "nova-remoted")
+WINDOW = os.path.join(TARGET, "release", "examples", "remote_window")
+PROBE = os.path.join(TARGET, "release", "examples", "remote_probe")
+DELAY = os.path.join(ROOT, "scripts", "udp-delay")
+SKIP = 77
+START_S = 60
+STEP_S = 15
+# The first METRIC lines of a case are the connection's start (a whole
+# frame, the pace finding its way): left out.
+WARMUP_S = 2.0
+SECONDS = float(os.environ.get("PACE_SECONDS", "8"))
+MIN_FPS = float(os.environ.get("PACE_MIN_FPS", "50"))
+# The video region's acceptance test (T62): its path in nova-remoted, and
+# how long its release build and run may take (the build from nothing is
+# minutes on the bench server).
+VIDEO_TEST = "surfaces::video_region::synthetic_720p30_through_the_path"
+VIDEO_S = 1800
+# Round trips added, in ms: RTT/2 each way.
+CASES = [0, 30, 80]
+WINDOW_SIZE = (640, 400)
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what, flush=True)
+    if not ok:
+        failures.append(what)
+    return ok
+
+
+def wait_for(cond, limit=STEP_S):
+    end = time.monotonic() + limit
+    while time.monotonic() < end:
+        got = cond()
+        if got:
+            return got
+        time.sleep(0.05)
+    return None
+
+
+def lines(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def count(path, prefix):
+    return sum(1 for l in lines(path) if l.startswith(prefix))
+
+
+def metric(line):
+    """The numbers of a `METRIC k=v …` line."""
+    out = {}
+    for word in line.split()[1:]:
+        key, _, value = word.partition("=")
+        try:
+            out[key] = float(value)
+        except ValueError:
+            print("  note  not a number in %r: %s" % (line, word), flush=True)
+    return out
+
+
+def free_port():
+    with net.socket(net.AF_INET, net.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def stop(proc):
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=STEP_S)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def processes_of(runtime, name):
+    """Pids of `name` whose XDG_RUNTIME_DIR is `runtime` (the daemon runs in
+    a session of its own); none of anyone else's."""
+    pids = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open("/proc/%s/comm" % pid) as f:
+                if f.read().strip() != name:
+                    continue
+            with open("/proc/%s/environ" % pid, "rb") as f:
+                if ("XDG_RUNTIME_DIR=%s" % runtime).encode() in f.read().split(b"\0"):
+                    pids.append(int(pid))
+        except OSError:
+            pass
+    return pids
+
+
+def case(rtt, out, client_env):
+    """One client through a path of `rtt` ms more; its METRIC lines."""
+    print("RTT +%d ms (%g ms each way)" % (rtt, rtt / 2), flush=True)
+    attach = subprocess.run([REMOTE, "attach"], env=client_env, capture_output=True, text=True, timeout=START_S)
+    try:
+        ticket = json.loads(attach.stdout)
+    except ValueError:
+        ticket = {}
+    if not check(attach.returncode == 0 and "port" in ticket, "nova-remote attach: %r %r" % (attach.stdout.strip(), attach.stderr.strip())):
+        return []
+    relay = None
+    if rtt:
+        port = free_port()
+        relay = subprocess.Popen([sys.executable, DELAY, str(port), "127.0.0.1", str(ticket["port"]), str(rtt)],
+                                 stderr=open(os.path.join(out, "udp-delay-%d.log" % rtt), "w"))
+        ticket["port"] = port
+    log = os.path.join(out, "probe-%d.log" % rtt)
+    probe = subprocess.Popen([PROBE, "--attach", json.dumps(ticket), "--screen", "1280x800@1"], env=client_env,
+                             stdin=subprocess.PIPE, stdout=open(log, "w"), stderr=subprocess.STDOUT, text=True)
+    try:
+        if not check(wait_for(lambda: count(log, "welcome ") >= 1, START_S), "the client is welcomed"):
+            return []
+        if not check(wait_for(lambda: count(log, "update ") >= 1), "the window's pixels come"):
+            return []
+        time.sleep(SECONDS)
+        seen = lines(log)
+        probe.stdin.write("quit\n")
+        probe.stdin.flush()
+        probe.wait(timeout=STEP_S)
+    finally:
+        stop(probe)
+        if relay:
+            stop(relay)
+    # The probe says a line per event as it comes: the METRIC lines of the
+    # first WARMUP_S are the ones before as many seconds of lines.
+    metrics = [l for l in seen if l.startswith("METRIC ")]
+    skip = int(WARMUP_S)
+    kept = metrics[skip:] if len(metrics) > skip else metrics
+    for l in kept:
+        print("  " + l, flush=True)
+    return [metric(l) for l in kept]
+
+
+def video_region(out):
+    """The video region's acceptance test (VIDEO_TEST), run alone in real
+    time: its METRIC line, None when it did not print one."""
+    print("video region: %s (cargo test --release, real time)" % VIDEO_TEST, flush=True)
+    log = os.path.join(out, "video-720p30.log")
+    cmd = ["cargo", "test", "--release", "--locked", "-p", "nova-remoted", "--lib", VIDEO_TEST, "--", "--ignored", "--exact", "--nocapture"]
+    try:
+        done = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=VIDEO_S)
+    except FileNotFoundError as err:
+        check(False, "video region: cargo to build and run its test: %s" % err)
+        return None
+    except subprocess.TimeoutExpired:
+        check(False, "video region: its test built and ran within %d s" % VIDEO_S)
+        return None
+    with open(log, "w") as f:
+        f.write(done.stdout + done.stderr)
+    found = [l for l in done.stdout.splitlines() if l.startswith("METRIC remote_video_720p30")]
+    ran = "1 passed" in done.stdout
+    tail = (done.stderr.strip().splitlines() or [""])[-1]
+    check(done.returncode == 0 and ran and bool(found), "video region: a 720p film at 30 frames a second holds ≥ 25 as JPEG: %s"
+          % (found[-1] if found else "no METRIC line (exit %d: %s; log %s)" % (done.returncode, tail, log)))
+    return found[-1] if found else None
+
+
+def main():
+    missing = [p for p in (COMP, REMOTE, REMOTED, WINDOW, PROBE) if not os.path.exists(p)]
+    if missing:
+        print("SKIP: not built: %s (see the command in this script's help)" % ", ".join(missing))
+        return SKIP
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-remote-pace-")
+    os.makedirs(out, exist_ok=True)
+    video = video_region(out) if os.environ.get("PACE_VIDEO", "1") != "0" else None
+    # Short: a socket's path must fit in 108 bytes.
+    runtime = tempfile.mkdtemp(prefix="rmp-", dir="/tmp")
+    os.chmod(runtime, 0o700)
+    home = tempfile.mkdtemp(prefix="check-remote-pace-home-")
+    os.makedirs(os.path.join(home, "config", "nova"))
+    with open(os.path.join(home, "config", "nova", "settings.json"), "w") as f:
+        json.dump({"theme": "light", "motion": False}, f)
+    socket = "wayland-pace"
+    env = {k: v for k, v in os.environ.items() if k not in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY")}
+    env.update(
+        XDG_RUNTIME_DIR=runtime,
+        NOVA_WAYLAND_SOCKET=socket,
+        HOME=home,
+        XDG_CONFIG_HOME=os.path.join(home, "config"),
+        XDG_CACHE_HOME=os.path.join(home, "cache"),
+        XDG_STATE_HOME=os.path.join(home, "state"),
+        NOVA_ACCESS="0",
+    )
+    if not os.path.exists("/dev/dri/renderD128"):
+        env["NOVA_SOFTWARE_RENDER"] = "1"
+    client_env = dict(env, WAYLAND_DISPLAY=socket)
+    procs = []
+    summary = []
+    try:
+        comp_log = os.path.join(out, "nova-comp.log")
+        procs.append(subprocess.Popen([COMP, "--backend", "remote", "--size", "1280x800", "--scale", "1"],
+                                      env=env, stdout=open(comp_log, "w"), stderr=subprocess.STDOUT))
+        feed = os.path.join(runtime, "nova", "remote-%s.sock" % socket)
+        if not check(wait_for(lambda: os.path.exists(feed), START_S), "nova-comp --backend remote listens for nova-remoted"):
+            return 1
+        window_log = os.path.join(out, "window.log")
+        procs.append(subprocess.Popen([WINDOW, "--size", "%dx%d" % WINDOW_SIZE], env=client_env,
+                                      stdout=open(window_log, "w"), stderr=subprocess.STDOUT))
+        if not check(wait_for(lambda: count(window_log, "drew ") >= 1, START_S), "the window drew its first frame"):
+            return 1
+        for rtt in CASES:
+            got = case(rtt, out, client_env)
+            if not check(bool(got), "RTT +%d: METRIC lines came" % rtt):
+                continue
+            fps = statistics.median(m.get("fps", 0.0) for m in got)
+            jitter = statistics.median(m.get("jitter", 0.0) for m in got)
+            summary.append((rtt, fps, jitter))
+            check(fps >= MIN_FPS, "RTT +%d: the window comes at %.1f frames a second (want ≥ %g), jitter %.2f ms" % (rtt, fps, MIN_FPS, jitter))
+        check(procs[0].poll() is None, "nova-comp still runs")
+    finally:
+        for proc in reversed(procs):
+            stop(proc)
+        for pid in processes_of(runtime, "nova-remoted"):
+            os.kill(pid, signal.SIGTERM)
+        daemon_log = os.path.join(home, "state", "nova", "remote", "remoted.log")
+        if os.path.exists(daemon_log):
+            shutil.copy(daemon_log, os.path.join(out, "nova-remoted.log"))
+        shutil.rmtree(runtime, True)
+        shutil.rmtree(home, True)
+    for rtt, fps, jitter in summary:
+        print("METRIC remote_pace_rtt%d_fps=%.1f jitter=%.2f" % (rtt, fps, jitter))
+    if video:
+        print(video)
+    print("check-remote-pace: %s (logs in %s)" % ("FAIL: " + "; ".join(failures) if failures else "ok", out))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

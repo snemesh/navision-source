@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Whether Debian packages are installed: the one place NovaOS's scripts ask
+# dpkg (install-system, install-packages, install-gpu, bench-desktops).
+# dpkg-query prints a Status for every architecture a package is installed
+# in — libgbm1 of amd64 and of i386 where Steam is — so the answer is read a
+# line at a time: compared whole, «install ok installedinstall ok installed»
+# was «not installed», and install-system noted Mesa as its own (#2110).
+#
+#   deb-installed [--admindir DIR] NAME...
+#
+# Exits 0 when every NAME (a name or a dpkg-query pattern, `nvidia-driver-*`)
+# is installed in some architecture, 1 when one is not. --admindir reads
+# another dpkg database (install-gpu --dry-run on a made-up machine).
+set -eu
+
+admin=
+if [ "${1:-}" = --admindir ]; then
+    [ $# -ge 2 ] || { sed -n '11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+    admin="--admindir=$2"
+    shift 2
+fi
+[ $# -gt 0 ] || { sed -n '11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+for p; do
+    # shellcheck disable=SC2086 # no word when there is no --admindir
+    dpkg-query $admin -W -f='${Status}\n' "$p" 2>/dev/null | grep -qx 'install ok installed' || exit 1
+done

@@ -1,0 +1,34 @@
+[package]
+name = "nova-remote-protocol"
+description = "Remote Navision: the wire between a GPU-less NovaOS server and the client that draws its interface (handshake, input, the shell's scene, window pixels, framing)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3 = { version = "1", default-features = false, features = ["std"] }
+ciborium = "0.2"
+nova-anim = { workspace = true, features = ["serde"] }
+nova-core = { workspace = true, features = ["serde"] }
+nova-media = { path = "../nova-media" }
+nova-paint = { path = "../nova-paint", features = ["serde"] }
+nova-system = { path = "../nova-system" }
+nova-theme = { workspace = true, features = ["serde"] }
+nova-tray = { path = "../nova-tray" }
+serde.workspace = true
+serde_bytes = "0.11"
+serde_json.workspace = true
+thiserror.workspace = true
+
+# The print of the motion code (build.rs, `hello::MOTION`).
+[build-dependencies]
+blake3 = { version = "1", default-features = false, features = ["std"] }
+
+# The real shell scene in the tests, on Linux only: the Mac's CI tests the
+# wire without it (scene/tests.rs, `mod shell`).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nova-shell-ui.workspace = true
+zstd = "0.13"
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "nova-shell-ui"
+description = "NovaOS shell chrome (top bar, dock, window frames) as data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-words.workspace = true
+nova-anim.workspace = true
+nova-apps.workspace = true
+nova-core.workspace = true
+nova-edit.workspace = true
+nova-theme.workspace = true
+nova-paint.workspace = true
+nova-settings.workspace = true
+nova-ipc.workspace = true
+nova-media = { path = "../nova-media" }
+nova-system = { path = "../nova-system" }
+nova-tray = { path = "../nova-tray" }
+
+[lints]
+workspace = true

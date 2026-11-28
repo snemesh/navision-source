@@ -1,0 +1,7 @@
+# Files scripts/license-headers leaves out: a path or a glob (fnmatch) at the
+# start of a line, then `  # why`. Generated and foreign files it finds itself
+# (a marker in the first lines; another licence in the file); only what it
+# cannot tell goes here.
+vendor/*  # чужой код, собственный заголовок у каждого крейта (cargo vendor, bubblewrap…)
+target/*  # сборка, не исходник
+docs/design/settings-macos/v2/index.html  # собран docs/design/settings-macos/v2/build.py из page.html и pages.js: правится там

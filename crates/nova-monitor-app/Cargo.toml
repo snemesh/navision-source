@@ -1,0 +1,35 @@
+[package]
+name = "nova-monitor-app"
+description = "NovaOS's system monitor window («Мониторинг», nova-monitor): the machine at a glance and every process by program"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nova-monitor"
+path = "src/main.rs"
+
+[dependencies]
+nova-log.workspace = true
+nova-panic.workspace = true
+nova-words.workspace = true
+nova-anim.workspace = true
+nova-app = { path = "../nova-app" }
+nova-ipc.workspace = true
+nova-launch.workspace = true
+nova-monitor.workspace = true
+nova-paint.workspace = true
+nova-paths.workspace = true
+nova-theme.workspace = true
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+tiny-skia = "0.12"
+tracing.workspace = true
+
+[dev-dependencies]
+# The prints of its windows (`nova_app::prints`), for its tests only.
+nova-app = { path = "../nova-app", features = ["prints"] }
+
+[lints]
+workspace = true

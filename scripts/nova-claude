@@ -1,0 +1,71 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Launch the official desktop app in NovaOS's native Wayland session.
+#
+# Claude allows one running copy per profile folder, so a second launch from
+# another desktop would only hand over to the first window and quit. Desktop 1
+# keeps the usual profile (~/.config/Claude); desktop N gets ~/.config/Claude-N
+# with its own sign-in, so each desktop can use a different account. Project
+# folders and Code transcripts (~/.claude) are shared by all of them, and so is
+# the Code tab's session list unless Settings → Desktop → Claude «Общие
+# диалоги» is off (claude_shared_sessions in ~/.config/nova/settings.json).
+# The lists are compared on every launch (claude-share-sessions.py): a session
+# started on one desktop shows up on another the next time Claude starts there.
+#
+# The dock starts this through nova-launch, in a session of its own without a
+# controlling terminal; started by hand, it runs in its terminal's session.
+set -eu
+if ! command -v claude-desktop >/dev/null 2>&1; then
+    echo 'Install Claude Desktop first: sh scripts/install-claude-desktop' >&2
+    exit 1
+fi
+if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    echo 'Run this command inside NovaOS (or use nova-session --spawn with this script).' >&2
+    exit 1
+fi
+# The bus learns the display; the runtime folder only when it is a copy's own
+# bus (NOVA_DBUS_RUNTIME). The session's bus has its own runtime folder, and it
+# hands what it is sent on to the user's systemd (--systemd-activation): a
+# passing XDG_RUNTIME_DIR, a test's temporary one, became every user service's,
+# and nova-agentd's next start listened there, away from the session (#2141).
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    if [ -n "${NOVA_DBUS_RUNTIME:-}" ]; then
+        WAYLAND_DISPLAY="${NOVA_DBUS_DISPLAY:-$WAYLAND_DISPLAY}" XDG_RUNTIME_DIR="$NOVA_DBUS_RUNTIME" \
+            dbus-update-activation-environment WAYLAND_DISPLAY XDG_RUNTIME_DIR || true
+    else
+        WAYLAND_DISPLAY="${NOVA_DBUS_DISPLAY:-$WAYLAND_DISPLAY}" dbus-update-activation-environment WAYLAND_DISPLAY || true
+    fi
+fi
+
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+
+desktop="${NOVA_WORKSPACE:-1}"
+case "$desktop" in '' | *[!0-9]*) desktop=1 ;; esac
+profile="$config/Claude"
+if [ -n "${NOVA_AGENT_DESK:-}" ]; then
+    # «Стол агента»: a profile of its own, whatever the desktop. With the
+    # user's, the window would open on the user's desktop, and the check for
+    # a stale copy below would end the user's Claude (it runs on another
+    # display).
+    profile="$config/Claude-agent"
+    set -- --user-data-dir="$profile" "$@"
+elif [ "$desktop" -gt 1 ]; then
+    profile="$config/Claude-$desktop"
+    set -- --user-data-dir="$profile" "$@"
+fi
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Desktop apps can outlive NovaOS now. An old Electron process still owns its
+# profile but cannot reconnect to the new Wayland compositor; another launch
+# would hand the request to that invisible window. Retire only that stale main
+# process, keeping the profile, sign-in, CLI agents and other desktops intact.
+case "$WAYLAND_DISPLAY" in
+    /*) display="$WAYLAND_DISPLAY" ;;
+    *) display="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/$WAYLAND_DISPLAY" ;;
+esac
+python3 "$ROOT/scripts/claude-stale-instance.py" "$profile" "$display" "$(command -v claude-desktop)"
+# After the old window has saved its sessions on the way out.
+state="${XDG_STATE_HOME:-$HOME/.local/state}/nova/claude-sessions.json"
+python3 "$ROOT/scripts/claude-share-sessions.py" "$config" "$state" ||
+    echo 'nova-claude: could not compare the Code session lists of the desktops' >&2
+exec claude-desktop --ozone-platform=wayland --password-store=gnome-libsecret "$@"

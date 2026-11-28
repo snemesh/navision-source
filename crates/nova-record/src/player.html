@@ -1,0 +1,171 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: FSL-1.1-ALv2 -->
+<!-- Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com> -->
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+:root{--bg:#0f1117;--panel:#181b24;--line:#2a2f3d;--text:#e8eaf0;--dim:#8a90a2;--accent:#7c6cf6;--note:#f5a524;--bug:#ef4444;--good:#22c55e;--action:#5b6275}
+@media (prefers-color-scheme: light){:root{--bg:#f4f5f8;--panel:#fff;--line:#dfe2ea;--text:#1b1e27;--dim:#6b7183;--action:#a7adbd}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Ubuntu,sans-serif}
+main{max-width:1320px;margin:0 auto;padding:16px}
+h1{font-size:18px;font-weight:600;margin:0 0 12px}
+.stage{background:#000;border-radius:12px;overflow:hidden;display:flex;justify-content:center}
+canvas{max-width:100%;height:auto;display:block}
+.bar{display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap}
+button,select{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 12px;font:inherit;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff;min-width:100px}
+.time{font-variant-numeric:tabular-nums;color:var(--dim);min-width:130px}
+.track{position:relative;flex:1 1 300px;height:38px}
+.track input{position:absolute;left:0;right:0;top:18px;width:100%;margin:0;accent-color:var(--accent)}
+.marks{position:absolute;left:8px;right:8px;top:0;height:14px}
+.mark{position:absolute;top:0;width:3px;height:14px;border-radius:2px;transform:translateX(-1px);cursor:pointer;background:var(--note)}
+.mark.step{background:var(--accent);width:4px}
+.mark.action{background:var(--action);height:7px;top:7px;width:2px}
+.mark.bug,.mark.misclick{background:var(--bug)}
+.mark.good{background:var(--good)}
+label{color:var(--dim);display:flex;gap:6px;align-items:center}
+.hint{color:var(--dim);font-size:12px;margin-top:8px}
+ol{list-style:none;padding:0;margin:16px 0 0;border-top:1px solid var(--line)}
+li{display:flex;gap:12px;padding:8px 6px;border-bottom:1px solid var(--line);cursor:pointer}
+li:hover,li.now{background:var(--panel)}
+li .at{color:var(--dim);font-variant-numeric:tabular-nums;min-width:60px}
+li .kind{min-width:96px;color:var(--note)}
+li.step .kind{color:var(--accent);font-weight:600}
+li.bug .kind,li.misclick .kind{color:var(--bug)}
+li.good .kind{color:var(--good)}
+</style>
+</head>
+<body>
+<main>
+<h1 id="title"></h1>
+<div class="stage"><canvas id="screen" width="1" height="1"></canvas></div>
+<div class="bar">
+  <button id="play" class="primary">▶ Пуск</button>
+  <span class="time" id="time"></span>
+  <div class="track"><div class="marks" id="marks"></div><input id="seek" type="range" min="0" max="0" step="0.1" value="0" aria-label="Время"></div>
+  <select id="speed" aria-label="Скорость"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option><option value="0.5">0,5×</option></select>
+  <label><input type="checkbox" id="skip" checked> Пропускать паузы</label>
+</div>
+<div class="hint">Пробел — пуск и пауза, ← → — кадр назад и вперёд, [ ] — предыдущая и следующая отметка. Ссылка <code>player.html#t=12.3</code> открывает запись на 12,3 с.</div>
+<ol id="list"></ol>
+</main>
+<script type="application/json" id="rec">__DATA__</script>
+<script>
+(() => {
+  const R = JSON.parse(document.getElementById('rec').textContent);
+  const F = R.frames.map(f => ({ t: f[0], file: f[1], x: f[2], y: f[3], w: f[4], h: f[5], key: !!f[6] }));
+  const M = R.markers.slice().sort((a, b) => a.t - b.t);
+  const end = Math.max(R.end, F.length ? F[F.length - 1].t : 0);
+  const $ = id => document.getElementById(id);
+  const cv = $('screen'), cx = cv.getContext('2d');
+  cv.width = R.w || 1; cv.height = R.h || 1;
+  $('title').textContent = R.title;
+  // The key frame each frame is drawn from.
+  const keyOf = []; let k = 0;
+  F.forEach((f, i) => { if (f.key) k = i; keyOf.push(k); });
+
+  const imgs = new Map();
+  function load(i) {
+    let p = imgs.get(i);
+    if (!p) {
+      p = new Promise(done => { const im = new Image(); im.onload = () => done(im); im.onerror = () => done(null); im.src = R.base + F[i].file; });
+      imgs.set(i, p);
+      if (imgs.size > 400) imgs.delete(imgs.keys().next().value);
+    }
+    return p;
+  }
+  function indexAt(ms) {
+    let lo = 0, hi = F.length - 1, at = -1;
+    while (lo <= hi) { const m = (lo + hi) >> 1; if (F[m].t <= ms) { at = m; lo = m + 1; } else hi = m - 1; }
+    return at;
+  }
+
+  // Draws frame `want` on the canvas: from its key frame, or on from the one shown.
+  let shown = -1, want = -1, busy = false;
+  async function draw() {
+    if (busy) return;
+    busy = true;
+    while (want !== shown) {
+      const target = want;
+      if (target < 0) { cx.clearRect(0, 0, cv.width, cv.height); shown = -1; continue; }
+      const from = shown >= keyOf[target] && shown < target ? shown + 1 : keyOf[target];
+      const idx = []; for (let i = from; i <= target; i++) idx.push(i);
+      const pics = await Promise.all(idx.map(load));
+      idx.forEach((i, j) => {
+        const f = F[i];
+        if (f.key && (cv.width !== f.w || cv.height !== f.h)) { cv.width = f.w; cv.height = f.h; }
+        if (pics[j]) cx.drawImage(pics[j], f.x, f.y);
+      });
+      shown = target;
+    }
+    busy = false;
+  }
+
+  const clock = ms => { const s = ms / 1000, m = Math.floor(s / 60); return m + ':' + (s - m * 60).toFixed(1).padStart(4, '0'); };
+  let T = 0, playing = false, last = 0, frameSince = 0, lastIndex = -1;
+  const seek = $('seek'); seek.max = (end / 1000).toFixed(1);
+  function setT(ms) {
+    T = Math.max(0, Math.min(end, ms));
+    want = indexAt(T);
+    if (want !== lastIndex) { lastIndex = want; frameSince = performance.now(); }
+    draw();
+    seek.value = (T / 1000).toFixed(1);
+    $('time').textContent = clock(T) + ' / ' + clock(end);
+    let cur = -1; M.forEach((m, i) => { if (m.kind !== 'action' && m.t <= T) cur = i; });
+    document.querySelectorAll('#list li').forEach(li => li.classList.toggle('now', +li.dataset.i === cur));
+  }
+  function tick(now) {
+    if (!playing) return;
+    let next = T + (now - last) * +$('speed').value;
+    last = now;
+    // A long pause between frames is skipped once the frame has been seen a moment.
+    const i = indexAt(T), n = F[i + 1], gapTo = n ? n.t : end;
+    if ($('skip').checked && gapTo - T > 1500 && now - frameSince > 700) next = Math.max(next, gapTo - 300);
+    for (let j = i + 1; j < Math.min(F.length, i + 8); j++) load(j);
+    if (next >= end) { setT(end); pause(); return; }
+    setT(next);
+    requestAnimationFrame(tick);
+  }
+  function play() { if (T >= end) setT(0); playing = true; last = performance.now(); frameSince = last; $('play').textContent = '❚❚ Пауза'; requestAnimationFrame(tick); }
+  function pause() { playing = false; $('play').textContent = '▶ Пуск'; history.replaceState(null, '', '#t=' + (T / 1000).toFixed(1)); }
+  $('play').onclick = () => playing ? pause() : play();
+  seek.oninput = () => setT(seek.value * 1000);
+
+  const kinds = { step: 'Шаг', action: 'Действие', hesitation: 'Заминка', misclick: 'Промах', confusing: 'Непонятно', bug: 'Ошибка', slow: 'Медленно', good: 'Удачно', info: 'Заметка' };
+  M.forEach((m, i) => {
+    const mark = document.createElement('div');
+    mark.className = 'mark ' + m.kind;
+    mark.style.left = (end ? m.t / end * 100 : 0) + '%';
+    mark.title = clock(m.t) + ' · ' + (kinds[m.kind] || m.kind) + ': ' + m.label;
+    mark.onclick = () => setT(m.t);
+    $('marks').appendChild(mark);
+    if (m.kind === 'action') return;
+    const li = document.createElement('li');
+    li.className = m.kind; li.dataset.i = i;
+    const parts = [['at', clock(m.t)], ['kind', kinds[m.kind] || m.kind], ['label', m.label]];
+    parts.forEach(([c, text]) => { const s = document.createElement('span'); s.className = c; s.textContent = text; li.appendChild(s); });
+    li.onclick = () => { pause(); setT(m.t); };
+    $('list').appendChild(li);
+  });
+
+  document.addEventListener('keydown', e => {
+    if (e.target.tagName === 'SELECT') return;
+    const i = indexAt(T);
+    if (e.key === ' ') { e.preventDefault(); playing ? pause() : play(); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); pause(); setT(i > 0 ? F[i - 1].t : 0); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); pause(); if (F[i + 1]) setT(F[i + 1].t); }
+    else if (e.key === '[') { const m = M.filter(m => m.kind !== 'action' && m.t < T - 50).pop(); setT(m ? m.t : 0); }
+    else if (e.key === ']') { const m = M.find(m => m.kind !== 'action' && m.t > T + 50); if (m) setT(m.t); }
+  });
+  const fromHash = () => { const m = /t=([0-9.]+)/.exec(location.hash); if (m) setT(parseFloat(m[1]) * 1000); };
+  window.addEventListener('hashchange', fromHash);
+  setT(0);
+  fromHash();
+})();
+</script>
+</body>
+</html>

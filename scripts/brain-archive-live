@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Live check, on the installed NovaOS, of the archive and its way back
+(the System Brain review, §27): #1119 — a chat brought back from the
+archive while the archive's tidy command still runs keeps its worktree, its
+uncommitted work and its branch; and the cascade — archiving a project's
+dispatcher takes its task and the task's subtask along, and «Вернуть» brings
+all three back; and (#1203) a tree where something works goes to the
+archive only when the user says so.
+
+It talks to the user's running nova-agentd (the point is the installed
+build): a throwaway git repository ~/projects/s230-live and a project
+«s230-live» on it (tidy command `sleep 40`), sessions made for the check and
+archived again at the end. Only the subtask says anything (one word, on
+haiku); nothing else starts an agent.
+
+usage: scripts/brain-archive-live [NOVA_CTL]   (default: the installed one)
+Prints RESULT lines and a JSON summary; exit code 1 when a check failed."""
+import json, os, socket, subprocess, sys, time
+
+SOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"), "nova", "agent.sock")
+REPO = os.path.expanduser("~/projects/s230-live")
+CTL = sys.argv[1] if len(sys.argv) > 1 else "/usr/lib/novaos/current/target/release/nova-ctl"
+
+def ask(req, want=None, wait=30):
+    s = socket.socket(socket.AF_UNIX); s.connect(SOCK); s.settimeout(wait)
+    s.sendall((json.dumps(req) + "\n").encode())
+    buf = b""
+    while True:
+        chunk = s.recv(1 << 20)
+        if not chunk: break
+        buf += chunk
+        for line in buf.split(b"\n")[:-1]:
+            m = json.loads(line)
+            if want is None or m.get("kind") in want or m.get("kind") == "error":
+                s.close(); return m
+        buf = buf.split(b"\n")[-1]
+    return None
+
+def git(*a, cwd=REPO): return subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True)
+
+def create(parent=None):
+    req = {"op": "create", "provider": "claude", "cwd": REPO, "model": None, "autonomy": "ask"}
+    if parent: req["parent"] = parent
+    m = ask(req, {"created"}); assert m["kind"] == "created", m; return m["id"]
+
+def listed(): return {s["id"] for s in ask({"op": "list"}, {"sessions"})["sessions"]}
+
+def setup():
+    if not os.path.isdir(os.path.join(REPO, ".git")):
+        os.makedirs(REPO, exist_ok=True)
+        git("init", "-q", "-b", "main"); open(os.path.join(REPO, "README"), "w").write("s230 live\n")
+        git("add", "."); git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "start")
+    out = subprocess.run([CTL, "project", "list"], capture_output=True, text=True).stdout
+    if "s230-live" not in out:
+        subprocess.run([CTL, "project", "create", "s230-live", "--folder", REPO, "--on-archive", "sleep 40"], check=True)
+
+def race():
+    print("== #1119: reopen while the archive's command runs, then new work")
+    sid = create()
+    m = ask({"op": "isolate", "id": sid, "base": "head"}, {"ok", "isolated", "session"}, 60); print("isolate:", m.get("kind"))
+    time.sleep(2)
+    tree = os.path.join(REPO, ".nova", "worktrees", f"s{sid}")
+    assert os.path.isdir(tree), f"no worktree {tree}"
+    ask({"op": "close", "id": sid}); print("archived", sid, "at", time.strftime("%T"))
+    time.sleep(3)
+    print("reopen:", ask({"op": "reopen", "id": sid}).get("kind"))
+    time.sleep(3)
+    os.makedirs(tree, exist_ok=True)
+    open(os.path.join(tree, "work.txt"), "w").write("new work after reopen\n")
+    git("add", ".", cwd=tree); c = git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "new work", cwd=tree)
+    head = git("rev-parse", "HEAD", cwd=tree).stdout.strip(); print("committed", head[:8], c.returncode)
+    # Work the agent has not committed yet: only the tree holds it.
+    open(os.path.join(tree, "wip.txt"), "w").write("uncommitted work\n")
+    time.sleep(50)
+    alive = os.path.isfile(os.path.join(tree, "work.txt")) and os.path.isfile(os.path.join(tree, "wip.txt"))
+    log = subprocess.run(["journalctl", "--user", "-u", "nova-agentd", "--since", "-2min", "--no-pager"], capture_output=True, text=True).stdout
+    removed = [l for l in log.splitlines() if f"s{sid}" in l and "worktree removed" in l]
+    print("service removed the reopened tree:", bool(removed))
+    branch = git("rev-parse", "--verify", "-q", f"nova/s{sid}").stdout.strip()
+    print(f"RESULT #1119: tree with new work kept={alive}; branch nova/s{sid} at commit={branch[:8] == head[:8]} ({branch[:8] or 'gone'})")
+    ask({"op": "close", "id": sid}); return alive and branch[:8] == head[:8]
+
+def project_id():
+    for p in ask({"op": "projects"}, {"projects"}).get("projects", []):
+        if p.get("name") == "s230-live": return p["id"]
+
+def cascade():
+    print("== cascade: project dispatcher -> task -> subtask; archive the top, reopen it")
+    m = ask({"op": "dispatcher", "project": project_id(), "autonomy": "ask"}, {"created"}); print("dispatcher:", m)
+    top = m.get("id"); task = create(top)
+    m = ask({"op": "subtask", "parent": task, "task": "Ответь одним словом «ок». Ничего не делай.", "model": "haiku"}, None, 120); print("subtask:", m)
+    sub = m.get("id")
+    time.sleep(20)
+    ask({"op": "close", "id": top}); time.sleep(2)
+    gone = {top, task, sub} - listed(); print("archived together:", sorted(gone))
+    ask({"op": "reopen", "id": top}); time.sleep(3)
+    back = {top, task, sub} & listed(); print("back after reopen:", sorted(back))
+    ok = back == {top, task, sub}
+    print(f"RESULT cascade: all three back={ok}")
+    for i in (sub, task, top): ask({"op": "close", "id": i})
+    return ok
+
+def at_work():
+    print("== at work: a tree with a working subtask is archived only when the user says so")
+    top = ask({"op": "dispatcher", "project": project_id(), "autonomy": "ask"}, {"created"})["id"]
+    task = create(top)
+    m = ask({"op": "subtask", "parent": task, "task": "Выполни в терминале команду `sleep 90`, потом ответь одним словом «ок».", "model": "haiku"}, None, 120)
+    sub = m.get("id"); print("subtask:", m)
+    for _ in range(60):
+        st = {s["id"]: s["state"] for s in ask({"op": "list"}, {"sessions"})["sessions"]}
+        if st.get(sub) in ("working", "waiting"): break
+        time.sleep(2)
+    print("subtask state:", st.get(sub))
+    refused = ask({"op": "close_tree", "id": top}, {"at_work", "ok"}); print("close_tree, no word:", refused.get("kind"))
+    kept = {top, task, sub} <= listed()
+    old = ask({"op": "close", "id": top}); print("close (an older window):", old.get("kind"), old.get("message", "")[:120])
+    kept = kept and {top, task, sub} <= listed()
+    ask({"op": "close_tree", "id": top, "with_work": True}, {"ok", "at_work"}); time.sleep(3)
+    gone = not ({top, task, sub} & listed())
+    ok = refused.get("kind") == "at_work" and old.get("kind") == "error" and kept and gone
+    print(f"RESULT at work: refused without the user's word={refused.get('kind') == 'at_work' and kept}; archived with it={gone}")
+    return ok
+
+if __name__ == "__main__":
+    setup()
+    r = {"race": race(), "cascade": cascade(), "at_work": at_work()}
+    print(json.dumps(r))
+    sys.exit(0 if all(r.values()) else 1)

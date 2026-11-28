@@ -1,0 +1,19 @@
+[package]
+name = "nova-raster"
+description = "Text, icons and the orb as pixels on the CPU, for any renderer of the NovaOS shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-paint.workspace = true
+nova-edit.workspace = true
+nova-panic.workspace = true
+nova-theme.workspace = true
+tracing.workspace = true
+cosmic-text = "0.19"
+# Displacement compensation in orb.rs is specific to this version.
+resvg = "=0.48.1"
+
+[lints]
+workspace = true

@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Frames of the Помощник's second round of Claude Code's tools on a
+headless NovaOS with `fake_agentd --review`: the chat's menu from the
+header's name, a chat renamed in place, the agent's thinking opened in the
+transcript, «/btw» — a question on the side on its card — and the guess of
+the next message after a turn, and «Файлы» — the chat's folder as a tree, a
+file's text, the folder in an editor of the machine, «Превью» — the
+folder's servers, one running, its page beside the window and an element
+of it picked for the draft (with a Chrome on the machine), and the chat
+opened in a second window beside the first. Each in the
+light and the dark theme.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/brain-p2-look [--themes light,dark] OUT_DIR
+
+The session works in the git repository `brain-review-look` makes; a `code`
+of the script's own on `PATH` is the editor found. Needs a GPU render node
+(or NOVA_SOFTWARE_RENDER=1), dbus-run-session and gdbus.
+"""
+
+import importlib.machinery
+import importlib.util
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import Desk, own_session_bus, wait_for  # noqa: E402
+
+_loader = importlib.machinery.SourceFileLoader("brain_review_look", os.path.join(HERE, "brain-review-look"))
+_spec = importlib.util.spec_from_loader("brain_review_look", _loader)
+look = importlib.util.module_from_spec(_spec)
+_loader.exec_module(look)
+
+
+def scene(theme, out):
+    from brain_desk import Brain
+    root = tempfile.mkdtemp(prefix="brain-p2-")
+    work, home = look.make_repo(root)
+    bin_dir = look.make_gh(root)
+    with open(os.path.join(bin_dir, "code"), "w") as f:
+        f.write("#!/bin/sh\nexit 0\n")
+    os.chmod(os.path.join(bin_dir, "code"), 0o755)
+    # «Превью»: the folder's dev servers, one of them a server this machine has.
+    os.makedirs(os.path.join(work, ".claude"), exist_ok=True)
+    with open(os.path.join(work, ".claude", "launch.json"), "w") as f:
+        f.write('{"version": "0.0.1", "configurations": ['
+                '{"name": "docs", "runtimeExecutable": "python3", "runtimeArgs": ["-m", "http.server", "8123", "-d", "site"], "port": 8123},'
+                '{"name": "web", "runtimeExecutable": "npm", "runtimeArgs": ["run", "dev"], "port": 5173}]}')
+    # The page «docs» serves: a card filling most of it, for the element pick.
+    os.makedirs(os.path.join(work, "site"), exist_ok=True)
+    with open(os.path.join(work, "site", "index.html"), "w") as f:
+        f.write(PAGE)
+    env = {"CLAUDE_CONFIG_DIR": home, "NOVA_LANG": "ru", "PATH": bin_dir + os.pathsep + os.environ.get("PATH", "")}
+    # «Открыть» starts the preview browser: this machine's Chrome as a NovaOS window.
+    chrome = find_chrome()
+    if chrome:
+        wrapper = os.path.join(bin_dir, "preview-browser")
+        with open(wrapper, "w") as f:
+            f.write('#!/bin/sh\nexec %s --ozone-platform=wayland --no-first-run --no-default-browser-check --no-sandbox '
+                    '--password-store=basic "$@"\n' % chrome)
+        os.chmod(wrapper, 0o755)
+        env["NOVA_BROWSER"] = wrapper
+        env["XDG_CACHE_HOME"] = os.path.join(root, "cache")
+    with Desk("bp%d%s" % (os.getpid(), theme[0]), out, size=look.DESK, settings={"theme": theme, "dust": False}, env=env) as d:
+        b = Brain(d, extra=["--review", root])
+        if not b.open(["--session", "15"]):
+            raise SystemExit("the window did not open")
+        b.place(*look.WINDOW)
+        win = b.window()["id"]
+
+        def shot(name):
+            d.settle()
+            d.shot("%s-%s" % (name, theme), "--window", win, "--frame")
+
+        def press(pred, what):
+            n = look.node(b.nodes(), pred)
+            if n is None:
+                print("  no %s: %s" % (what, [(x.name, x.role) for x in b.nodes()][-40:]))
+                return False
+            d.click(*n.centre)
+            return True
+
+        # 1. The header's name and ⌄: the chat's menu.
+        if press(lambda n: n.name == "Меню чата", "the chat's menu"):
+            wait_for(lambda: any(n.name == "Переименовать" for n in b.nodes()), 10)
+            shot("p1-menu")
+            # 2. «Переименовать»: the name is a field in the header.
+            press(lambda n: n.name == "Переименовать", "«Переименовать»")
+            d.keys("ctrl+a")
+            d.type("Лимиты по окнам")
+            shot("p2-rename")
+            d.keys("Return")
+            d.ctl("pointer", 1000, 600)
+            shot("p3-renamed")
+        # 3. The agent's thinking, opened.
+        if press(lambda n: n.name == "Размышления" or n.name.startswith("thought"), "the thought"):
+            d.ctl("pointer", 1000, 600)
+            shot("p4-thinking")
+        # 4. «/btw»: a question on the side, its answer on a card over the composer.
+        if press(lambda n: "text" in n.role or n.name in ("Сообщение", "Поле ввода"), "the composer"):
+            d.type("/btw а что такое PTY и зачем он терминалу?")
+            d.keys("Return")
+            wait_for(lambda: any(n.name == "Скопировать ответ" for n in b.nodes()), 10)
+            d.ctl("pointer", 1000, 600)
+            shot("p7-btw")
+            d.keys("Escape")
+            # 5. A turn that ends here: the guess of the next message in the empty composer.
+            d.type("Спасибо, понятно")
+            d.keys("Return")
+            time.sleep(8)
+            shot("p8-next")
+        # 6. «Превью»: the servers of launch.json; «docs» started in «Терминал».
+        if press(lambda n: n.name == "Превью" and "toggle" in n.role, "«Превью»"):
+            wait_for(lambda: any(n.name.startswith("Запустить") for n in b.nodes()), 10)
+            d.ctl("pointer", 1000, 600)
+            shot("p9-preview")
+            # The first card is «docs»; its buttons are named by their words.
+            if press(lambda n: n.name == "Запустить" and n.role == "button", "«Запустить»"):
+                wait_for(lambda: any(n.name.startswith("Остановить") for n in b.nodes()), 10)
+                time.sleep(2)
+                d.ctl("pointer", 1000, 600)
+                shot("p10-preview-running")
+                if chrome:
+                    pick(d, b, press, shot, theme)
+                    # The window was halved beside the page: back to its place, the panes with it.
+                    b.place(*look.WINDOW)
+                    time.sleep(1)
+                if not press(lambda n: n.name == "Остановить" and n.role == "button", "«Остановить»"):
+                    # Its keeper outlives the window: the port is free for the next theme.
+                    subprocess.run(["pkill", "-f", "http.server 8123 -d site"])
+            press(lambda n: n.name == "Превью" and "toggle" in n.role, "«Превью»")
+        # 7. «Файлы»: the tree, a folder open, a file's text.
+        if press(lambda n: n.name == "Файлы" and "toggle" in n.role, "«Файлы»"):
+            wait_for(lambda: any(n.name == "crates" for n in b.nodes()), 10)
+            # The rows are named by their names: each folder's opens the next.
+            for name, inside in (("crates", "nova-brain"), ("nova-brain", "src"), ("src", "limits.rs")):
+                press(lambda n, p=name: n.name == p and "button" in n.role, name)
+                wait_for(lambda q=inside: any(n.name == q for n in b.nodes()), 10)
+            d.ctl("pointer", 1000, 600)
+            shot("p5-files")
+            if press(lambda n: n.name == "limits.rs", "the file"):
+                wait_for(lambda: any(n.name == "В редакторе" for n in b.nodes()), 10)
+                shot("p6-file")
+        # 8. «Открыть рядом»: another chat (its row's right click) in a second window, the two side by side.
+        row = look.node(b.nodes(), lambda n: n.name.startswith("Почини тест копирования"))
+        if row:
+            d.ctl("pointer", int(row.centre[0]), int(row.centre[1]), "--right-click")
+            d.settle()
+            wait_for(lambda: any(n.name == "Открыть рядом" for n in b.nodes()), 10)
+            if press(lambda n: n.name == "Открыть рядом", "«Открыть рядом»"):
+                second = wait_for(lambda: d.window(lambda w: w.get("app_id") == "nova-brain" and w["id"] != win), 30)
+                if second:
+                    time.sleep(3)
+                    d.ctl("pointer", 850, 500)
+                    d.settle()
+                    d.shot("p13-beside-%s" % theme)
+                    # The second closed: the first gets its room back.
+                    d.ctl("close", second["id"])
+                    time.sleep(2)
+                    print("  after the second closed: %s" % d.window(lambda w: w["id"] == win)["frame"])
+                else:
+                    print("  no second window")
+
+
+PAGE = """<!doctype html><meta charset="utf-8"><title>Лимиты</title>
+<body style="margin:0;font:16px system-ui;background:#f4f5f7">
+<main style="position:fixed;inset:12% 10%;background:#fff;border-radius:14px;box-shadow:0 2px 12px #0002;padding:28px">
+<h1 style="margin:0 0 12px;font-size:24px">Лимиты по окнам</h1>
+<p>Сколько памяти может занять одно окно, прежде чем NovaOS его предупредит.</p>
+<button class="save primary" style="font-size:16px;padding:10px 22px;border-radius:8px;border:0;background:#4f6df5;color:#fff">Сохранить</button>
+</main></body>"""
+
+
+def find_chrome():
+    import glob
+    import shutil
+    found = shutil.which("google-chrome-stable") or shutil.which("chromium")
+    return found or next(iter(sorted(glob.glob("/opt/pw-browsers/chromium-*/chrome-linux64/chrome"))), None)
+
+
+def pick(d, b, press, shot, theme):
+    """«Открыть» docs beside the window, «Выбрать элемент», the card under
+    the pointer highlighted by Chrome, and the click: the element in the draft."""
+    if not press(lambda n: n.name == "Открыть" and n.role == "button", "«Открыть»"):
+        return
+    page = wait_for(lambda: d.window(lambda w: "chrom" in (w.get("app_id") or "").lower()), 40)
+    if not page:
+        print("  no preview browser window")
+        return
+    time.sleep(4)
+    # The window is halved beside the page, too narrow for the pane: the
+    # composer's «+» picks too.
+    if not press(lambda n: n.name == "Добавить", "the composer's «+»"):
+        return
+    wait_for(lambda: any(n.name.startswith("Элемент со страницы") for n in b.nodes()), 10)
+    if not press(lambda n: n.name.startswith("Элемент со страницы"), "«Элемент со страницы»"):
+        return
+    time.sleep(2)
+    f = d.window(lambda w: w["id"] == page["id"])["frame"]
+    # The card's middle: the page fills the window under Chrome's tab strip.
+    x, y = f["x"] + f["w"] / 2, f["y"] + f["h"] * 0.55
+    d.ctl("pointer", int(x), int(y))
+    time.sleep(1)
+    d.settle()
+    d.shot("p11-pick-%s" % theme)
+    d.click(int(x), int(y))
+    time.sleep(3)
+    shot("p12-picked")
+
+
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = args[0] if args else tempfile.mkdtemp(prefix="brain-p2-look-")
+    own_session_bus()
+    for t in themes:
+        scene(t, out)
+    print(out)
+
+
+if __name__ == "__main__":
+    main()

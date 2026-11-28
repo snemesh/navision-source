@@ -1,0 +1,82 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Check that `novaos` says of its spare build what it does with it (#2532),
+# without a build or a console: a copy of scripts/nova-session in a made-up
+# checkout, started with its own test hook (NOVA_SESSION_TEST, NOVA_SUPERVISE
+# in place of nova-hold), which notes each command line.
+#
+# - `novaos start 1m` (and `1m`, `one`, `safe`) starts the spare build's
+#   compositor with the arguments of a normal start: every monitor;
+# - so neither `novaos help` nor the fall-back to the spare build after the
+#   new one keeps crashing promises one monitor;
+# - a new build that gives up is followed by the spare one, by itself.
+#
+#   scripts/check-session-spare
+set -eu
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+fails=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1: $2"; fails=$((fails + 1)); }
+
+mkdir -p "$T/co/scripts" "$T/co/target/release" "$T/safe" "$T/state" "$T/run"
+cp "$ROOT/scripts/nova-session" "$T/co/scripts/"
+for b in "$T/co/target/release/nova-comp" "$T/safe/nova-comp"; do
+    printf '#!/bin/sh\nexit 0\n' >"$b"
+    chmod +x "$b"
+done
+# In place of nova-hold: notes the compositor and its arguments; the new
+# build «keeps crashing» while $T/crash is there.
+cat >"$T/hold" <<EOF
+#!/bin/sh
+shift 2
+printf '%s\n' "\$*" >>"$T/argv"
+[ ! -e "$T/crash" ] || [ "\$1" != "$T/co/target/release/nova-comp" ] || exit 1
+exit 0
+EOF
+chmod +x "$T/hold"
+novaos() {
+    env HOME="$T" XDG_STATE_HOME="$T/state" XDG_RUNTIME_DIR="$T/run" NOVA_SESSION_TEST=1 NOVA_SUPERVISE="$T/hold" \
+        NOVA_SAFE_DIR="$T/safe" "$T/co/scripts/nova-session" "$@"
+}
+
+novaos start
+new=$(sed -n 1p "$T/argv")
+for word in "start 1m" 1m one safe; do
+    : >"$T/argv"
+    # shellcheck disable=SC2086 # two words
+    novaos $word
+    spare=$(sed -n 1p "$T/argv")
+    if [ "${spare%% *}" = "$T/safe/nova-comp" ]; then ok "novaos $word starts the spare build"; else bad "novaos $word starts the spare build" "$spare"; fi
+    if [ "${spare#* }" = "${new#* }" ]; then
+        ok "with the arguments of a normal start: every monitor"
+    else
+        bad "with the arguments of a normal start: every monitor" "$spare"
+    fi
+done
+help=$(novaos help)
+if printf '%s\n' "$help" | grep -q 'start 1m .*запасная сборка'; then ok "help names the spare build"; else bad "help names the spare build" "$help"; fi
+if printf '%s\n' "$help" | grep -q 'один монитор'; then
+    bad "help does not promise one monitor" "$(printf '%s\n' "$help" | grep 'один монитор')"
+else
+    ok "help does not promise one monitor"
+fi
+
+: >"$T/argv"
+touch "$T/crash"
+said=$(novaos start 2>&1) || true
+if [ "$(sed -n 2p "$T/argv" | cut -d' ' -f1)" = "$T/safe/nova-comp" ]; then
+    ok "a new build that gives up is followed by the spare one"
+else
+    bad "a new build that gives up is followed by the spare one" "$(cat "$T/argv")"
+fi
+if printf '%s\n' "$said" | grep -q 'Запускаю запасную'; then ok "and it says so"; else bad "and it says so" "$said"; fi
+if printf '%s\n' "$said" | grep -q 'один монитор'; then bad "without promising one monitor" "$said"; else ok "without promising one monitor"; fi
+
+if [ "$fails" -ne 0 ]; then
+    echo "check-session-spare: $fails failed" >&2
+    exit 1
+fi
+echo "check-session-spare: all passed"

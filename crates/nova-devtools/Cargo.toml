@@ -1,0 +1,14 @@
+[package]
+name = "nova-devtools"
+description = "A Chrome's DevTools for NovaOS's programs that start one: where they listen (DevToolsActivePort), the websocket, and a session of commands and events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+# Plain ws:// on localhost, no TLS.
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+
+[lints]
+workspace = true

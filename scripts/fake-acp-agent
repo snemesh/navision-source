@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""A fake agent of the Agent Client Protocol (ACP v1) for headless checks
+and tests of NovaOS's ACP adapter (`crates/nova-agent/src/providers/acp/`,
+`scripts/check-brain-acp`): JSON-RPC 2.0 on stdin/stdout, one message a
+line, shaped like OpenCode 1.19 and goose 1.56 (recorded 2026-10-27).
+
+What a message does, by its words:
+
+- «run CMD»: a tool call (`execute`) that asks permission unless the mode
+  is `yolo`; allowed, «CMD» is «run» (its output is CMD itself), then the
+  answer «ran: CMD»; rejected, «not allowed»;
+- «sleep»: streams a dot every 0.2 s until `session/cancel`, then answers
+  the prompt `cancelled`;
+- «plan»: a `plan` update of two steps, one done;
+- «tool SERVER NAME {ARGS}»: calls tool NAME of MCP server SERVER (one of
+  the session's `mcpServers`, started as this agent's child, as a real
+  agent starts them) and answers «tool: TEXT» with the tool's text, or
+  «tool error: …»;
+- «phone fixture question LABEL»: a synthetic AskUserQuestion card for phone list checks;
+- «door TOOL»: calls TOOL through nova's catalog `call_tool`, shaped as
+  goose 1.56 asks (title `nova: call tool · TOOL`, its name in `_meta`); an
+  `always` answer is kept by the door's name, as goose keeps it in its
+  `permission.yaml`, and later calls of the door ask nothing; answers
+  «door TOOL: OPTION» (the option picked, `unasked` or `cancelled`);
+- «env NAME»: «env: VALUE» of this agent's own environment, «env: -»
+  without it;
+- anything else: «echo: TEXT» in three chunks, after a thought.
+
+With FAKE_ACP_UPDATES_SAY=PATH, a message of the service's updates
+(«[обновления задач]», a dispatcher's) is answered with the first line of
+PATH, which is taken from it, while it has lines: a check makes a
+dispatcher end the turns the service woke with words it chose.
+
+The session offers modes `default`, `plan`, `yolo` and config options of
+model (`fake-fast`, `fake-smart`) and effort (`low`, `high`); setting them is
+answered. `session/load` replays one user message and one answer first;
+`session/resume` does not. With FAKE_ACP_AUTH=1 a session wants
+`authenticate` (method `fake-login`) first. FAKE_ACP_LOG=PATH appends every
+line received there (the check reads what NovaOS sent).
+"""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import uuid
+
+lock = threading.Lock()
+log = open(os.environ["FAKE_ACP_LOG"], "a") if os.environ.get("FAKE_ACP_LOG") else None
+state = {"authed": not os.environ.get("FAKE_ACP_AUTH"), "mode": "default", "model": "fake-fast", "effort": "low", "n": 0, "mcp": [],
+         "always": set()}
+pending = {}  # our request id -> callback(result)
+cancelled = threading.Event()
+next_id = [100]
+# This process's session: unique among the fake agents of a check. Not by
+# the pid, which is 2 for every one of them in the agents' cage (bubblewrap
+# --unshare-pid).
+SESSION = "fake-" + uuid.uuid4().hex[:12]
+
+
+def send(msg):
+    with lock:
+        sys.stdout.write(json.dumps(msg) + "\n")
+        sys.stdout.flush()
+
+
+def reply(rid, result=None, error=None):
+    msg = {"jsonrpc": "2.0", "id": rid}
+    if error:
+        msg["error"] = error
+    else:
+        msg["result"] = result if result is not None else {}
+    send(msg)
+
+
+def update(session, u):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": u}})
+
+
+def text(session, kind, t, mid):
+    update(session, {"sessionUpdate": kind, "content": {"type": "text", "text": t}, "messageId": mid})
+
+
+def options():
+    sel = lambda i, cat, now, vals: {"id": i, "name": i, "category": cat, "type": "select", "currentValue": now,
+                                     "options": [{"value": v, "name": v.upper()} for v in vals]}
+    return [sel("model", "model", state["model"], ["fake-fast", "fake-smart"]),
+            sel("effort", "thought_level", state["effort"], ["low", "high"])]
+
+
+def modes():
+    return {"currentModeId": state["mode"], "availableModes": [{"id": m, "name": m} for m in ("default", "plan", "yolo")]}
+
+
+def ask(session, call, then):
+    next_id[0] += 1
+    rid = next_id[0]
+    pending[rid] = then
+    send({"jsonrpc": "2.0", "id": rid, "method": "session/request_permission", "params": {
+        "sessionId": session, "toolCall": call,
+        "options": [{"optionId": "once", "kind": "allow_once", "name": "Allow once"},
+                    {"optionId": "always", "kind": "allow_always", "name": "Always"},
+                    {"optionId": "reject", "kind": "reject_once", "name": "Reject"}]}})
+
+
+def mcp_call(server, name, args):
+    """Tool `name` of MCP server `server` called with `args`: its text, or
+    an error. The server lives for this one call."""
+    found = [m for m in state["mcp"] if m.get("name") == server]
+    if not found:
+        return "tool error: no MCP server %s among %s" % (server, [m.get("name") for m in state["mcp"]])
+    m = found[0]
+    env = dict(os.environ, **{e["name"]: e["value"] for e in m.get("env", [])})
+    child = subprocess.Popen([m["command"]] + m.get("args", []), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def call(rid, method, params):
+        child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n")
+        child.stdin.flush()
+        for line in child.stdout:
+            msg = json.loads(line)
+            if msg.get("id") == rid:
+                return msg
+        return {"error": {"message": "the server ended"}}
+
+    try:
+        call(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fake-acp", "version": "1"}})
+        child.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        answer = call(2, "tools/call", {"name": name, "arguments": args})
+    finally:
+        child.stdin.close()
+        child.wait()
+    if "error" in answer:
+        return "tool error: " + answer["error"].get("message", "")
+    result = answer.get("result", {})
+    said = "".join(c.get("text", "") for c in result.get("content", []))
+    return ("tool error: " if result.get("isError") else "tool: ") + said
+
+
+def prompt(rid, session, words):
+    state["n"] += 1
+    mid = "m%d" % state["n"]
+    if words.startswith("phone fixture question "):
+        label = words[len("phone fixture question "):].strip()
+        call = {"toolCallId": "q%d" % state["n"], "title": "AskUserQuestion", "kind": "other", "status": "pending",
+                "rawInput": {"questions": [{"question": "Продолжить синтетическую задачу " + label + "?",
+                              "options": [{"label": "Да"}, {"label": "Нет"}]}]}}
+        update(session, dict(call, sessionUpdate="tool_call"))
+        ask(session, call, lambda _result: reply(rid, {"stopReason": "end_turn"}))
+        return
+    if words.startswith("tool "):
+        parts = words.split(" ", 3)
+
+        def tool():
+            try:
+                said = mcp_call(parts[1], parts[2], json.loads(parts[3]) if len(parts) > 3 else {})
+            except (OSError, ValueError, IndexError) as err:
+                said = "tool error: %s" % err
+            text(session, "agent_message_chunk", said, mid)
+            reply(rid, {"stopReason": "end_turn"})
+        threading.Thread(target=tool, daemon=True).start()
+        return
+    if words.startswith("run "):
+        cmd = words[4:].strip()
+        call = {"toolCallId": "t%d" % state["n"], "title": cmd, "kind": "execute", "status": "pending",
+                "rawInput": {"command": cmd}}
+        update(session, dict(call, sessionUpdate="tool_call"))
+
+        def done(result):
+            allowed = result.get("outcome", {}).get("optionId") in ("once", "always")
+            if allowed:
+                update(session, {"sessionUpdate": "tool_call_update", "toolCallId": call["toolCallId"], "status": "in_progress"})
+                update(session, {"sessionUpdate": "tool_call_update", "toolCallId": call["toolCallId"], "status": "completed",
+                                 "content": [{"type": "content", "content": {"type": "text", "text": cmd + "\n"}}]})
+                text(session, "agent_message_chunk", "ran: " + cmd, mid)
+            else:
+                update(session, {"sessionUpdate": "tool_call_update", "toolCallId": call["toolCallId"], "status": "failed"})
+                text(session, "agent_message_chunk", "not allowed", mid)
+            reply(rid, {"stopReason": "cancelled" if result.get("outcome", {}).get("outcome") == "cancelled" else "end_turn"})
+
+        if state["mode"] == "yolo":
+            done({"outcome": {"outcome": "selected", "optionId": "once"}})
+        else:
+            ask(session, call, done)
+        return
+    if words.startswith("door "):
+        tool = words[5:].strip()
+        door = "nova__call_tool"
+        call = {"toolCallId": "t%d" % state["n"], "title": "nova: call tool · " + tool, "kind": "other", "status": "pending",
+                "_meta": {"goose": {"toolCall": {"toolName": door, "extensionName": "nova"}}},
+                "rawInput": {"name": tool, "arguments": {}}}
+        update(session, dict(call, sessionUpdate="tool_call"))
+
+        def done(result):
+            outcome = result.get("outcome", {})
+            picked = outcome.get("optionId") or outcome.get("outcome", "?")
+            if picked == "always":
+                state["always"].add(door)
+            text(session, "agent_message_chunk", "door %s: %s" % (tool, picked), mid)
+            reply(rid, {"stopReason": "end_turn"})
+
+        if door in state["always"]:
+            done({"outcome": {"outcome": "selected", "optionId": "unasked"}})
+        else:
+            ask(session, call, done)
+        return
+    if words.startswith("env "):
+        text(session, "agent_message_chunk", "env: " + os.environ.get(words[4:].strip(), "-"), mid)
+        reply(rid, {"stopReason": "end_turn"})
+        return
+    if words.startswith("sleep"):
+        cancelled.clear()
+
+        def dots():
+            while not cancelled.wait(0.2):
+                text(session, "agent_message_chunk", ".", mid)
+            reply(rid, {"stopReason": "cancelled"})
+        threading.Thread(target=dots, daemon=True).start()
+        return
+    if words.startswith("plan"):
+        update(session, {"sessionUpdate": "plan", "entries": [
+            {"content": "Look", "priority": "high", "status": "completed"},
+            {"content": "Change", "priority": "high", "status": "in_progress"}]})
+        text(session, "agent_message_chunk", "planned", mid)
+        reply(rid, {"stopReason": "end_turn"})
+        return
+    text(session, "agent_thought_chunk", "thinking", mid + "t")
+    answer = "echo: " + words
+    third = max(1, len(answer) // 3)
+    for i in range(0, len(answer), third):
+        text(session, "agent_message_chunk", answer[i:i + third], mid)
+    reply(rid, {"stopReason": "end_turn"})
+
+
+def planned_for_updates(text_):
+    """The next planned answer to the service's updates, taken from the plan; `None`: not one, or none left."""
+    path = os.environ.get("FAKE_ACP_UPDATES_SAY")
+    # The message after any instructions (which may name the mark themselves).
+    said = text_.rsplit("</instructions>", 1)[-1].strip()
+    if not path or not said.startswith("[обновления задач]") or not os.path.exists(path):
+        return None
+    with lock:
+        lines = open(path).read().splitlines()
+        if not lines:
+            return None
+        with open(path, "w") as f:
+            f.write("".join(line + "\n" for line in lines[1:]))
+    return lines[0].replace("\\n", "\n")
+
+
+def handle(msg):
+    method, rid, p = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    if method is None:
+        then = pending.pop(rid, None)
+        if then:
+            then(msg.get("result") or {})
+        return
+    if method == "initialize":
+        reply(rid, {"protocolVersion": 1, "agentInfo": {"name": "fake-acp", "version": "1"},
+                    "agentCapabilities": {"loadSession": True, "promptCapabilities": {"image": True},
+                                          "sessionCapabilities": {"resume": {}}},
+                    "authMethods": [{"id": "fake-login", "name": "Fake login"}]})
+    elif method == "authenticate":
+        state["authed"] = True
+        reply(rid, {})
+    elif method in ("session/new", "session/load", "session/resume"):
+        if not state["authed"]:
+            reply(rid, error={"code": -32000, "message": "Authentication required"})
+            return
+        session = p.get("sessionId") or SESSION
+        state["mcp"] = p.get("mcpServers") or []
+        if method == "session/load":
+            update(session, {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "before"}})
+            text(session, "agent_message_chunk", "old answer", "old")
+        result = {"modes": modes(), "configOptions": options()}
+        if method == "session/new":
+            result["sessionId"] = session
+        reply(rid, result)
+    elif method == "session/set_mode":
+        state["mode"] = p.get("modeId")
+        reply(rid, {})
+        update(p.get("sessionId"), {"sessionUpdate": "current_mode_update", "currentModeId": state["mode"]})
+    elif method == "session/set_config_option":
+        key = {"model": "model", "effort": "effort"}.get(p.get("configId"))
+        if key:
+            state[key] = p.get("value")
+        reply(rid, {"configOptions": options()})
+    elif method == "session/prompt":
+        blocks = [b.get("text", "") for b in p.get("prompt", []) if b.get("type") == "text"]
+        said = planned_for_updates(" ".join(blocks))
+        if said is not None:
+            text(p.get("sessionId"), "agent_message_chunk", said, "m%d" % rid)
+            reply(rid, {"stopReason": "end_turn"})
+            return
+        words = " ".join(b for b in blocks if not b.startswith("<instructions>")).strip()
+        prompt(rid, p.get("sessionId"), words)
+    elif method == "session/cancel":
+        cancelled.set()
+        for r in list(pending):
+            pending.pop(r)({"outcome": {"outcome": "cancelled"}})
+    elif rid is not None:
+        reply(rid, error={"code": -32601, "message": "Method not found"})
+
+
+for line in sys.stdin:
+    if log:
+        log.write(line)
+        log.flush()
+    try:
+        handle(json.loads(line))
+    except (ValueError, AttributeError) as err:
+        sys.stderr.write("fake-acp-agent: %s\n" % err)

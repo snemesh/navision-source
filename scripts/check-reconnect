@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that NovaOS's own apps outlive the compositor (nova-app's
+reconnect): «Диски» (over its fake disks) runs on a headless NovaOS, the
+compositor is killed (a crash) or stopped (a restart) and started again on
+the same socket, and the same process must show its window again, at the
+size and maximized as it was, and draw it, also when the compositor comes
+back only after 90 s. Then nova-hold takes the compositor over, as in a
+session: it holds the socket, a crash it restarts brings the window back,
+and the window moved to another desktop and place goes back there after a
+crash (the layout snapshot), and when the compositor is stopped on
+purpose the holder ends, removes the session's mark and the socket, and
+the app must exit at once.
+
+Up to the supervisor, this script keeps the mark (<socket>.alive) itself.
+Between the steps, the app must cost nothing: no CPU while its window is
+idle and none while it waits for the desktop (it sleeps on the runtime
+folder's inotify watch).
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-disks-app -p nova-hold
+    scripts/check-reconnect [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL and NOVA_DISKS name them. Needs a GPU render node. Takes about two
+minutes (the 90 s wait).
+"""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import headless_wait  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+DISKS = os.environ.get("NOVA_DISKS") or os.path.join(TARGET, "release", "nova-disks")
+HOLD = os.environ.get("NOVA_HOLD") or os.path.join(TARGET, "release", "nova-hold")
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-reconnect-")
+os.makedirs(OUT, exist_ok=True)
+# Ticks of CPU the app may spend over an idle stretch: none, give or take
+# one tick of the kernel's accounting.
+IDLE_TICKS = 1
+# Longer than the layout snapshot takes to settle (its SETTLE, 1 s).
+SETTLE = 2.5
+# Longer than any time limit an app might have kept on its wait.
+LATE = 90
+# How soon an app exits once the session's mark goes.
+PROMPT = 3
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def until(cond, secs, what):
+    """Wait up to `secs` for `cond`: how long a step of the check may take."""
+    end = time.time() + secs
+    while time.time() < end:
+        got = cond()
+        if got:
+            return got
+        time.sleep(0.1)
+    check(False, what)
+    return None
+
+
+class Session:
+    """A headless NovaOS on a runtime folder of its own, and «Диски» on it."""
+
+    def __init__(self):
+        # Short: a socket's path must fit in 108 bytes.
+        self.runtime = tempfile.mkdtemp(prefix="nr-", dir="/tmp")
+        os.chmod(self.runtime, 0o700)
+        self.socket = "wayland-reconnect"
+        self.mark = os.path.join(self.runtime, self.socket + ".alive")
+        self.home = tempfile.mkdtemp(prefix="check-reconnect-home-")
+        os.makedirs(os.path.join(self.home, "config", "nova"))
+        with open(os.path.join(self.home, "config", "nova", "settings.json"), "w") as f:
+            json.dump({"theme": "light", "motion": False}, f)
+        env = {k: v for k, v in os.environ.items() if k not in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY")}
+        env.update(
+            XDG_RUNTIME_DIR=self.runtime,
+            NOVA_WAYLAND_SOCKET=self.socket,
+            HOME=self.home,
+            XDG_CONFIG_HOME=os.path.join(self.home, "config"),
+            XDG_CACHE_HOME=os.path.join(self.home, "cache"),
+            XDG_STATE_HOME=os.path.join(self.home, "state"),
+            NOVA_DISKS_FAKE="instant",
+            NOVA_ACCESS="0",
+        )
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket, NOVA_COMP_SOCKET=os.path.join(self.runtime, "nova", "comp-%s.sock" % self.socket))
+        self.comp_env = env
+        self.runs = 0
+        self.comp = None
+        self.supervisor = None
+        # This script is the session's supervisor until nova-hold is.
+        open(self.mark, "w").close()
+        self.start_comp()
+        self.app_log = os.path.join(OUT, "nova-disks.log")
+        with open(self.app_log, "w") as log:
+            self.app = subprocess.Popen([DISKS], env=self.env, stdout=log, stderr=subprocess.STDOUT)
+
+    def start_comp(self):
+        self.runs += 1
+        log = open(os.path.join(OUT, "nova-comp-%d.log" % self.runs), "w")
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "1600x1000", "--scale", "1", "--layout-snapshot"], env=self.comp_env, stdout=log, stderr=subprocess.STDOUT)
+        self.answers()
+
+    def supervise(self):
+        """Start NovaOS under nova-hold, as a session does."""
+        self.runs += 1
+        log = os.path.join(OUT, "nova-comp-%d.log" % self.runs)
+        with open(os.path.join(OUT, "nova-hold.log"), "w") as out:
+            self.supervisor = subprocess.Popen([HOLD, log, "75", COMP, "--backend", "headless", "--size", "1600x1000", "--scale", "1", "--layout-snapshot"], env=self.comp_env, stdout=out, stderr=subprocess.STDOUT)
+        self.comp = None
+        self.answers()
+
+    def answers(self):
+        if not until(lambda: self.ctl("windows", "--json").returncode == 0, 20, "NovaOS %d answers" % self.runs):
+            raise SystemExit("NovaOS did not start, see %s" % OUT)
+
+    def comp_pid(self):
+        """The compositor's pid: ours, or the supervisor's child."""
+        if self.supervisor is None:
+            return self.comp.pid
+        path = "/proc/%d/task/%d/children" % (self.supervisor.pid, self.supervisor.pid)
+        with open(path) as f:
+            kids = f.read().split()
+        return int(kids[0]) if kids else None
+
+    def stop_comp(self, sig):
+        pid = self.comp_pid()
+        os.kill(pid, sig)
+        if self.comp is not None:
+            try:
+                # A killed or stopped headless compositor ends in well under a
+                # second; 10 s is a loaded machine, then it is killed for good.
+                self.comp.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.comp.kill()
+                self.comp.wait()
+        else:
+            until(lambda: not os.path.exists("/proc/%d" % pid) or open("/proc/%d/stat" % pid).read().split(") ", 1)[1][0] == "Z", 10, "the compositor ends")
+
+    def ctl(self, *args):
+        try:
+            # nova-ctl answers at once or not at all (a compositor going
+            # away mid-call): 10 s cuts such a call, and the caller's
+            # until() sees "timeout" as no answer and says what it waited for.
+            return subprocess.run([CTL, *args], env=self.env, capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(args, 1, "", "timeout")
+
+    def window(self):
+        try:
+            ws = json.loads(self.ctl("windows", "--json").stdout)
+        except json.JSONDecodeError:
+            return None
+        return next((w for w in ws if w.get("app_id") == "nova-disks"), None)
+
+    def log(self):
+        with open(self.app_log, errors="replace") as f:
+            return f.read()
+
+    def frames(self):
+        return self.log().count("first frame shown")
+
+    def waiting(self):
+        return "waiting for the desktop" in self.log().rsplit("back on the desktop", 1)[-1]
+
+    def cpu(self):
+        """The app's CPU time so far, in clock ticks."""
+        with open("/proc/%d/stat" % self.app.pid) as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        return int(fields[11]) + int(fields[12])
+
+    def idle(self, secs, what):
+        before = self.cpu()
+        time.sleep(secs)
+        spent = self.cpu() - before
+        check(spent <= IDLE_TICKS, "%s: %d CPU ticks in %d s" % (what, spent, secs))
+
+    def close(self):
+        for p in (self.app, self.supervisor, self.comp):
+            if p and p.poll() is None:
+                p.kill()
+                p.wait()
+        shutil.rmtree(self.runtime, ignore_errors=True)
+        shutil.rmtree(self.home, ignore_errors=True)
+
+
+def body(w):
+    f = w.get("content") or w["frame"]
+    return (round(f["w"]), round(f["h"]))
+
+
+def drew(s, size, what):
+    """Until the app drew its window at `size` (its surface, what it
+    committed): it took in the configure, and a reconnect asks for that
+    size back. The compositor's frame and content change at once with a
+    move; the app learns its size only from the configure, later on a
+    loaded machine (run 43140948447: killed right after a move, the app came
+    back at the maximized size it still held)."""
+    def at_size():
+        f = (s.window() or {}).get("surface") or {}
+        return f and (round(f["w"]), round(f["h"])) == size
+    try:
+        return headless_wait.until(at_size, what, waiting_on=[s.app])
+    except headless_wait.Stuck as e:
+        check(False, "%s: %s" % (what, e))
+        return None
+
+
+def back(s, frames, want):
+    """The window is back on the new NovaOS, as `want` says."""
+    w = until(s.window, 15, "the window comes back")
+    if not w:
+        return None
+    check(w.get("pid") == s.app.pid, "the same process (pid %s)" % w.get("pid"))
+    until(lambda: s.frames() >= frames, 10, "a frame is drawn on the new desktop")
+    check(s.frames() >= frames, "a frame is drawn on the new desktop")
+    check("back on the desktop" in s.log(), "the app says it is back")
+    if want.get("size"):
+        # NovaOS opens it at a size of its own; the app asks for its own back.
+        until(lambda: body(s.window() or w) == want["size"], 5, "the window takes its size back")
+        w = s.window() or w
+        check(body(w) == want["size"], "the same size: %s, was %s" % (body(w), want["size"]))
+    if "maximized" in want:
+        check(w["maximized"] == want["maximized"], "maximized: %s" % w["maximized"])
+    return w
+
+
+def snapshot_holds(s):
+    """Whether NovaOS's layout snapshot (session/layout_snapshot, written a
+    second after the layout settles) holds the window as it is now: its
+    state, and while floating its frame's size."""
+    w = s.window()
+    try:
+        with open(os.path.join(s.home, "state", "nova", "layout.json")) as f:
+            entries = json.load(f).get("windows", [])
+    except (OSError, ValueError):
+        return False
+    if not w:
+        return False
+    state = "maximized" if w.get("maximized") else "floating"
+    size = (round(w["frame"]["w"]), round(w["frame"]["h"]))
+    return any(e.get("state", "floating") == state and (state != "floating" or tuple(round(v) for v in (e.get("frame") or [0] * 4)[2:]) == size)
+               for e in entries)
+
+
+def gone(s, sig, wait):
+    """Stop NovaOS with `sig`; the app waits `wait` s, costing nothing.
+    First the layout snapshot holds the window as it is: a crash within
+    its second of settling loses the last move by design, and on a loaded
+    machine the window came back where the snapshot still had it
+    maximized (run 43140948447)."""
+    running = s.comp or s.supervisor
+    if running and running.poll() is None and s.window():
+        try:
+            headless_wait.until(lambda: snapshot_holds(s), "the layout snapshot holds the window as it is", waiting_on=[running])
+        except headless_wait.Stuck as e:
+            check(False, str(e))
+    s.stop_comp(sig)
+    check(until(s.waiting, 5, "the app waits for the desktop") is not None, "the app saw the desktop go")
+    check(s.app.poll() is None, "the app is still running")
+    s.idle(wait, "waiting costs nothing")
+    check(s.app.poll() is None, "the app is still running after %d s" % wait)
+
+
+def comes_back(s, how, sig, frames, want, wait=2):
+    print("%s:" % how)
+    gone(s, sig, wait)
+    s.start_comp()
+    return back(s, frames, want)
+
+
+def log_of(s):
+    """The log of the compositor run last."""
+    return os.path.join(OUT, "nova-comp-%d.log" % s.runs)
+
+
+def main():
+    for b in (COMP, CTL, DISKS, HOLD):
+        if not os.access(b, os.X_OK):
+            raise SystemExit("missing %s: cargo build --release -p nova-comp -p nova-ctl -p nova-disks-app -p nova-hold" % b)
+    s = Session()
+    try:
+        print("start:")
+        w = until(s.window, 15, "«Диски» shows a window")
+        if not w:
+            raise SystemExit("no window, see %s" % s.app_log)
+        until(lambda: s.frames() >= 1, 10, "the first frame")
+        s.ctl("move", str(w["id"]), "80", "60", "1000", "700")
+        until(lambda: (s.window() or {}).get("frame", {}).get("w") == 1000, 5, "the window takes its new size")
+        size = body(s.window())
+        # The frame above is NovaOS's side; the app learns its size from the
+        # configure (what it asks back for after a reconnect): until it drew it.
+        drew(s, size, "the app drew its new size")
+        print("  window body %sx%s" % size)
+        s.idle(2, "an idle window costs nothing")
+
+        comes_back(s, "crash (SIGKILL)", signal.SIGKILL, 2, {"size": size, "maximized": False})
+        w = comes_back(s, "restart (SIGTERM)", signal.SIGTERM, 3, {"size": size, "maximized": False})
+        if w:
+            s.idle(2, "an idle window costs nothing after a reconnect")
+            s.ctl("maximize", str(w["id"]))
+            until(lambda: (s.window() or {}).get("maximized"), 5, "the window maximizes")
+            # As above: the app hears «maximized» in its configure; it drew
+            # the maximized size once it took it in.
+            drew(s, body(s.window()), "the app drew its maximized size")
+            w = comes_back(s, "crash while maximized", signal.SIGKILL, 4, {"maximized": True})
+            if w:
+                # The new NovaOS never saw the size before maximizing: give it again.
+                s.ctl("maximize", str(w["id"]))
+                until(lambda: not (s.window() or {}).get("maximized", True), 5, "the window is no longer maximized")
+                s.ctl("move", str(w["id"]), "80", "60", "1000", "700")
+                until(lambda: body(s.window() or w) == size, 5, "the window takes its size again")
+                drew(s, size, "the app drew its size again")
+        comes_back(s, "back only after %d s" % LATE, signal.SIGKILL, 5, {"size": size}, wait=LATE)
+
+        print("nova-hold takes over (the session started again):")
+        gone(s, signal.SIGKILL, 1)
+        s.supervise()
+        back(s, 6, {"size": size})
+        check(os.path.exists(s.mark), "the supervisor keeps the session's mark")
+        check(any("taking clients on the socket the session holds" in l for l in open(log_of(s))), "the compositor takes the socket the holder holds")
+        print("a crash nova-hold restarts:")
+        gone(s, signal.SIGKILL, 0)
+        back(s, 7, {"size": size})
+
+        print("the layout comes back (crates/nova-comp/src/session/layout_snapshot):")
+        w = s.window()
+        if w:
+            s.ctl("move", str(w["id"]), "--workspace", "2")
+            s.ctl("move", str(w["id"]), "300", "200")
+            placed = lambda: (s.window() or {}).get("frame", {})
+            until(lambda: round(placed().get("x", 0)) == 300, 5, "the window takes its new place")
+            before = s.window() or w
+            # The snapshot is written once the layout settles (a second).
+            time.sleep(SETTLE)
+            gone(s, signal.SIGKILL, 0)
+            after = back(s, 8, {})
+            if after:
+                until(lambda: (s.window() or {}).get("workspace") == before["workspace"], 5, "the window goes back to its desktop")
+                after = s.window() or after
+                check(after["workspace"] == before["workspace"], "on its desktop again: %s, was %s" % (after["workspace"], before["workspace"]))
+                f, g = after["frame"], before["frame"]
+                check(all(round(f[k]) == round(g[k]) for k in ("x", "y", "w", "h")), "at its place again: %s, was %s" % (f, g))
+                check(os.path.exists(os.path.join(s.home, "state", "nova", "layout.json")), "the snapshot is in NovaOS's own state folder")
+
+        print("NovaOS stopped on purpose, the supervisor ends:")
+        s.stop_comp(signal.SIGTERM)
+        try:
+            # nova-hold ends as soon as its compositor does (a second at
+            # most); 10 s is a loaded machine, past it the check fails.
+            code = s.supervisor.wait(timeout=10)
+            # The holder ends with its compositor's code: a headless NovaOS
+            # ends through its own end on SIGTERM, 0 (c08bc256).
+            check(code == 0, "the supervisor ends (code %d)" % code)
+        except subprocess.TimeoutExpired:
+            check(False, "the supervisor ends")
+        check(not os.path.exists(s.mark), "and removes the session's mark")
+        check(not os.path.exists(os.path.join(s.runtime, s.socket)), "and the socket it held")
+        began = time.time()
+        try:
+            code = s.app.wait(timeout=PROMPT)
+            check(code == 0, "the app exits at once (code %d, %.1f s)" % (code, time.time() - began))
+        except subprocess.TimeoutExpired:
+            check(False, "the app exits within %d s of the session's end" % PROMPT)
+        check("the session ended" in s.log(), "and says why")
+    finally:
+        s.close()
+    print("logs: %s" % OUT)
+    if failures:
+        print("%d FAILED" % len(failures))
+        sys.exit(1)
+    print("all ok")
+
+
+if __name__ == "__main__":
+    main()

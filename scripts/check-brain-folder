@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that Помощник notices a chat whose folder went and moves it on
+(#1010, `docs/system-brain/window.md` «Папка чата пропала») against a
+headless NovaOS with `fake_agentd`:
+
+- a chat in a Claude Desktop worktree (`<base>/NovaOS-<hash>/<name>`, the
+  repository `<base>/NovaOS` beside it) whose folder was deleted: shown, it
+  says «Папки чата больше нет», the folder chip «Нет папки», and offers
+  «Пересоздать», «Другая папка…», «Домашняя папка»;
+- «Пересоздать»: the service makes the folder again (fake_agentd: a
+  folder), and the card goes;
+- the folder deleted again, a message typed and sent: it does not go, it
+  stays in the draft, and the card is back;
+- «Домашняя папка»: the chat moves to the home folder, the card goes and
+  the draft is still there to send.
+
+Frames of each state stay in OUT_DIR.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/check-brain-folder [OUT_DIR]
+
+Needs a GPU render node, dbus-run-session and gdbus.
+"""
+
+import json
+import os
+import shutil
+import socket
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import Checks, Desk, own_session_bus  # noqa: E402
+
+GONE = "Папки чата больше нет"
+REMAKE = "Пересоздать"
+OTHER = "Другая папка…"
+HOME = "Домашняя папка"
+TITLE = "Чат в удалённом рабочем дереве"
+SAID = "проверка: папки нет"
+
+c = Checks()
+
+
+def having(nodes, words, role=""):
+    return next((n for n in nodes if words in n.name and role in n.role), None)
+
+
+def shot(d, b, name):
+    d.shot(name, "--window", b.window()["id"], "--frame")
+
+
+def request(sock, req):
+    """One request on a fresh connection of our own: its reply."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(sock)
+        s.sendall((json.dumps(req) + "\n").encode())
+        return json.loads(s.makefile().readline())
+
+
+def main():
+    own_session_bus()
+    from brain_desk import Brain  # after the re-run inside its own bus
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="brain-folder-")
+    base = tempfile.mkdtemp(prefix="brain-folder-base-")
+    # The repository and Claude Desktop's folder of its worktrees beside it.
+    os.makedirs(os.path.join(base, "NovaOS", ".git"))
+    cwd = os.path.join(base, "NovaOS-382a17e7dbb51f39", "visual-smoothness")
+    os.makedirs(cwd)
+    with Desk("bf%d" % os.getpid(), out, size=(1600, 1000)) as d:
+        b = Brain(d)
+        try:
+            made = request(b.sock, {"op": "create", "provider": "claude", "cwd": cwd, "model": None, "autonomy": "ask"})
+            chat = made.get("id")
+            c.check(chat is not None, "the chat is made: %s" % made)
+            request(b.sock, {"op": "say", "id": chat, "text": TITLE})
+            shutil.rmtree(cwd)
+
+            print("shown, its folder gone")
+            if not b.open(["--session", str(chat)]):
+                c.check(False, "the Помощник window opens")
+                c.finish(out)
+            b.place(40, 50, 1300, 860)
+            nodes, ok = b.wait_nodes(lambda ns: having(ns, GONE) is not None and having(ns, REMAKE, "button") is not None)
+            c.check(ok, "it says the folder went and offers to make it again")
+            c.check(having(nodes, OTHER, "button") is not None and having(nodes, HOME, "button") is not None, "another folder and the home are offered")
+            shot(d, b, "1-gone")
+
+            print("«Пересоздать»")
+            remake = having(nodes, REMAKE, "button")
+            if remake:
+                d.click(*remake.centre)
+                nodes, ok = b.wait_nodes(lambda ns: having(ns, GONE) is None)
+                c.check(ok, "the card goes")
+                c.check(os.path.isdir(cwd), "the folder is there again")
+                shot(d, b, "2-remade")
+
+            print("gone again: a message stays in the draft")
+            shutil.rmtree(cwd, ignore_errors=True)
+            field = having(nodes, "Сообщение")
+            c.check(field is not None, "the message field is there")
+            if field:
+                d.click(*field.centre)
+                d.type(SAID)
+                d.keys("Return")
+                nodes, ok = b.wait_nodes(lambda ns: having(ns, GONE) is not None)
+                c.check(ok, "sending looked at the folder: the card is back")
+                field = having(nodes, "Сообщение")
+                c.check(field is not None and SAID in field.value, "the message stays in the draft: %r" % (field and field.value))
+                shot(d, b, "3-not-sent")
+
+            print("«Домашняя папка»")
+            home = having(nodes, HOME, "button")
+            if home:
+                d.click(*home.centre)
+                nodes, ok = b.wait_nodes(lambda ns: having(ns, GONE) is None)
+                c.check(ok, "moved: the card goes")
+                listed = request(b.sock, {"op": "list"})
+                now = next((s["cwd"] for s in listed.get("sessions", []) if s["id"] == chat), None)
+                c.check(now == os.path.expanduser("~"), "the chat works in the home folder: %s" % now)
+                field = having(nodes, "Сообщение")
+                c.check(field is not None and SAID in field.value, "the draft is still there to send")
+                shot(d, b, "4-home")
+        finally:
+            b.close()
+            shutil.rmtree(base, ignore_errors=True)
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

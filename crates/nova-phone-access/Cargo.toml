@@ -1,0 +1,20 @@
+[package]
+name = "nova-phone-access"
+description = "Phone access as the person at this computer sets it up: the access file (~/.config/nova/phone.json) and the client of the root authority's calls on the system bus — taken by Settings → Телефон and by nova-agentd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-paths.workspace = true
+# The offer's expiry is read from its encoding (`trust::Offer`).
+nova-phone = { path = "../nova-phone", features = ["contract"] }
+nova-phone-feed = { path = "../nova-phone-feed" }
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[lints]
+workspace = true

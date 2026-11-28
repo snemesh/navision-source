@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that changing desktops slides (`docs/TEST-PLAN.md`, «Плавность»,
+desk-slide): the desktop left goes out to the side as the next one comes
+in, as Spaces do on macOS, instead of the picture changing in one frame.
+
+An orange window (`examples/dialog_client.rs`) stands on desktop 1 and a
+second one on desktop 2. `nova-ctl workspace 2`, every frame drawn
+written (`--frames`, motion by frames): in each, where the first window's
+left edge is across its middle row. A slide catches it on its way left (going to desktop 2) at
+least twice, then gone; back to desktop 1 it comes in from the left. The
+first frame caught midway is kept as `slide-mid.png`, like
+`check-window-motion`. That the desktop then rests and draws nothing is
+`check-motion`'s part.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example dialog_client
+    scripts/check-desk-slide [OUT_DIR]
+"""
+
+import os
+import shutil
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, Checks, Desk, drop_written, metric, need, written  # noqa: E402
+from headless_png import write_png  # noqa: E402
+
+CLIENT = os.environ.get("DIALOG_CLIENT") or os.path.join(RELEASE, "examples", "dialog_client")
+SIZE = (1600, 1000)
+# The dialog client's orange has little blue; the light wallpaper much.
+ORANGE_BLUE = 80
+
+
+def left_edge(png, y, lo=0, hi=None):
+    """The first x on row y that is the client's orange, or None."""
+    for x in range(lo, hi or png.w, 2):
+        if png.rgba(x, y)[2] < ORANGE_BLUE and png.rgba(x, y)[0] > 180:
+            return x
+    return None
+
+
+def switch(d, frames, to, y, rest_x):
+    """Offsets of the first window's left edge in every frame drawn after
+    switching to desktop `to` until it rests (None: not on screen), and the
+    first frame caught midway. Every frame is written and the slide moves
+    by frames drawn (NOVA_MOTION_FRAMES): each step of it is in the folder
+    on any runner. A burst of screenshots after the switch caught the slide
+    once where it asks for twice on a slow runner (run 43202292144)."""
+    drop_written(frames)
+    d.ctl("workspace", to)
+    d.settle()
+    shots = written(frames)
+    seen = [None if (x := left_edge(f, y)) is None else x - rest_x for f in shots]
+    mid = next((shots[i] for i, s in enumerate(seen) if s not in (None, 0) and abs(s) > 4), None)
+    return seen, mid
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-desk-slide-")
+    need(CLIENT, "dialog_client")
+    c = Checks()
+    frames = os.path.join(out, "frames")
+    shutil.rmtree(frames, True)
+    os.makedirs(frames)
+    with Desk("deskslide", out, size=SIZE, args=("--frames", frames), by_frames=True) as d:
+        # No dialog of their own for as long as the check runs.
+        d.spawn([CLIENT, "--title", "one", "--size", "600x400", "--after", "999"])
+        one = d.wait_window(lambda w: w["title"] == "one")
+        d.spawn([CLIENT, "--title", "two", "--size", "600x400", "--after", "999"])
+        two = d.wait_window(lambda w: w["title"] == "two")
+        if not (one and two):
+            raise SystemExit("the test windows did not show, see " + d.log_path)
+        # Below the row the first window is looked for on.
+        d.ctl("move", two["id"], 500, 560, 600, 400)
+        d.ctl("move", two["id"], "--workspace", 2)
+        d.ctl("move", one["id"], 500, 300, 600, 400)
+        d.ctl("workspace", 1)
+        d.settle()
+        rest = d.shot("rest-1")
+        if rest is None:
+            raise SystemExit("no screenshot, see " + d.log_path)
+        f = d.window(lambda w: w["id"] == one["id"])["frame"]
+        y = int(f["y"] + f["h"] / 2)
+        rest.rows()
+        rest_x = left_edge(rest, y)
+        c.check(rest_x is not None and abs(rest_x - f["x"]) <= 8, "the first window stands where it was put: %s, frame at %d" % (rest_x, f["x"]))
+        if rest_x is None:
+            c.finish(out)
+
+        away, mid_away = switch(d, frames, 2, y, rest_x)
+        if mid_away is not None:
+            write_png(os.path.join(out, "slide-mid.png"), mid_away.w, mid_away.h, mid_away.raw())
+        gone = d.shot("rest-2")
+        print("        to desktop 2, left edge offsets: %s" % ", ".join("—" if s is None else str(s) for s in away))
+        back, mid_back = switch(d, frames, 1, y, rest_x)
+        print("        back to desktop 1: %s" % ", ".join("—" if s is None else str(s) for s in back))
+        caught_away = [s for s in away if s not in (None, 0) and abs(s) > 4]
+        caught_back = [s for s in back if s not in (None, 0) and abs(s) > 4]
+        metric("desk_slide_frames_caught_away", len(caught_away), "frames")
+        metric("desk_slide_frames_caught_back", len(caught_back), "frames")
+        c.check(gone is not None and left_edge(gone, y) is None, "on desktop 2 the first window is gone")
+        c.check(len(caught_away) >= 2, "caught sliding out at least twice: %s" % caught_away)
+        c.check(all(s < 0 for s in caught_away), "desktop 1 leaves to the left on the way to desktop 2: %s" % caught_away)
+        c.check(len(caught_back) >= 2, "and caught coming back at least twice: %s" % caught_back)
+        c.check(all(s < 0 for s in caught_back), "coming back it enters from the left: %s" % caught_back)
+        c.check(all(abs(b) >= abs(a) for a, b in zip(caught_away, caught_away[1:])), "going out it only moves on: %s" % caught_away)
+        end = d.shot("rest-back")
+        at = left_edge(end, y) if end else None
+        c.check(at == rest_x, "and it rests where it stood: %s" % at)
+    shutil.rmtree(frames, True)
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

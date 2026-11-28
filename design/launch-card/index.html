@@ -1,0 +1,71 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: FSL-1.1-ALv2 -->
+<!-- Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com> -->
+<html lang="ru"><meta charset="utf-8"><title>Табличка запуска — макет</title>
+<style>
+:root{--ease:cubic-bezier(.3,1.2,.5,1)}
+body{margin:0;font:13px/1.35 system-ui,-apple-system,"Inter",sans-serif;display:grid;grid-template-columns:1fr 1fr;min-height:100vh}
+.scene{position:relative;padding:28px;overflow:hidden;min-height:560px}
+.lt{--glass:rgba(255,255,255,.62);--stroke:rgba(255,255,255,.8);--text:#1B1D2E;--t2:#5D6178;--t3:#8B8FA8;--track:rgba(30,30,80,.10);--shadow:rgba(30,30,80,.28);--acc:#4B5DDF;--accTop:#7F97F8;
+ background:linear-gradient(135deg,#A7BCF8,#D7B3F5 40%,#F8C2AE 75%,#A6DAF6)}
+.dk{--glass:rgba(22,24,40,.62);--stroke:rgba(255,255,255,.10);--text:#ECEEFA;--t2:#A3A8C3;--t3:#757A98;--track:rgba(255,255,255,.10);--shadow:rgba(0,0,0,.55);--acc:#7F97F8;--accTop:#A9B8FF;
+ background:linear-gradient(135deg,#1B1E3F,#2A1B45 45%,#3B2230 80%,#0F2A3D)}
+h2{margin:0 0 4px;font-size:13px;font-weight:600;color:var(--text);opacity:.8}
+.cap{color:var(--t2);font-size:12px;margin:0 0 18px;max-width:420px}
+.glass{background:var(--glass);backdrop-filter:blur(24px) saturate(1.6);-webkit-backdrop-filter:blur(24px) saturate(1.6);
+ border:.5px solid var(--stroke);box-shadow:0 18px 40px -16px var(--shadow),inset 0 1px 0 rgba(255,255,255,.35)}
+.card{width:340px;border-radius:18px;padding:14px 14px 12px;color:var(--text);margin-bottom:18px}
+.head{display:flex;gap:12px;align-items:center}
+.ico{width:40px;height:40px;border-radius:11px;flex:none;display:grid;place-items:center;color:#fff;font-weight:700;font-size:18px;
+ background:linear-gradient(160deg,#3FA9F5,#1453B8);box-shadow:inset 0 1px 0 rgba(255,255,255,.4),0 6px 12px -6px #1453B8}
+.ttl{font-weight:600;font-size:13.5px}
+.sub{color:var(--t2);font-size:12px;margin-top:1px}
+.time{margin-left:auto;align-self:flex-start;color:var(--t3);font-size:11.5px;font-variant-numeric:tabular-nums}
+.bar{height:6px;border-radius:3px;background:var(--track);margin:12px 0 10px;overflow:hidden}
+.bar i{display:block;height:100%;border-radius:3px;background:linear-gradient(90deg,var(--accTop),var(--acc))}
+.bar.ind i{width:35%;animation:slide 1.4s var(--ease) infinite}
+@keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(290%)}}
+.steps{list-style:none;margin:0;padding:0;display:grid;gap:5px;font-size:12px}
+.steps li{display:flex;gap:8px;align-items:center;color:var(--t3)}
+.steps li b{width:14px;height:14px;border-radius:50%;flex:none;display:grid;place-items:center;font-size:9px;border:1.5px solid var(--t3)}
+.steps li.done{color:var(--t2)} .steps li.done b{background:#3FBF8F;border-color:#3FBF8F;color:#fff}
+.steps li.now{color:var(--text);font-weight:500} .steps li.now b{border-color:var(--acc);box-shadow:inset 0 0 0 3px var(--glass),inset 0 0 0 7px var(--acc)}
+.steps .r{margin-left:auto;font-variant-numeric:tabular-nums;color:var(--t3);font-weight:400}
+.foot{display:flex;gap:8px;margin-top:12px}
+.btn{font:inherit;font-size:12px;height:26px;padding:0 12px;border-radius:999px;border:0;color:var(--text);background:var(--track);cursor:pointer}
+.note{margin-top:10px;padding:8px 10px;border-radius:10px;font-size:12px;color:var(--text);background:color-mix(in oklab,var(--acc) 14%,transparent)}
+.mini{display:inline-flex;align-items:center;gap:10px;height:34px;border-radius:999px;padding:0 14px 0 6px;color:var(--text);font-size:12px}
+.mini .ico{width:24px;height:24px;border-radius:7px;font-size:12px}
+.mini .ring{width:14px;height:14px;border-radius:50%;border:2px solid var(--track);border-top-color:var(--acc);animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.lbl{font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:var(--t2);margin:0 0 6px}
+</style>
+<body>
+<script>
+const scenes=[['lt','Светлая'],['dk','Тёмная']];
+const card=(step)=>`
+<div class="card glass">
+ <div class="head"><div class="ico">B</div>
+  <div><div class="ttl">Battle.net запускается</div><div class="sub">${step.sub}</div></div>
+  <div class="time">${step.t}</div></div>
+ <div class="bar ${step.p==null?'ind':''}"><i style="${step.p!=null?'width:'+step.p+'%':''}"></i></div>
+ <ul class="steps">
+  <li class="${step.s>0?'done':'now'}"><b>${step.s>0?'✓':''}</b>Загрузка GE‑Proton 11‑12<span class="r">${step.s>0?'480 МБ':'312 из 480 МБ'}</span></li>
+  <li class="${step.s>1?'done':step.s==1?'now':''}"><b>${step.s>1?'✓':''}</b>Обновление префикса Wine</li>
+  <li class="${step.s==2?'now':''}"><b></b>Открытие окна</li>
+ </ul>
+ ${step.note?`<div class="note">${step.note}</div>`:''}
+ <div class="foot"><button class="btn">Подробнее</button><button class="btn">Остановить</button></div>
+</div>`;
+for(const [cls,name] of scenes){
+ document.write(`<div class="scene ${cls}">
+ <h2>${name} тема</h2>
+ <p class="cap">Карточка над Доком, у иконки запускаемой программы. Появляется, если окна нет дольше 1,5 с, и исчезает с первым окном.</p>
+ <p class="lbl">Идёт загрузка</p>${card({sub:'Первый запуск после обновления Proton',t:'0:12',p:65,s:0})}
+ <p class="lbl">Повторный щелчок во время запуска</p>${card({sub:'Обновляется префикс Wine',t:'0:21',p:null,s:1,note:'Battle.net уже запускается — второй раз не открываем. Обычно это до минуты.'})}
+ <p class="lbl">Свёрнутая (после «Скрыть» или для коротких запусков)</p>
+ <div class="mini glass"><div class="ico">B</div>Battle.net · открывается окно<div class="ring"></div></div>
+ </div>`);
+}
+</script>
+</body></html>

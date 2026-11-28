@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that «Разговор» survives a microphone lost while it listened
+(`crates/nova-brain/src/talk/again.rs`, `docs/VOICE.md`; #1416: the Wi‑Fi
+dropped for 24 s and the whole talk went off) against a headless NovaOS
+with the real `nova-brain` window, `fake_agentd` as its service, and a voice
+service that drops: this script as `nova-voxd` (`--voxd`), in front of
+`nova-voxd --fake`. The first session of the microphone listens and then
+ends with the engine's error, as it does when the network goes; the next
+FAILS asks end with the same error at once (no link); the one after
+listens again. No network, microphone or speaker is touched.
+
+- talk turned on (⌘⇧R) in chat 5: the microphone listens;
+- the session ends with «Нет связи с Soniox: проверьте сеть»: talk stays on
+  (what is kept beside the control socket still names chat 5), the window
+  shows its note (the note's «Настройки голоса»; its words «Микрофон: … —
+  подключаю снова…» are drawn, not named in the accessibility tree: the
+  picture `again.png` shows them) and its journal says why and the pause;
+- the window asks for the microphone again after 1, 2, 4, 8 and 15 s (the
+  times of the voice service's `start` lines), never sooner;
+- the ask that is answered listens: the microphone is on, the line is gone,
+  talk is still kept;
+- with `--give-up` (5 minutes more): no ask is ever answered, and the talk
+  ends with why after `GIVE_UP` — the microphone is off, nothing is kept
+  (`gave-up.png`).
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-voxd -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/check-talk-again [--give-up] [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/). Needs a GPU render
+node, dbus-run-session and gdbus (the accessibility bus is its own).
+"""
+
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+WHY = "Нет связи с Soniox: проверьте сеть"
+# The pauses before each ask, as `talk/again.rs` has them: FIRST doubled up to LONGEST.
+PAUSES = [1, 2, 4, 8, 15]
+# Asks that find no link before one listens again: a pause of each length is seen.
+FAILS = len(PAUSES) - 1
+# How long the first session listens before its link goes.
+LISTENS = 2.0
+# The talk ends after this long without a microphone (`GIVE_UP`), within one more pause.
+GIVE_UP = 5 * 60
+# How much later than its pause an ask may come: the window wakes at the
+# pause's end, the compositor passes the ask on and starts the voice service
+# if it has gone; on a loaded machine that is well under this.
+LATE = 1.5
+
+
+def voxd(argv):
+    """`nova-voxd` that loses its link: JSON lines between the compositor
+    (stdin, stdout) and `nova-voxd --fake`. What it does is told by the
+    journal `NOVA_DROPS_LOG`, so a service started again goes on from there."""
+    journal, real, fails = os.environ["NOVA_DROPS_LOG"], os.environ["NOVA_DROPS_VOXD"], int(os.environ["NOVA_DROPS_FAILS"])
+    child = subprocess.Popen([real, "--fake", *argv], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+    out_lock, state_lock = threading.Lock(), threading.Lock()
+    dropped = set()
+
+    def note(what, **more):
+        with open(journal, "a") as f:
+            f.write(json.dumps(dict(more, t=time.monotonic(), what=what), ensure_ascii=False) + "\n")
+
+    def asked():
+        with open(journal) as f:
+            return sum(1 for line in f if json.loads(line)["what"] == "start")
+
+    def say(msg):
+        with out_lock:
+            sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+    def to_child(line):
+        try:
+            child.stdin.write(line)
+            child.stdin.flush()
+        except (BrokenPipeError, ValueError):
+            pass
+
+    def lose(sid):
+        """Session `sid`'s link goes: the engine's error, then its end."""
+        with state_lock:
+            if sid in dropped:
+                return
+            dropped.add(sid)
+        note("lost", id=sid)
+        say({"kind": "event", "id": sid, "event": {"error": WHY}})
+        say({"kind": "event", "id": sid, "event": "exited"})
+        to_child(json.dumps({"op": "cancel", "id": sid}) + "\n")
+
+    def from_child():
+        for line in child.stdout:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                msg = {}
+            sid = msg.get("id")
+            with state_lock:
+                gone = sid in dropped
+            if gone and msg.get("kind") == "event":
+                continue
+            with out_lock:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+            if msg.get("kind") == "event" and msg.get("event") == "recording" and sid == first[0]:
+                note("listens", id=sid)
+                threading.Timer(LISTENS, lose, [sid]).start()
+            elif msg.get("kind") == "event" and msg.get("event") == "recording":
+                note("listens", id=sid)
+
+    first = [None]
+    threading.Thread(target=from_child, daemon=True).start()
+    for line in sys.stdin:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            msg = {}
+        sid = msg.get("id")
+        # A session of the conversation's microphone; dictation and speech pass.
+        if msg.get("op") == "start" and (msg.get("options") or {}).get("utterances"):
+            n = asked() + 1
+            note("start", id=sid, n=n)
+            if n == 1:
+                first[0] = sid
+            elif fails < 0 or n <= 1 + fails:
+                with state_lock:
+                    dropped.add(sid)
+                note("no link", id=sid, n=n)
+                say({"kind": "ack", "id": sid})
+                say({"kind": "event", "id": sid, "event": {"error": WHY}})
+                say({"kind": "event", "id": sid, "event": "exited"})
+                continue
+        with state_lock:
+            gone = sid in dropped
+        if gone and msg.get("op") in ("stop", "cancel"):
+            say({"kind": "ack", "id": sid})
+            continue
+        to_child(line)
+    child.stdin.close()
+    child.wait()
+
+
+def ask(path, req):
+    """One request on a connection of its own (the control socket)."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(30)
+    s.connect(path)
+    s.sendall((json.dumps(req) + "\n").encode())
+    buf = b""
+    while b"\n" not in buf:
+        chunk = s.recv(1 << 16)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    return json.loads(buf.split(b"\n", 1)[0] or b"{}")
+
+
+def main():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from headless_desk import RELEASE, Checks, Desk, need, own_session_bus, wait_for
+    from brain_desk import Brain
+
+    args = sys.argv[1:]
+    give_up = "--give-up" in args
+    args = [a for a in args if a != "--give-up"]
+    out = args[0] if args else tempfile.mkdtemp(prefix="check-talk-again-")
+    os.makedirs(out, exist_ok=True)
+    real = os.path.join(RELEASE, "nova-voxd")
+    need(real, "nova-voxd (cargo build --release -p nova-voxd)")
+    chat = 5
+    c = Checks()
+    drops = os.path.join(tempfile.mkdtemp(prefix="talk-again-"), "nova-voxd")
+    with open(drops, "w") as f:
+        f.write("#!/bin/sh\nexec %s %s --voxd \"$@\"\n" % (sys.executable, os.path.abspath(__file__)))
+    os.chmod(drops, 0o755)
+    journal = os.path.join(out, "voxd-drops.jsonl")
+    open(journal, "w").close()
+    own_session_bus()
+    settings = {"theme": "light", "dust": False, "motion": False, "speech": {"engine": "soniox", "voice": "Kirill", "agents": False}}
+    env = {"NOVA_VOXD": drops, "NOVA_FAKE_KEYS": "soniox", "NOVA_DROPS_LOG": journal, "NOVA_DROPS_VOXD": real,
+           "NOVA_DROPS_FAILS": "-1" if give_up else str(FAILS)}
+    with Desk("talkagain", out, settings=settings, env=env) as d:
+        b = Brain(d)
+        control = os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket)
+        kept = os.path.join(d.runtime, "nova", "comp-%s.talk.json" % d.socket)
+
+        def listening():
+            return ask(control, {"op": "speech_status"}).get("listening")
+
+        def kept_now():
+            # With whom and paused; an answer being said (`speaking`, #1709) is check-talk-task-words's.
+            try:
+                with open(kept) as f:
+                    k = json.load(f)
+            except (OSError, ValueError):
+                return None
+            k.pop("speaking", None)
+            return k
+
+        def told():
+            with open(journal) as f:
+                return [json.loads(line) for line in f]
+
+        def said(what):
+            return [e for e in told() if e["what"] == what]
+
+        def noted(nodes):
+            """The panel shows its note: only the note has this button."""
+            return any(n.name == "Настройки голоса" for n in nodes)
+
+        def journal_of_window(mark):
+            """The window's own lines with `mark`, colours dropped."""
+            with open(os.path.join(out, "nova-brain.log"), errors="replace") as f:
+                return [line for line in (re.sub(r"\x1b\[[0-9;]*m", "", raw) for raw in f) if mark in line]
+
+        def asked_again():
+            return [int(m.group(1)) for m in (re.search(r"gap_ms=(\d+)", line) for line in journal_of_window("asked for again") if WHY in line) if m]
+
+        c.check(b.open(["--session", str(chat)]) is not None, "the window shows chat %d" % chat)
+        if not b.wait_nodes(bool)[1]:
+            raise SystemExit("Cannot read the Помощник accessibility tree; see " + os.path.join(out, "mcp.txt"))
+        d.keys("super+shift+r")
+        # The voice service's own word: the scripted microphone talks at once, and what
+        # the compositor says of it then is «on» only between its phrases.
+        c.check(wait_for(lambda: said("listens"), alive=d.alive), "⌘⇧R: the microphone listens")
+        c.check(wait_for(lambda: kept_now() == {"with": "chat", "id": chat, "paused": False}, alive=d.alive), "talk about chat %d is kept" % chat)
+
+        c.check(wait_for(lambda: said("lost"), alive=d.alive), "the session's link goes while it listens: «%s»" % WHY)
+        nodes, ok = b.wait_nodes(noted, limit=sum(PAUSES[:3]))
+        c.check(ok, "the window shows its note (%s)" % ("" if ok else [n.name for n in nodes if n.role == "button"]))
+        c.check(d.shot("again") is not None, "its picture: again.png («Микрофон: … — подключаю снова…»)")
+        first_pause = wait_for(lambda: asked_again()[:1] == [PAUSES[0] * 1000], alive=d.alive)
+        c.check(first_pause, "the window's journal: asked for again, why, the first pause (%s)" % asked_again())
+        c.check(kept_now() == {"with": "chat", "id": chat, "paused": False}, "talk stays on: still kept (%s)" % kept_now())
+
+        if give_up:
+            # Nothing ever answers: the talk ends with why. The wait is the
+            # model's own limit and its last pause, not a guess.
+            lost_at = said("lost")[0]["t"]
+            ended = wait_for(lambda: kept_now() is None and listening() == "off", limit=GIVE_UP + PAUSES[-1] + 30, alive=d.alive)
+            after = time.monotonic() - lost_at
+            c.check(bool(ended), "nothing answers: the talk ends, the microphone is off and nothing is kept (after %.0f s)" % after)
+            last = said("start")[-1]["t"] - lost_at
+            in_time = GIVE_UP - PAUSES[-1] <= last <= GIVE_UP + PAUSES[-1] + LATE
+            c.check(in_time, "the last ask came %.1f s after the loss (the limit is %d s)" % (last, GIVE_UP))
+            ends = journal_of_window("talk ends")
+            gave_up = any("gave_up=true" in line and WHY in line for line in ends)
+            c.check(gave_up, "the window's journal: the talk ends with why, given up (%s)" % [line.strip()[-120:] for line in ends])
+            nodes, ok = b.wait_nodes(noted)
+            c.check(ok, "the window shows its note of why")
+            c.check(d.shot("gave-up") is not None, "its picture: gave-up.png («Разговор выключен: …»)")
+            gaps = pauses(told())
+            grew = gaps[:4] == sorted(gaps[:4]) and all(g <= PAUSES[-1] + LATE for g in gaps)
+            c.check(grew, "the pauses grew to %d s and no further: %s" % (PAUSES[-1], " ".join("%.1f" % g for g in gaps)))
+        else:
+            # The last pause is the longest: the answered ask comes after all of them.
+            c.check(wait_for(lambda: len(said("listens")) == 2, limit=sum(PAUSES) + 30, alive=d.alive), "the ask that finds a link listens again")
+            gaps = pauses(told())
+            print("  the pauses before each ask, s: " + " ".join("%.2f" % g for g in gaps))
+            c.check(len(gaps) == len(PAUSES), "%d asks: %d without a link, one answered" % (len(gaps), FAILS))
+            for want, got in zip(PAUSES, gaps):
+                c.check(want <= got <= want + LATE, "asked again after %d s (%.2f s)" % (want, got))
+            c.check(wait_for(lambda: listening() == "on", alive=d.alive), "the microphone is on again")
+            c.check(asked_again() == [p * 1000 for p in PAUSES], "the window's journal: the pauses it took, ms: %s" % asked_again())
+            c.check(len(journal_of_window("the microphone is back")) == 1, "the window's journal: the microphone is back")
+            nodes, ok = b.wait_nodes(lambda ns: bool(ns) and not noted(ns))
+            c.check(ok, "the note is gone")
+            c.check(d.shot("back") is not None, "its picture: back.png")
+            c.check(kept_now() == {"with": "chat", "id": chat, "paused": False}, "talk is still kept (%s)" % kept_now())
+            c.check(b.p.poll() is None, "the window lives")
+        b.close()
+    c.finish(out)
+
+
+def pauses(told):
+    """From each loss of the link to the ask after it, in seconds."""
+    gaps, lost = [], None
+    for e in told:
+        if e["what"] in ("lost", "no link"):
+            lost = e["t"]
+        elif e["what"] == "start" and lost is not None:
+            gaps.append(e["t"] - lost)
+            lost = None
+    return gaps
+
+
+if __name__ == "__main__":
+    if "--voxd" in sys.argv[1:]:
+        voxd([a for a in sys.argv[1:] if a != "--voxd"])
+    else:
+        from check_agent_env import agent_env
+
+        with tempfile.TemporaryDirectory(prefix="talk-again-home-") as home:
+            os.environ.update(agent_env(os.environ, home))
+            main()

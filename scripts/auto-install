@@ -1,0 +1,251 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Install merged main on this machine by itself: the job that
+# .github/workflows/install.yml runs on the build server's own runner after every
+# push to main (docs/AUTO-INSTALL.md). It waits out a game, builds and installs
+# through scripts/promote at the lowest priority, and when the new release
+# needs it restarts NovaOS, leaving a read-only report of the restart
+# (scripts/post-restart-report) in ~/projects/out-live/restart-<sha>/.
+#
+#   scripts/auto-install [SHA]     wait for no game, promote, restart if needed
+#   scripts/auto-install --check   say what it would do, change nothing
+#
+# SHA is the commit whose CI went green: when origin/main has moved past it,
+# nothing is installed now — the newer commit's own green CI installs it.
+#
+# NOVA_REPO is the repository promote builds from (default ~/projects/NovaOS,
+# where promote's own tree lives). NOVA_RESTART says when NovaOS restarts onto
+# the new release: `update` (the default) tells the user and waits until no
+# agent works, no voice conversation is on and the user is away (the screen
+# locked, or no input for a while), so an update never closes windows under
+# someone's hands (#1431); `later` waits for the agents only, `now` restarts
+# at once, `no` never restarts.
+#
+# The restart is decided by $state/apply.json only when promote applied the
+# release and that file is about this very release (`release` = its sha). An
+# apply-release that failed (promote's exit 3) or an apply.json of an older
+# install leaves it unknown: then NovaOS restarts the gentle way above — the
+# only way a new release surely reaches the session — and the job ends red,
+# saying why (#2063).
+#
+# The build runs in a scope of its own: memory running out kills the build,
+# not the runner, and the job says so and builds again with fewer jobs (#2085).
+#
+# For tests (scripts/check-auto-install): NOVA_AUTO_BASE in place of
+# /usr/lib/novaos, NOVA_AUTO_PROMOTE the promote to run, NOVA_AUTO_GAME what
+# counts as a game.
+set -eu
+
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+REPO="${NOVA_REPO:-$HOME/projects/NovaOS}"
+BASE="${NOVA_AUTO_BASE:-/usr/lib/novaos}"
+PROMOTE="${NOVA_AUTO_PROMOTE:-$HERE/promote}"
+state="${XDG_STATE_HOME:-$HOME/.local/state}/nova"
+RESTART="${NOVA_RESTART:-update}"
+# The desk on the monitor, whichever desk this job's environment names: the
+# runner keeps the user manager's environment from when it started, and on
+# 2026-11-02 that was the remote desk's (WAYLAND_DISPLAY=wayland-nova-remote),
+# whose compositor cannot restart — nova-ctl asked it, not the monitor.
+export WAYLAND_DISPLAY=wayland-nova
+unset NOVA_COMP_SOCKET
+# What counts as a game: a heavy build or a restart must not land in one.
+GAME="${NOVA_AUTO_GAME:-Hearthstone|steam_app}"
+# How often to look again while a game runs. There is no event for «the game
+# ended» to wait on; a minute is short next to a game and costs one pgrep.
+GAME_POLL=60
+
+check=
+want=
+case "${1:-}" in
+    --check) check=1 ;;
+    '') ;;
+    *[!0-9a-f]*) sed -n '11,12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+    *) want=$1 ;;
+esac
+
+die() { printf 'auto-install: %s\n' "$*" >&2; exit 1; }
+say() { printf '%s auto-install: %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
+
+# Builds of one install, counting the first, when the kernel kills them for
+# memory: the second runs with a quarter of the jobs. A third would meet the
+# same machine; the job ends red and says who held the memory instead.
+OOM_TRIES=2
+
+# scoped TRY CMD...: CMD in a scope of its own when the user's systemd is
+# there, else as it is. $scope_result is then the scope's Result: `oom-kill`
+# when the kernel killed a process of it for memory.
+scope_result=
+scoped() {
+    scope_result=
+    if ! systemctl --user show-environment >/dev/null 2>&1; then
+        shift
+        "$@"
+        return
+    fi
+    build_unit="nova-install-build-$$-$1"
+    shift
+    build_code=0
+    systemd-run --user --scope --quiet --unit="$build_unit" -p OOMPolicy=stop "$@" || build_code=$?
+    scope_result=$(systemctl --user show -p Result --value "$build_unit.scope" 2>/dev/null) || scope_result=
+    systemctl --user reset-failed "$build_unit.scope" 2>/dev/null || true
+    return "$build_code"
+}
+
+# Who holds the memory now, for the report: the biggest processes and the
+# language servers of agents' CLIs (rust-analyzer), which an idle task keeps.
+hogs() {
+    ps -eo rss=,args= --sort=-rss 2>/dev/null | head -n 8 \
+        | awk '{ rss = $1; $1 = ""; printf "  %5.1f ГБ %s\n", rss / 1048576, substr($0, 2, 110) }'
+    ps -eo rss=,comm= 2>/dev/null | awk '$2 == "rust-analyzer" { n++; s += $1 }
+        END { if (n) printf "  rust-analyzer: %d шт., вместе %.1f ГБ\n", n, s / 1048576 }'
+    free -g 2>/dev/null | sed 's/^/  /'
+}
+
+[ -d "$REPO/.git" ] || [ -f "$REPO/.git" ] || die "нет репозитория $REPO (NOVA_REPO)"
+case "$RESTART" in update | now | later | no) ;; *) die "NOVA_RESTART — update, now, later или no, не $RESTART" ;; esac
+
+# Waits while a game runs; says so once, and once more when it ends.
+no_game() {
+    waited=
+    while pgrep -f "$GAME" >/dev/null 2>&1; do
+        [ -n "$waited" ] || say "идёт игра ($(pgrep -af "$GAME" | head -1 | cut -c1-80)), жду её конца"
+        waited=1
+        sleep "$GAME_POLL"
+    done
+    [ -z "$waited" ] || say "игра закончилась"
+}
+
+if [ -n "$check" ]; then
+    if pgrep -f "$GAME" >/dev/null 2>&1; then say "идёт игра: подождал бы её конца"; fi
+    NOVA_PROMOTE_REPO="$REPO" "$PROMOTE" --check
+    exit 0
+fi
+
+if [ -n "$want" ]; then
+    git -C "$REPO" fetch -q origin main || die "git fetch не удался"
+    main=$(git -C "$REPO" rev-parse --verify 'refs/remotes/origin/main^{commit}')
+    case "$main" in
+        "$want"*) ;;
+        *) say "origin/main ушёл дальше $(printf '%.8s' "$want") (сейчас $(printf '%.8s' "$main")): поставит его зелёный CI"; exit 0 ;;
+    esac
+    if [ "$(readlink -f "$BASE/current")" = "$BASE/releases/$main" ]; then
+        say "$(printf '%.8s' "$main") уже установлен"
+        exit 0
+    fi
+fi
+
+no_game
+say "promote из $REPO, самый низкий приоритет"
+# Lowest CPU and disk priority: the build must not take frames from the desk
+# the user works at. Root comes the way promote takes it: through nova-sudo,
+# whose polkit rule lets this user install without a dialog (plain sudo here
+# asks for a password, which an unattended job cannot give).
+#
+# The build runs in a scope of its own (#2085). When memory runs out, the
+# kernel kills the biggest process — a rustc of the build — and systemd stops
+# the unit it is in (OOMPolicy=stop). In the runner's own unit that stopped
+# the runner: the job ended «canceled», said nothing and installed nothing
+# until someone started it again. In its own scope only the build ends; this
+# job sees why (the scope's Result is `oom-kill`), says who held the memory
+# and builds once more with fewer jobs: the build is incremental, and fewer
+# rustc at once need less memory at their peak.
+#
+# Exit 3: installed, but not applied to what runs; exit 4: installed and
+# applied, but packages the release needs did not install; exit 5: installed and
+# applied, but root's services were not refreshed; exit 6: installed, but not
+# the programs that were built, and nothing applied (scripts/promote).
+promoted=0
+oom=
+try=1
+while :; do
+    promoted=0
+    scoped "$try" env NOVA_PROMOTE_REPO="$REPO" nice -n 19 ionice -c 3 "$PROMOTE" || promoted=$?
+    [ "$scope_result" = oom-kill ] || break
+    say "сборку убило ядро: не хватило памяти (OOM, попытка $try). Больше всего памяти держали:"
+    hogs
+    [ "$try" -lt "$OOM_TRIES" ] || {
+        oom=1
+        break
+    }
+    try=$((try + 1))
+    jobs=$(( $(nproc) / 4 ))
+    [ "$jobs" -ge 2 ] || jobs=2
+    export CARGO_BUILD_JOBS="$jobs"
+    say "собираю ещё раз, $jobs потоков сборки вместо $(nproc)"
+done
+[ -z "$oom" ] || die "сборку дважды убило ядро из-за нехватки памяти (OOM): ничего нового не установлено; кто держал память — выше"
+packages=
+case "$promoted" in
+    0 | 3) ;;
+    4) packages="недостающие пакеты не поставились (см. выше)" ;;
+    5) packages="службы root (nova-rootd, nova-wifid, nova-phone-authd) не обновились или работают на прежней программе (какие и что делать — в итоге promote выше)" ;;
+    6) die "promote установил новую версию ($(basename "$(readlink -f "$BASE/current")")), но проверка установленных программ или их команд не прошла (подробности выше): к работающему NovaOS она не применена, перезапуска нет" ;;
+    *) die "promote не прошёл (код $promoted): ничего нового не установлено" ;;
+esac
+
+sha=$(basename "$(readlink -f "$BASE/current")")
+short=$(printf '%.8s' "$sha")
+apply="$state/apply.json"
+# Why apply.json cannot decide the restart; empty when it can.
+unknown=
+if [ "$promoted" -eq 3 ]; then
+    unknown="apply-release не прошёл (см. выше), $apply не об этой установке"
+elif [ ! -f "$apply" ]; then
+    unknown="нет $apply"
+else
+    about=$(sed -n 's/^ *"release": *"\([^"]*\)".*/\1/p' "$apply" | head -n 1)
+    [ "$about" = "$sha" ] || unknown="$apply — о релизе ${about:-без sha}, а установлен $sha"
+fi
+# Ends the job: red when the restart was decided without apply.json, so the
+# install's report says that apply did not go as it should.
+finish() {
+    [ -z "$packages" ] || say "ВНИМАНИЕ: $short установлен, но $packages"
+    [ -n "$unknown" ] || [ -n "$packages" ] || exit 0
+    [ -z "$unknown" ] || say "ВНИМАНИЕ: $short установлен, но решение о перезапуске принято без apply.json: $unknown"
+    exit 1
+}
+if [ -n "$unknown" ]; then
+    say "$short установлен, но нужен ли перезапуск NovaOS, неизвестно ($unknown): перезапускаю, как для нужного — так новая версия точно дойдёт до сеанса"
+elif ! grep -q '"restart_needed": *true' "$apply"; then
+    say "$short установлен, перезапуск NovaOS не нужен"
+    finish
+fi
+if [ "$RESTART" = no ]; then
+    say "$short установлен; нужен перезапуск NovaOS, но NOVA_RESTART=no"
+    finish
+fi
+
+ctl="$BASE/current/target/release/nova-ctl"
+[ -x "$ctl" ] || die "нет $ctl"
+# The game may have started during the build.
+no_game
+# No NovaOS on the monitor (the login screen): the next login runs the new one.
+if ! "$ctl" restart status >/dev/null 2>&1; then
+    say "$short установлен; NovaOS на мониторе не запущен — новая версия начнёт работать при входе"
+    finish
+fi
+# The report is its own unit: the restart may end this job with the session,
+# or come hours later. One report waits at a time: an older install's, still
+# waiting for its restart, gives way to this one (the same restart brings both).
+unit="nova-post-restart-$short"
+systemctl --user stop 'nova-post-restart-*.service' 2>/dev/null || true
+systemctl --user reset-failed "$unit" 2>/dev/null || true
+systemd-run --user --quiet --collect --unit "$unit" \
+    "$BASE/current/scripts/post-restart-report" "$sha" \
+    || die "не удалось запустить $unit"
+report="отчёт — $unit, ~/projects/out-live/restart-$short/post-restart.txt"
+if [ "$RESTART" = now ]; then
+    say "$short установлен, перезапускаю NovaOS сейчас (NOVA_RESTART=now); $report"
+    "$ctl" restart now
+    finish
+fi
+# A NovaOS older than `update` refuses it: nothing restarts then, rather than
+# a restart that might cut a conversation off; its next restart brings this.
+if ! answer=$("$ctl" restart "$RESTART" 2>&1); then
+    systemctl --user stop "$unit" 2>/dev/null || true
+    say "$short установлен; NovaOS на мониторе не умеет ждать момента для обновления ($answer): не перезапускаю, новая версия начнёт работать с ближайшим перезапуском NovaOS"
+    finish
+fi
+say "$short установлен; перезапуск NovaOS ждёт своего момента ($RESTART), пользователь предупреждён: $answer; $report"
+finish

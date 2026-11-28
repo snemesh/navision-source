@@ -1,0 +1,22 @@
+[package]
+name = "nova-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-panic.workspace = true
+nova-agent = { path = "../nova-agent" }
+nova-brain = { path = "../nova-brain" }
+libc = "0.2"
+nova-ipc.workspace = true
+nova-record = { path = "../nova-record" }
+nova-keep = { path = "../nova-keep" }
+nova-launch.workspace = true
+nova-paths.workspace = true
+nova-system = { path = "../nova-system" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

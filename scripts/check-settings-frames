@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Golden frames of every Settings section: the rework must not change a pixel.
+
+Each frame is a headless NovaOS of its own started with `nova-comp
+--settings N` (the section by its index, as `--settings` takes it), star dust
+and the satin's drift off, a fixed wallpaper (dawn) and accent (indigo), in
+the light and the dark theme at scale 1, and a couple at scale 2. Every
+section is shot once the screen stops changing (`nova-ctl settle`, then
+shots until two in a row are the same). Everything is compared but the
+corner of the top bar with the clock and the date (CLOCK_MASK), which
+change every minute.
+
+    cargo build --release --workspace --bins --examples
+    scripts/check-settings-frames --record DIR      # write the goldens + manifest.json
+    scripts/check-settings-frames [--against DIR] [OUT_DIR]
+                                                     # compare (DIR defaults to
+                                                     # docs/test-baseline/settings-frames)
+
+--record DIR writes one PNG per section, theme and scale and manifest.json
+(section, size, sha256 of the pixels, the clock's corner left out); with
+--pngs-to DIR2 the PNGs go to DIR2 and the manifest says where. Compare mode
+renders the same frames into OUT_DIR (a temporary folder by default):
+the same pixels → ok; different → FAIL with the count of differing pixels and
+OUT_DIR/<frame>.diff.png (the differences red over a dimmed frame). Without
+the golden PNG at hand only the hash is compared.
+--only SUBSTR keeps the frames whose name has SUBSTR (may repeat).
+
+The binaries come from $CARGO_TARGET_DIR (else target/), NOVA_COMP and
+NOVA_CTL override them. Needs a GPU render node. Every desktop runs in a
+private XDG_RUNTIME_DIR and config home: the desktop on the monitor is never
+touched. The voice service is `nova-voxd --fake`, the system service
+`nova-sysd --fake` (the headless backend's own), and `claude` / `codex` are
+fakes signed in as check@example.com / ChatGPT (the real ones would show
+the user's account).
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, ROOT, UI_WAIT, Checks, Desk, need, wait_for  # noqa: E402
+from headless_png import Png, write_png  # noqa: E402
+
+VOXD = os.path.join(RELEASE, "nova-voxd")
+DEFAULT_DIR = os.path.join(ROOT, "docs", "test-baseline", "settings-frames")
+
+# Settings' sections in the order `--settings N` indexes them
+# (the registry of crates/nova-settings/src/lib.rs on
+# main, 2026-10-26). Compare mode takes the list from the manifest, so a
+# reorder or a lost section shows up as a changed frame, not a silent skip.
+SECTIONS = [
+    ("appearance", "Внешний вид"), ("wallpaper", "Обои"), ("dock", "Стол и Док"), ("mouse", "Мышь и трекпад"),
+    ("wifi", "Wi‑Fi"), ("bluetooth", "Bluetooth"), ("keyboard", "Клавиатура"), ("shortcuts", "Сочетания"),
+    ("assistant", "Помощник"), ("voice", "Голосовой ввод"), ("speech", "Голос"), ("screenshots", "Снимки экрана"),
+    ("monitors", "Мониторы"), ("terminal", "Терминал"),
+]
+THEMES = ("light", "dark")
+# Frames also shot at scale 2 (section index, theme): the sidebar and the
+# grouped list (appearance), and the longest list of rows (shortcuts).
+SCALE2 = ((0, "light"), (7, "dark"))
+# Logical size of the headless output: a common laptop screen, big enough
+# for the Settings window with room around it.
+SIZE = (1440, 900)
+# Fixed look: what the frames do not depend on is pinned here, nothing is
+# left to the defaults of the day ("system" theme follows the clock, the
+# dust twinkles, the satin drifts).
+LOOK = {"accent": "indigo", "wallpaper": "dawn", "dust": False, "motion": False, "dock": "always", "bar": "full"}
+# The corner left out of the comparison (logical px: width from the right
+# edge, height from the top): the top bar's pill with the clock and the
+# date, which change every minute, and its glass and shadow below it.
+# Measured by shooting one frame across a minute's turn (2026-10-26, 1440
+# wide): the pixels that changed were x >= 1181, y <= 102 at scale 1 (the
+# same doubled at scale 2); the margin covers a longer date. The rest of
+# the bar (desktops, the title, the status icons) is compared.
+CLOCK_MASK = (300, 130)
+# Largest difference of one colour channel that still counts as the same
+# pixel. 0: the headless frames are bit-identical run to run on one GPU and
+# driver. Raise it (NOVA_FRAME_TOLERANCE) only to compare across GPUs or
+# Mesa versions, whose blending rounds a unit apart.
+TOLERANCE = int(os.environ.get("NOVA_FRAME_TOLERANCE", "0"))
+# Shots taken, after `nova-ctl settle`, until two in a row are the same: a
+# section that fills in late (the fake Wi‑Fi's networks, the fonts of the
+# terminal, the voices) changes a frame or two after it first stops. More
+# than this and the section is not still: that is reported, not hidden.
+STABLE_SHOTS = 8
+# How long the screen must keep still for `nova-ctl settle` (ms): the same
+# as a person's glance; the section's own animations (a switch sliding)
+# last 250 ms at most.
+SETTLE_QUIET_MS = 400
+# Pointer parked at the left edge, halfway down, over the wallpaper: no
+# hover on the Settings window, no hot corner, no dock.
+PARK = (2, SIZE[1] // 2)
+
+
+def frames():
+    out = []
+    for theme in THEMES:
+        for i, (slug, name) in enumerate(SECTIONS):
+            out.append({"frame": "%02d-%s-%s-s1" % (i, slug, theme), "index": i, "section": slug, "title": name, "theme": theme, "scale": 1})
+    for i, theme in SCALE2:
+        slug, name = SECTIONS[i]
+        out.append({"frame": "%02d-%s-%s-s2" % (i, slug, theme), "index": i, "section": slug, "title": name, "theme": theme, "scale": 2})
+    return out
+
+
+def fake_voxd(folder):
+    path = os.path.join(folder, "nova-voxd-fake")
+    with open(path, "w") as f:
+        f.write("#!/bin/sh\nexec %s --fake \"$@\"\n" % VOXD)
+    os.chmod(path, 0o755)
+    return path
+
+
+def mask_of(png, scale):
+    """The clock's corner of `png` in its pixels: x0, y0, x1, y1 (exclusive)."""
+    w, h = CLOCK_MASK
+    return [max(0, png.w - w * scale), 0, png.w, min(png.h, h * scale)]
+
+
+def masked(png, mask):
+    """The pixel bytes of `png` with `mask` zeroed."""
+    x0, y0, x1, y1 = mask
+    rows, stride, bpp = bytearray(png.rows()), png.w * png.bpp, png.bpp
+    blank = bytes((x1 - x0) * bpp)
+    for y in range(y0, y1):
+        rows[y * stride + x0 * bpp:y * stride + x1 * bpp] = blank
+    return bytes(rows)
+
+
+def fake_agents(folder):
+    """A folder of fake `claude` and `codex` CLIs, put first in PATH: the
+    Помощник section shows who is signed in, which the real CLIs answer
+    with the user's own account (and at their own pace). These answer
+    at once, signed in as nobody real; anything else they are asked
+    (models) they do not know, so Settings shows its defaults."""
+    bin_dir = os.path.join(folder, "agents-bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    for name, body in (("claude", 'if [ "$1 $2" = "auth status" ]; then echo \'{"loggedIn":true,"authMethod":"claude.ai","email":"check@example.com","subscriptionType":"max"}\'; exit 0; fi\nexit 1\n'),
+                       ("codex", 'if [ "$1 $2" = "login status" ]; then echo "Logged in using ChatGPT" >&2; exit 0; fi\nexit 1\n')):
+        path = os.path.join(bin_dir, name)
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n" + body)
+        os.chmod(path, 0o755)
+    return bin_dir
+
+
+def digest(png, mask):
+    return hashlib.sha256(masked(png, mask)).hexdigest()
+
+
+def shoot(spec, out, logs, checks):
+    """The frame of `spec` in `out`/<frame>.png once still; its Png, or None."""
+    name, scale = spec["frame"], spec["scale"]
+    settings = dict(LOOK, theme=spec["theme"])
+    folder = os.path.join(logs, name)
+    with Desk("sf%d" % os.getpid(), folder, size=SIZE, scale=scale, settings=settings, args=["--settings", str(spec["index"])],
+              env={"NOVA_VOXD": fake_voxd(logs), "NOVA_SYSD_FAKE": "", "PATH": fake_agents(logs) + os.pathsep + os.environ.get("PATH", "")}) as d:
+        if not wait_for(lambda: d.ctl("version").returncode == 0, alive=d.alive):
+            checks.check(False, "%s: nova-comp answers (waited %.0f s), see %s" % (name, UI_WAIT, d.log_path))
+            return None
+        d.ctl("pointer", *PARK)
+        path = os.path.join(out, name + ".png")
+        last, shots = None, 0
+        while shots < STABLE_SHOTS:
+            d.ctl("settle", SETTLE_QUIET_MS)
+            r = d.ctl("screenshot", path)
+            shots += 1
+            if r.returncode != 0 or not os.path.exists(path):
+                checks.check(False, "%s: screenshot (%s)" % (name, (r.stderr or r.stdout).strip()))
+                return None
+            png = Png(path)
+            h = digest(png, mask_of(png, scale))
+            if h == last:
+                return png
+            last = h
+        checks.check(False, "%s: the frame never kept still (%d shots, each after %d ms of quiet)" % (name, STABLE_SHOTS, SETTLE_QUIET_MS))
+        return png
+
+
+def diff(old, new, mask, path):
+    """Pixels out of `mask` whose channels differ by more than TOLERANCE:
+    their count and bounding box; `path` gets the new frame dimmed with
+    those pixels red."""
+    w, h, bpp = new.w, new.h, new.bpp
+    a, b = masked(old, mask), masked(new, mask)
+    stride = w * bpp
+    dim = bytes(40 + v * 35 // 100 for v in range(256))
+    img = bytearray(w * h * 4)
+    count, box = 0, None
+    for y in range(h):
+        ra, rb = a[y * stride:(y + 1) * stride], b[y * stride:(y + 1) * stride]
+        if bpp == 4:
+            row = bytearray(rb.translate(dim))
+            row[3::4] = b"\xff" * w
+        else:
+            row = bytearray(w * 4)
+            for c in range(3):
+                row[c::4] = rb[c::3].translate(dim)
+            row[3::4] = b"\xff" * w
+        if ra != rb:
+            for x in range(w):
+                pa, pb = ra[x * bpp:x * bpp + bpp], rb[x * bpp:x * bpp + bpp]
+                if pa != pb and max(abs(p - q) for p, q in zip(pa, pb)) > TOLERANCE:
+                    count += 1
+                    row[x * 4:x * 4 + 4] = b"\xff\x20\x20\xff"
+                    box = (x, y, x, y) if box is None else (min(box[0], x), min(box[1], y), max(box[2], x), max(box[3], y))
+        img[y * w * 4:(y + 1) * w * 4] = row
+    if count:
+        write_png(path, w, h, bytes(img))
+    return count, box
+
+
+def record(args, checks):
+    dest = os.path.abspath(args.record)
+    pngs = os.path.abspath(args.pngs_to) if args.pngs_to else dest
+    os.makedirs(dest, exist_ok=True)
+    os.makedirs(pngs, exist_ok=True)
+    logs = tempfile.mkdtemp(prefix="settings-frames-logs-")
+    manifest = {"about": "Golden frames of Settings (scripts/check-settings-frames). sha256 is of the unfiltered RGBA pixels, the mask (x0, y0, x1, y1: the clock's corner) zeroed.",
+                "size": list(SIZE), "look": LOOK, "clock_mask_logical": list(CLOCK_MASK), "frames": []}
+    if pngs != dest:
+        manifest["png_dir"] = pngs
+    for spec in selected(frames(), args.only):
+        png = shoot(spec, pngs, logs, checks)
+        if png is None:
+            continue
+        mask = mask_of(png, spec["scale"])
+        entry = dict(spec, png=spec["frame"] + ".png", width=png.w, height=png.h, mask=mask, sha256=digest(png, mask))
+        manifest["frames"].append(entry)
+        checks.check(True, "%s recorded (%dx%d)" % (spec["frame"], png.w, png.h))
+    with open(os.path.join(dest, "manifest.json"), "w") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=1)
+        f.write("\n")
+    shutil.rmtree(logs, True)
+    return dest
+
+
+def selected(specs, only):
+    return [s for s in specs if not only or any(o in s["frame"] for o in only)]
+
+
+def compare(args, checks):
+    base = os.path.abspath(args.against)
+    with open(os.path.join(base, "manifest.json")) as f:
+        manifest = json.load(f)
+    if manifest.get("size") != list(SIZE) or manifest.get("look") != LOOK:
+        checks.check(False, "the manifest was recorded at another size or look (%s, %s)" % (manifest.get("size"), manifest.get("look")))
+    png_dirs = [base] + ([manifest["png_dir"]] if manifest.get("png_dir") else [])
+    out = args.out or tempfile.mkdtemp(prefix="settings-frames-")
+    os.makedirs(out, exist_ok=True)
+    logs = os.path.join(out, "logs")
+    os.makedirs(logs, exist_ok=True)
+    for want in selected(manifest["frames"], args.only):
+        spec = {k: want[k] for k in ("frame", "index", "section", "title", "theme", "scale")}
+        png = shoot(spec, out, logs, checks)
+        if png is None:
+            continue
+        name = want["frame"]
+        if (png.w, png.h) != (want["width"], want["height"]):
+            checks.check(False, "%s: %dx%d, the golden is %dx%d" % (name, png.w, png.h, want["width"], want["height"]))
+            continue
+        if digest(png, want["mask"]) == want["sha256"]:
+            checks.check(True, "%s the same" % name)
+            continue
+        golden = next((os.path.join(d, want["png"]) for d in png_dirs if os.path.exists(os.path.join(d, want["png"]))), None)
+        if golden is None:
+            checks.check(False, "%s differs (hash; no golden PNG at hand for a pixel count)" % name)
+            continue
+        count, box = diff(Png(golden), png, want["mask"], os.path.join(out, name + ".diff.png"))
+        if count == 0:
+            checks.check(True, "%s the same within ±%d per channel" % (name, TOLERANCE))
+        else:
+            checks.check(False, "%s: %d pixels differ in x %d..%d, y %d..%d, see %s" % (name, count, box[0], box[2], box[1], box[3], os.path.join(out, name + ".diff.png")))
+    return out
+
+
+def main():
+    p = argparse.ArgumentParser(description="Golden frames of every Settings section.")
+    p.add_argument("--record", metavar="DIR")
+    p.add_argument("--pngs-to", metavar="DIR2")
+    p.add_argument("--against", metavar="DIR", default=DEFAULT_DIR)
+    p.add_argument("--only", action="append", default=[])
+    p.add_argument("out", nargs="?")
+    args = p.parse_args()
+    need(VOXD, "nova-voxd")
+    checks = Checks()
+    out = record(args, checks) if args.record else compare(args, checks)
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

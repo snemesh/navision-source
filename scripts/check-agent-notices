@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the Помощник's banners (`docs/BRAIN-UI.md`, «Уведомления»;
+`docs/TEST-PLAN.md` § 24.14) against a headless NovaOS:
+
+- a session finished while no Помощник shows it: a banner at the top
+  right, gone by itself after a while;
+- a session waits for an approval: a banner that stays until the service
+  says it was answered;
+- a burst of news is one banner;
+- a click on the banner opens the Помощник on that session
+  (`nova-brain --session ID`);
+- news of the session the focused Помощник shows: no banner; another
+  session's: a banner.
+
+The service is this script: it answers the compositor's watching
+connection (`{"op":"watch"}`) and sends it notices as `nova-agentd` does;
+every other connection (the Помощник window's) goes through to
+`fake_agentd`, and the script names its process from the socket
+(SO_PEERCRED), as the real service fills `Notice::seen_by`.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/check-agent-notices [OUT_DIR]
+
+Needs a GPU render node.
+"""
+
+import json
+import os
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import Checks, Desk, wait_for  # noqa: E402
+from brain_desk import BRAIN, BUILD, FAKE  # noqa: E402
+
+c = Checks()
+# How long news that needs nothing stays (`agents::notices::rules::SHOWN`).
+SHOWN = 6.0
+
+
+class Service:
+    """The service's socket: watchers are this script's, the rest fake_agentd's."""
+
+    def __init__(self, path, upstream):
+        self.path, self.upstream = path, upstream
+        self.lock = threading.Lock()
+        self.watchers, self.pids = [], set()
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(path)
+        self.srv.listen(16)
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                conn, _ = self.srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
+
+    def serve(self, conn):
+        f = conn.makefile("rb")
+        first = f.readline()
+        if not first:
+            return
+        if json.loads(first).get("op") == "watch":
+            conn.sendall(line({"kind": "summary", "summary": {"sessions": 3, "working": 0, "waiting": 0}}))
+            with self.lock:
+                self.watchers.append(conn)
+            for _ in f:
+                pass
+            return
+        pid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))[0]
+        with self.lock:
+            self.pids.add(pid)
+        up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        up.connect(self.upstream)
+        up.sendall(first)
+
+        def back():
+            try:
+                while True:
+                    data = up.recv(65536)
+                    if not data:
+                        break
+                    conn.sendall(data)
+            except OSError:
+                pass
+            conn.close()
+        threading.Thread(target=back, daemon=True).start()
+        try:
+            for piece in f:
+                up.sendall(piece)
+        except OSError:
+            pass
+        up.close()
+
+    def watching(self):
+        with self.lock:
+            return bool(self.watchers)
+
+    def notice(self, id, kind, title="", text="", seen_by=(), spoken=False):
+        n = {"id": id, "kind": kind, "title": title, "text": text, "seen_by": list(seen_by), "spoken": spoken}
+        data = line({"kind": "notice", "notice": n})
+        with self.lock:
+            for w in self.watchers:
+                w.sendall(data)
+
+    def close(self):
+        self.srv.close()
+
+
+def line(m):
+    return (json.dumps(m, ensure_ascii=False) + "\n").encode()
+
+
+def hits(d, action):
+    """The chrome's places doing `action` (`nova-ctl hits --json FILTER`)."""
+    try:
+        return json.loads(d.ctl("hits", "--json", action).stdout)
+    except json.JSONDecodeError:
+        return []
+
+
+def banners(d):
+    """The banner's body (a click opens its session)."""
+    return [h for h in hits(d, "Notice") if h["action"] == "Notice(Open)"]
+
+
+def no_banner_for(d, secs):
+    """No banner shows during `secs` (it would come within a frame of the news)."""
+    until = time.time() + secs
+    while time.time() < until:
+        if banners(d):
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="agent-notices-")
+    for path in (FAKE, BRAIN):
+        if not os.path.exists(path):
+            raise SystemExit("%s is missing: %s" % (path, BUILD))
+    with Desk("an%d" % os.getpid(), out) as d:
+        nova = os.path.join(d.runtime, "nova")
+        os.makedirs(nova, mode=0o700, exist_ok=True)
+        upstream = os.path.join(nova, "fake.sock")
+        d.spawn([FAKE, upstream], log="fake_agentd.log")
+        if not wait_for(lambda: os.path.exists(upstream), alive=d.alive):
+            raise SystemExit("fake_agentd did not listen")
+        svc = Service(os.path.join(nova, "agent.sock"), upstream)
+        try:
+            c.check(bool(wait_for(svc.watching, alive=d.alive)), "the compositor watches the service")
+
+            print("finished, nobody looking")
+            svc.notice(4, "finished", "тесты NovaOS", "Все 12 тестов зелёные.")
+            ok = wait_for(lambda: banners(d), alive=d.alive)
+            c.check(bool(ok), "a banner for a finished session")
+            if ok:
+                b = ok[0]
+                c.check(b["x"] + b["w"] > 1600 - 40 and b["y"] < 80, "at the top right: %s" % b)
+                d.shot("1-finished")
+            t0 = time.time()
+            gone = wait_for(lambda: not banners(d), SHOWN + 10, alive=d.alive)
+            c.check(bool(gone) and time.time() - t0 >= SHOWN - 1.5, "it goes by itself after a while (%.1f s)" % (time.time() - t0))
+
+            print("approval")
+            svc.notice(4, "approval", "тесты NovaOS", "$ sudo apt install ripgrep")
+            c.check(bool(wait_for(lambda: banners(d), alive=d.alive)), "a banner for an approval")
+            time.sleep(SHOWN + 1)
+            c.check(bool(banners(d)), "it stays while the approval waits")
+            d.shot("2-approval")
+            svc.notice(4, "over")
+            c.check(bool(wait_for(lambda: not banners(d), alive=d.alive)), "answered elsewhere: the banner goes")
+
+            print("burst")
+            for i in (1, 2, 3):
+                svc.notice(i, "finished", "сессия %d" % i)
+            # The three join one banner: its words say how many more came.
+            ok = wait_for(lambda: any("и ещё 2" in h["label"] for h in banners(d)), alive=d.alive)
+            c.check(bool(ok) and len(banners(d)) == 1, "a burst is one banner with «и ещё 2»: %s" % [h["label"] for h in banners(d)])
+            d.shot("3-burst")
+            close = (hits(d, "Notice(Close)") or [None])[0]
+            if close:
+                d.click(close["x"] + close["w"] / 2, close["y"] + close["h"] / 2)
+                c.check(bool(wait_for(lambda: not banners(d), alive=d.alive)), "the cross puts it all away")
+
+            print("click opens the session")
+            svc.notice(1, "approval", "Install Docker", "$ sudo apt install docker.io")
+            ok = wait_for(lambda: banners(d), alive=d.alive)
+            if ok:
+                b = ok[0]
+                d.click(b["x"] + 80, b["y"] + b["h"] - 8)
+                w = d.wait_window(lambda w: w.get("app_id") == "nova-brain")
+                c.check(w is not None, "a click opens the Помощник")
+                with open(d.log_path) as f:
+                    c.check("--session 1" in f.read(), "on that session (nova-brain --session 1)")
+                c.check(not banners(d), "the banner went with the click")
+
+            print("the Помощник shows the session")
+            looking = wait_for(lambda: set(svc.pids), alive=d.alive)
+            c.check(bool(looking), "the window connected to the service")
+            d.settle()
+            svc.notice(1, "finished", "Install Docker", "Готово.", seen_by=sorted(svc.pids))
+            c.check(no_banner_for(d, 2.0), "news of the session the focused Помощник shows: no banner")
+            svc.notice(2, "finished", "другая сессия", "Готово.")
+            c.check(bool(wait_for(lambda: banners(d), alive=d.alive)), "another session's news: a banner")
+            d.shot("4-other-session")
+            svc.notice(3, "finished", "сказано голосом", spoken=True)
+            c.check(len(banners(d)) == 1, "what the voice tells is not shown twice")
+        finally:
+            svc.close()
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

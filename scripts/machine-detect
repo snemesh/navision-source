@@ -1,0 +1,157 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# What NovaOS's installer (scripts/install-system) needs to know about this
+# machine, one `key=value` a line. It reads files only (os-release, /sys,
+# /proc, systemd's links): no root, no packages, nothing changed.
+#
+#   machine-detect          the facts
+#
+#   os=ubuntu  version=26.04  arch=x86_64  virt=none|kvm|docker…
+#   systemd=yes|no
+#   gpu=amd|intel|nvidia|virtio|other|none   one line per card, first the one with a display
+#   gpu_driver=amdgpu|i915|xe|nvidia|nouveau|virtio_gpu|…|none   for the first card
+#   nvidia_modeset=Y|N|-        nvidia-drm's modeset (NovaOS needs Y), - without nvidia
+#   nvidia_gbm=yes|no|-         NVIDIA's GBM backend is installed (libnvidia-egl-gbm, in the driver since 560)
+#   nvidia_version=580.95.05|-  the loaded NVIDIA driver's version (NovaOS wants 560.35.03 or newer)
+#   nvidia_egl_wayland=yes|no|- NVIDIA's EGL platform for Wayland (libnvidia-egl-wayland1)
+#   nvidia_suspend=yes|no|-     nvidia-suspend/resume/hibernate enabled and video memory kept over sleep
+#   nomodeset=yes|no            the kernel booted with nomodeset (no card's driver drives the screen)
+#   secure_boot=yes|no|unknown  a driver built on the machine (DKMS) must be signed then
+#   dm=none|gdm|sddm|lightdm|nova-greetd|<other>   the display manager systemd starts
+#   network=networkd|networkmanager|none           who manages the network
+#   wifi=yes|no  bluetooth=yes|no  audio=yes|no  rapl=yes|no  sata=yes|no
+#
+# NOVA_DETECT_ROOT (tests only): a folder standing for /.
+set -eu
+
+R="${NOVA_DETECT_ROOT:-}"
+
+say() { printf '%s=%s\n' "$1" "$2"; }
+yes_if() { if "$@"; then echo yes; else echo no; fi; }
+# A file, or an enabled unit's link (its target lies under $R only on the machine itself).
+any() { for f; do { [ -e "$f" ] || [ -L "$f" ]; } && return 0; done; return 1; }
+
+# The operating system.
+os=unknown
+version=unknown
+if [ -r "$R/etc/os-release" ]; then
+    os=$(sed -n 's/^ID=//p' "$R/etc/os-release" | tr -d '"' | head -n 1)
+    version=$(sed -n 's/^VERSION_ID=//p' "$R/etc/os-release" | tr -d '"' | head -n 1)
+fi
+say os "${os:-unknown}"
+say version "${version:-unknown}"
+say arch "${NOVA_DETECT_ARCH:-$(uname -m)}"
+virt=none
+if [ -z "$R" ] && command -v systemd-detect-virt >/dev/null 2>&1; then
+    virt=$(systemd-detect-virt 2>/dev/null || true)
+    [ -n "$virt" ] || virt=none
+fi
+say virt "$virt"
+say systemd "$(yes_if [ -d "$R/run/systemd/system" ])"
+
+# Graphics: every DRM card, by its PCI vendor (or virtio), the ones with a
+# connected display first. Its driver is the link of the card's device.
+cards=
+first_driver=none
+for card in "$R"/sys/class/drm/card[0-9]*; do
+    case "${card##*/}" in *-*) continue ;; esac
+    [ -e "$card/device" ] || continue
+    vendor=$(cat "$card/device/vendor" 2>/dev/null || echo '')
+    driver=$(basename "$(readlink "$card/device/driver" 2>/dev/null || echo none)")
+    case "$vendor:$driver" in
+        0x1002:*) kind=amd ;;
+        0x8086:*) kind=intel ;;
+        0x10de:*) kind=nvidia ;;
+        *:virtio*) kind=virtio ;;
+        *) kind=other ;;
+    esac
+    shown=0
+    for status in "$card"-*/status; do
+        [ "$(cat "$status" 2>/dev/null)" = connected ] && shown=1
+    done
+    cards="$cards$shown $kind $driver
+"
+done
+if [ -z "$cards" ]; then
+    say gpu none
+else
+    printf '%s' "$cards" | sort -r -s -k1,1 | while read -r _ kind _; do say gpu "$kind"; done
+    first_driver=$(printf '%s' "$cards" | sort -r -s -k1,1 | head -n 1 | cut -d' ' -f3)
+fi
+say gpu_driver "$first_driver"
+case "$cards" in
+    *" nvidia "*)
+        say nvidia_modeset "$(cat "$R/sys/module/nvidia_drm/parameters/modeset" 2>/dev/null || echo N)"
+        say nvidia_gbm "$(yes_if any "$R"/usr/lib/*/gbm/nvidia-drm_gbm.so "$R"/usr/lib/gbm/nvidia-drm_gbm.so)"
+        version=$(sed -n 's/.*  \([0-9][0-9]*\.[0-9][0-9.]*\)  .*/\1/p' "$R/proc/driver/nvidia/version" 2>/dev/null | head -n 1)
+        say nvidia_version "${version:--}"
+        say nvidia_egl_wayland "$(yes_if any "$R"/usr/share/egl/egl_external_platform.d/*nvidia_wayland*)"
+        sleep=yes
+        for pair in nvidia-suspend.service:systemd-suspend nvidia-resume.service:systemd-suspend nvidia-hibernate.service:systemd-hibernate; do
+            any "$R/etc/systemd/system/${pair#*:}.service.wants/${pair%%:*}" || sleep=no
+        done
+        if [ -r "$R/proc/driver/nvidia/params" ]; then
+            grep -q '^PreserveVideoMemoryAllocations: 1$' "$R/proc/driver/nvidia/params" || sleep=no
+        else
+            grep -qs '^[^#]*NVreg_PreserveVideoMemoryAllocations=1' "$R"/etc/modprobe.d/*.conf "$R"/lib/modprobe.d/*.conf "$R"/usr/lib/modprobe.d/*.conf || sleep=no
+        fi
+        say nvidia_suspend "$sleep" ;;
+    *)
+        say nvidia_modeset -
+        say nvidia_gbm -
+        say nvidia_version -
+        say nvidia_egl_wayland -
+        say nvidia_suspend - ;;
+esac
+nomodeset=no
+for w in $(cat "$R/proc/cmdline" 2>/dev/null); do [ "$w" = nomodeset ] && nomodeset=yes; done
+say nomodeset "$nomodeset"
+# Secure Boot: the last byte of the EFI variable SecureBoot-<guid>.
+sb=unknown
+for v in "$R"/sys/firmware/efi/efivars/SecureBoot-*; do
+    [ -r "$v" ] || continue
+    case "$(od -An -tu1 "$v" 2>/dev/null | awk '{ print $NF }' | tail -n 1)" in
+        1) sb=yes ;;
+        0) sb=no ;;
+    esac
+done
+[ -d "$R/sys/firmware/efi" ] || sb=no
+say secure_boot "$sb"
+
+# The display manager: what display-manager.service points at.
+dm=none
+link="$R/etc/systemd/system/display-manager.service"
+if [ -L "$link" ] || [ -e "$link" ]; then
+    unit=$(basename "$(readlink "$link" 2>/dev/null || echo "$link")" .service)
+    case "$unit" in
+        gdm | gdm3) dm=gdm ;;
+        *) dm=$unit ;;
+    esac
+fi
+say dm "$dm"
+
+# The network: Wi‑Fi in NovaOS (nova-wifid) speaks to wpa_supplicant under
+# systemd-networkd (netplan), as Ubuntu Server has it; Ubuntu Desktop's
+# NetworkManager keeps its own.
+wants="$R/etc/systemd/system/multi-user.target.wants"
+network=none
+# An enabled unit is a link there (its target lies under $R only on the machine itself).
+enabled() { [ -L "$1" ] || [ -e "$1" ]; }
+if enabled "$wants/NetworkManager.service"; then
+    network=networkmanager
+elif enabled "$wants/systemd-networkd.service" || enabled "$R/etc/systemd/system/dbus-org.freedesktop.network1.service"; then
+    network=networkd
+fi
+say network "$network"
+say wifi "$(yes_if any "$R"/sys/class/net/*/wireless "$R"/sys/class/net/*/phy80211)"
+say bluetooth "$(yes_if any "$R"/sys/class/bluetooth/hci*)"
+audio=no
+if [ -r "$R/proc/asound/cards" ] && grep -q '^ *[0-9]' "$R/proc/asound/cards"; then audio=yes; fi
+say audio "$audio"
+say rapl "$(yes_if any "$R"/sys/class/powercap/intel-rapl:*/energy_uj)"
+sata=no
+for v in "$R"/sys/block/sd*/device/vendor; do
+    [ -r "$v" ] && [ "$(tr -d ' ' <"$v")" = ATA ] && sata=yes
+done
+say sata "$sata"

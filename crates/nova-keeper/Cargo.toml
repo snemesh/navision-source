@@ -1,0 +1,21 @@
+[package]
+name = "nova-keeper"
+description = "Keeps a terminal session (PTY and its programs) alive across NovaOS restarts and passes its bytes straight to foot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-paths.workspace = true
+nova-panic.workspace = true
+alacritty_terminal = { version = "0.26", default-features = false }
+libc = "0.2"
+nova-keep = { path = "../nova-keep" }
+nova-ipc.workspace = true
+nova-child = { path = "../nova-child" }
+
+[dev-dependencies]
+nova-term-view = { path = "../nova-term-view" }
+
+[lints]
+workspace = true

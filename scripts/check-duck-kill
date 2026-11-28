@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that other programs get their volume back when the `nova-voxd`
+that lowered them under NovaOS's speech is killed with SIGKILL, as its
+clients stop it (#1587), on a private PipeWire with a stream of «music»:
+
+- keeper: a service holds the music at 20 % and is killed (-9); its duck
+  keeper (`nova-voxd --duck-keeper ID`, a process of its own) gives the
+  music back to 100 % at once, and the record of what is lowered goes;
+- mid-fade: a service killed between writing a step of its fade and
+  confirming it (the music at that step), its keeper killed with it: the
+  next `nova-voxd` to start gives back the original 100 %, not the step;
+- two services: one holds the music lowered and lives; another
+  `nova-voxd` starting leaves it lowered; once the first is killed, the
+  next start gives it back.
+
+The «service that holds» is a stand-in that locks its holder file as
+`nova-voxd` does (`crates/nova-voxd/src/duck/ledger.rs`); everything that
+gives back is the real `nova-voxd`. Nothing touches the user's PipeWire:
+the daemon, its socket and the record live in a private runtime folder.
+
+    cargo build --release -p nova-voxd
+    scripts/check-duck-kill
+
+The binary comes from $CARGO_TARGET_DIR (else target/), or $NOVA_VOXD.
+Needs pipewire, pw-cli, pw-dump and pw-play (pipewire-bin).
+"""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import wave
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_wait import Stuck, until  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+VOXD = os.environ.get("NOVA_VOXD") or os.path.join(TARGET, "release", "nova-voxd")
+CORE = "nova-duck-check"
+RECORD = "nova-voxd-duck.json"
+# What a starting service says when a live one holds the others lowered.
+STAYS = "the others stay lowered: another service speaks"
+CLOSE = 0.01
+
+DAEMON = """
+context.properties = { core.daemon = true core.name = %s log.level = 2 }
+context.spa-libs = { audio.convert.* = audioconvert/libspa-audioconvert support.* = support/libspa-support }
+context.modules = [
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-metadata }
+    { name = libpipewire-module-spa-node-factory }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-access }
+    { name = libpipewire-module-adapter }
+]
+""" % CORE
+
+# The stand-in service: locks its holder file with the level it asks for,
+# says so, and sleeps until it is killed.
+HOLDER = """
+import fcntl, sys, time
+f = open(sys.argv[1], "w")
+fcntl.flock(f, fcntl.LOCK_EX)
+f.write(sys.argv[2]); f.flush()
+print("held", flush=True)
+time.sleep(1e6)  # not a wait: the stand-in lives until it is killed
+"""
+
+failures = []
+
+
+def check(ok, what):
+    print("%s %s" % ("ok  " if ok else "FAIL", what))
+    if not ok:
+        failures.append(what)
+
+
+class Session:
+    def __init__(self, tmp, log):
+        self.tmp = tmp
+        self.log = log
+        self.procs = []
+        home = os.path.join(tmp, "home")
+        os.makedirs(home, exist_ok=True)
+        self.env = dict(os.environ, PIPEWIRE_RUNTIME_DIR=tmp, XDG_RUNTIME_DIR=tmp, PIPEWIRE_REMOTE=CORE, HOME=home,
+                        XDG_CONFIG_HOME=os.path.join(home, ".config"), XDG_STATE_HOME=os.path.join(home, ".state"))
+        for key in ("PULSE_SERVER", "PIPEWIRE_CONFIG_DIR", "PIPEWIRE_CONFIG_NAME", "DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY"):
+            self.env.pop(key, None)
+        self.record = os.path.join(tmp, RECORD)
+
+    def spawn(self, args, **kw):
+        kw.setdefault("stdin", subprocess.DEVNULL)
+        kw.setdefault("stdout", self.log)
+        p = subprocess.Popen(args, env=self.env, stderr=self.log, start_new_session=True, **kw)
+        self.procs.append(p)
+        return p
+
+    def run(self, args):
+        return subprocess.run(args, env=self.env, capture_output=True, text=True, timeout=10)
+
+    def daemons(self):
+        return self.procs[:2]
+
+    def until(self, cond, what, show=None):
+        try:
+            return until(cond, what, waiting_on=self.daemons(), show=show)
+        except Stuck as e:
+            raise RuntimeError(str(e))
+
+    def music(self):
+        """(id, serial, volumes) of the music stream, or None."""
+        r = self.run(["pw-dump"])
+        if r.returncode != 0:
+            return None
+        for o in json.loads(r.stdout or "[]"):
+            info = o.get("info") or {}
+            props = info.get("props") or {}
+            if props.get("media.class") == "Stream/Output/Audio" and props.get("node.name") == "duck-music":
+                vols = next((p.get("channelVolumes") for p in (info.get("params") or {}).get("Props", []) if p.get("channelVolumes")), [])
+                return o["id"], props.get("object.serial"), vols
+        return None
+
+    def volume(self):
+        m = self.music()
+        return m[2][0] if m and m[2] else None
+
+    def set_volume(self, v):
+        mid = self.music()[0]
+        r = self.run(["pw-cli", "set-param", str(mid), "Props", "{ channelVolumes: [ %.4f, %.4f ] }" % (v, v)])
+        assert r.returncode == 0, r.stderr
+        self.until(lambda: self.volume() is not None and abs(self.volume() - v) < CLOSE, "the music at %.2f" % v, show=self.volume)
+
+    def lowered(self, now, pending=None):
+        """The record a service writes as it lowers the music from 1.0."""
+        mid, serial, _ = self.music()
+        kept = {"original": [1.0, 1.0], "now": [now, now], "app": "", "id": mid}
+        if pending is not None:
+            kept["pending"] = [pending, pending]
+        with open(self.record, "w") as f:
+            json.dump({str(serial): kept}, f)
+
+    def held(self, id):
+        return os.path.join(self.tmp, "nova-voxd-duck.%s.held" % id)
+
+    def holder(self, id, level):
+        p = self.spawn([sys.executable, "-c", HOLDER, self.held(id), str(level)], stdout=subprocess.PIPE)
+        assert p.stdout.readline().strip() == b"held", "the stand-in did not lock its holder file"
+        return p
+
+    def opened(self, p, path):
+        """Whether process `p` holds `path` open (the keeper's wait on its lock)."""
+        fds = "/proc/%d/fd" % p.pid
+        try:
+            return any(os.readlink(os.path.join(fds, fd)) == path for fd in os.listdir(fds))
+        except OSError:
+            return False
+
+    def keeper(self, id):
+        return self.spawn([VOXD, "--duck-keeper", id])
+
+    def service(self):
+        """A real `nova-voxd` starting, as a client starts it; its stdin is held open."""
+        return self.spawn([VOXD], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+
+    def stop(self, p):
+        if p.poll() is None:
+            if p.stdin:
+                p.stdin.close()
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+
+    def log_text(self):
+        self.log.flush()
+        with open(self.log.name) as f:
+            return f.read()
+
+    def back(self, what):
+        self.until(lambda: self.volume() is not None and abs(self.volume() - 1.0) < CLOSE, what, show=self.volume)
+
+    def close(self):
+        for p in reversed(self.procs):
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.wait()
+
+
+def music_file(path):
+    with wave.open(path, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(48000)
+        w.writeframes(b"\0\0\0\0" * 48000 * 600)
+
+
+def scenarios(s):
+    s.spawn(["pipewire", "-c", os.path.join(s.tmp, "daemon.conf")])
+    s.until(lambda: os.path.exists(os.path.join(s.tmp, CORE)), "the private PipeWire's socket")
+    s.spawn(["pw-play", "-P", "{ application.name = duck-music node.name = duck-music }", os.path.join(s.tmp, "music.wav")])
+    s.until(s.music, "the music stream")
+    s.set_volume(1.0)
+
+    print("keeper: the service is killed while it holds the music at 20 %")
+    s.set_volume(0.2)
+    s.lowered(0.2)
+    holder = s.holder("901-0", 0.2)
+    keeper = s.keeper("901-0")
+    s.until(lambda: s.opened(keeper, s.held("901-0")), "the keeper waiting on the holder's lock")
+    check(keeper.poll() is None, "the keeper waits while its service lives")
+    check(abs(s.volume() - 0.2) < CLOSE, "the music stays lowered while the service lives")
+    holder.kill()
+    try:
+        s.back("the music back after the kill")
+        check(True, "the keeper gives the music back to 100 % after kill -9")
+    except RuntimeError as e:
+        check(False, "the keeper gives the music back after kill -9: %s" % e)
+    s.until(lambda: keeper.poll() is not None, "the keeper's exit")
+    check(not os.path.exists(s.record) and not os.path.exists(s.held("901-0")), "the record and the holder file are gone")
+
+    print("mid-fade: killed between writing a step down and confirming it, the keeper too")
+    s.set_volume(0.6)
+    s.lowered(1.0, pending=0.6)
+    holder = s.holder("902-0", 0.2)
+    holder.kill()
+    holder.wait()
+    service = s.service()
+    try:
+        s.back("the original back after the next start")
+        check(True, "the next start gives back the original 100 %, not the step at 60 %")
+    except RuntimeError as e:
+        check(False, "the next start gives back the original: %s" % e)
+    s.until(lambda: not os.path.exists(s.record), "the record's end", show=lambda: open(s.record).read() if os.path.exists(s.record) else "")
+    s.stop(service)
+
+    print("two services: one holds the music lowered, another starts")
+    s.set_volume(0.2)
+    s.lowered(0.2)
+    holder = s.holder("903-0", 0.2)
+    service = s.service()
+    try:
+        s.until(lambda: STAYS in s.log_text(), "the starting service's look at the record")
+    except RuntimeError as e:
+        check(False, "a service starting finds the living one's holder: %s" % e)
+    v = s.volume()
+    check(v is not None and abs(v - 0.2) < CLOSE, "a service starting leaves the living one's music lowered (%.2f)" % (v or -1))
+    check(os.path.exists(s.record), "its record stays")
+    s.stop(service)
+    holder.kill()
+    holder.wait()
+    service = s.service()
+    try:
+        s.back("the music back once the holder is dead")
+        check(True, "with the holder dead the next start gives it back")
+    except RuntimeError as e:
+        check(False, "with the holder dead the next start gives it back: %s" % e)
+    s.stop(service)
+
+
+def main():
+    for tool in ("pipewire", "pw-cli", "pw-dump", "pw-play"):
+        if not shutil.which(tool):
+            print("cannot check: %s is not installed (pipewire-bin)" % tool)
+            return 2
+    if not os.path.exists(VOXD):
+        print("no %s: cargo build --release -p nova-voxd" % VOXD)
+        return 2
+    # The daemon's socket path must fit sun_path (108 bytes): a short directory.
+    tmp = tempfile.mkdtemp(prefix="nova-duck.", dir="/tmp")
+    log = open(os.path.join(tmp, "run.log"), "w")
+    s = Session(tmp, log)
+    try:
+        with open(os.path.join(tmp, "daemon.conf"), "w") as f:
+            f.write(DAEMON)
+        music_file(os.path.join(tmp, "music.wav"))
+        scenarios(s)
+    except Exception as err:  # noqa: BLE001 - report the reason, not a trace
+        print("cannot check: %s" % err)
+        failures.append(str(err))
+    finally:
+        s.close()
+        log.close()
+        if failures:
+            with open(os.path.join(tmp, "run.log")) as f:
+                print("--- log ---\n" + f.read()[-4000:])
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("\n%s" % ("FAILED: %d" % len(failures) if failures else "all good"))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,64 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Lets the live checks make a synthetic mouse (scripts/uinput_mouse.py): the
+# user at the console may open /dev/uinput. Run once, as root:
+#
+#   sudo scripts/install-uinput           the seat's user gets /dev/uinput
+#   sudo scripts/install-uinput remove    only its owner and group again
+#
+# One udev rule (/etc/udev/rules.d/70-nova-uinput.rules) tags the node
+# `uaccess`: logind gives the user of the active seat an ACL on it, as on the
+# sound card and the GPU — not other users, not a session in the background.
+# Nothing runs as root afterwards. What it gives: that user's programs can
+# make input devices, so they can type and click in that user's session —
+# which they can already do through the compositor's own hands (nova-ctl
+# gesture); the devices go away with the program that made them.
+set -eu
+
+RULE=/etc/udev/rules.d/70-nova-uinput.rules
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Нужны права root: sudo $0 ${1:-}" >&2
+    exit 1
+fi
+
+# Ask udev to look at the node again.
+retrigger() {
+    modprobe uinput 2>/dev/null || true
+    udevadm control --reload
+    udevadm trigger --action=change /dev/uinput 2>/dev/null || udevadm trigger --action=change --subsystem-match=misc
+    udevadm settle
+}
+
+case "${1:-}" in
+    '') ;;
+    remove)
+        rm -f "$RULE"
+        retrigger
+        echo "/dev/uinput снова только у владельца и группы."
+        exit 0
+        ;;
+    *) sed -n '7,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+
+USER_NAME="${SUDO_USER:-}"
+if [ -z "$USER_NAME" ] || [ "$USER_NAME" = root ]; then
+    echo "Запустите через sudo от пользователя рабочего стола: sudo $0" >&2
+    exit 1
+fi
+
+cat > "$RULE" <<EOF
+# NovaOS (scripts/install-uinput): the user of the active seat may open
+# /dev/uinput, for the live checks' synthetic mouse (scripts/uinput_mouse.py).
+KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess"
+EOF
+chmod 0644 "$RULE"
+retrigger
+
+if su "$USER_NAME" -s /bin/sh -c 'test -w /dev/uinput'; then
+    echo "Готово: $USER_NAME открывает /dev/uinput, синтетическая мышь проверок работает."
+else
+    echo "Правило записано ($RULE), но /dev/uinput всё ещё закрыт (сеанс не на этом месте?): ls -l /dev/uinput; getfacl /dev/uinput" >&2
+    exit 1
+fi

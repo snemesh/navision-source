@@ -1,0 +1,82 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# The packages a release needs that this machine lacks, installed as root
+# (#1414): scripts/session-packages and the release's own `packages` (the
+# libraries its programs link, written by scripts/pack-release). A machine
+# gets a package added to these lists only when it is installed anew
+# (scripts/install-system) — unless every update runs this too:
+# scripts/promote does, right after install-base, with the release just
+# installed (root's files: root runs only what root owns).
+#
+#   install-packages [--check] [RELEASE]
+#
+# RELEASE is a release folder (default: the one this script is in). --check
+# runs as anyone and changes nothing: it prints the missing packages, one a
+# line, and exits 0 (nothing missing) or 10 (some). Without --check it
+# installs what is missing: `apt-get update` only then, and
+# `apt-get install --no-install-recommends` as install-system does.
+#
+# For tests (scripts/tests/test_install_packages.py), only as a user other
+# than root: NOVA_PACKAGES_TEST=1 lets the installing mode run without root,
+# with dpkg-query, apt-cache and apt-get from PATH.
+set -eu
+
+check=
+case "${1:-}" in
+    --check) check=1; shift ;;
+    -*) sed -n '12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+HERE=$(cd "$(dirname "$0")" && pwd)
+REL="${1:-$(dirname "$HERE")}"
+[ -f "$REL/scripts/session-packages" ] || { echo "install-packages: нет $REL/scripts/session-packages" >&2; exit 2; }
+if [ -z "$check" ] && [ "$(id -u)" -ne 0 ] && [ "${NOVA_PACKAGES_TEST:-}" != 1 ]; then
+    echo "install-packages: ставить пакеты может только root (или --check)" >&2
+    exit 2
+fi
+
+listed() { [ ! -f "$1" ] || grep -v '^#' "$1" | grep -v '^$' || true; }
+
+# The packages wanted and not installed, one a line. Names with anything but
+# what Debian allows in them are skipped, as install-system does.
+missing() {
+    for p in $( (listed "$REL/scripts/session-packages"; listed "$REL/packages") | sort -u); do
+        case "$p" in *[!a-z0-9.+:-]*) continue ;; esac
+        "$HERE/deb-installed" "$p" || echo "$p"
+    done
+}
+
+want=$(missing)
+if [ -n "$check" ]; then
+    [ -z "$want" ] && exit 0
+    printf '%s\n' "$want"
+    exit 10
+fi
+if [ -z "$want" ]; then
+    echo "install-packages: всё нужное уже стоит"
+    exit 0
+fi
+
+export DEBIAN_FRONTEND=noninteractive
+echo "install-packages: не хватает:" $want
+apt-get update -q >/dev/null || echo "install-packages: apt-get update не удался, ставлю из того, что apt уже знает" >&2
+new=
+gone=
+for p in $want; do
+    if apt-cache show "$p" >/dev/null 2>&1; then new="$new $p"; else gone="$gone $p"; fi
+done
+failed=
+if [ -n "$new" ]; then
+    # shellcheck disable=SC2086 # one package a word
+    if apt-get install -y -q --no-install-recommends $new >/dev/null; then
+        echo "install-packages: поставлены:$new"
+    else
+        echo "install-packages: apt-get install не удался:$new" >&2
+        failed=1
+    fi
+fi
+if [ -n "$gone" ]; then
+    echo "install-packages: в apt нет:$gone — без них часть NovaOS не заработает" >&2
+    failed=1
+fi
+[ -z "$failed" ]

@@ -1,0 +1,12 @@
+[package]
+name = "nova-cage"
+description = "The sandbox NovaOS's agents run in: the agent's CLI inside bubblewrap, where NovaOS's sockets, the user's secrets and other processes are out of reach"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-paths.workspace = true
+
+[lints]
+workspace = true

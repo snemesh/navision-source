@@ -1,0 +1,113 @@
+{
+ "about": "Settings v2 (§28): where a control of the baseline went when nothing now does the same (its action, sliders' track left out) and nothing reads the same (role and label). Read by scripts/check-settings-inventory. Each thread adds its own lines in its PR. controls: old action or old label -> {action} / {label, role} / {prefix, role} (where to find it now) or {gone: 'decision N: why'}; search: row title -> {query} or {gone}; enums / structs: 'Type' or 'Type::Member' -> {to: new name} or {gone}; empty_pages: section keys whose page has no control of its own. «NovaOS» -> «Navision» in labels needs no line (decision 3).",
+ "controls": {
+  "Settings(Assistant(RoleMenu(0, Model)))": {
+   "action": "Settings(Roles(Menu(0, Model)))",
+   "why": "decision 4: the Помощник's roles live in its own window, «Роли»"
+  },
+  "Settings(Assistant(RoleMenu(0, Effort)))": {
+   "action": "Settings(Roles(Menu(0, Effort)))",
+   "why": "decision 4: the Помощник's roles live in its own window, «Роли»"
+  },
+  "Settings(Assistant(RoleMenu(1, Model)))": {
+   "action": "Settings(Roles(Menu(1, Model)))",
+   "why": "decision 4: the Помощник's roles live in its own window, «Роли»"
+  },
+  "Settings(Assistant(RoleMenu(1, Effort)))": {
+   "action": "Settings(Roles(Menu(1, Effort)))",
+   "why": "decision 4: the Помощник's roles live in its own window, «Роли»"
+  },
+  "Settings(Assistant(RoleMenu(2, Model)))": {
+   "action": "Settings(Roles(Menu(2, Model)))",
+   "why": "decision 4: the Помощник's roles live in its own window, «Роли»"
+  },
+  "Settings(Assistant(RoleMenu(2, Effort)))": {
+   "action": "Settings(Roles(Menu(2, Effort)))",
+   "why": "decision 4: the Помощник's roles live in its own window, «Роли»"
+  },
+  "Settings(Assistant(RoleMenu(3, Model)))": {
+   "action": "Settings(Roles(Menu(3, Model)))",
+   "why": "decision 4: the Помощник's roles live in its own window, «Роли»"
+  },
+  "Settings(Assistant(RoleMenu(3, Effort)))": {
+   "action": "Settings(Roles(Menu(3, Effort)))",
+   "why": "decision 4: the Помощник's roles live in its own window, «Роли»"
+  },
+  "Settings(Assistant(AddServer))": {
+   "action": "Settings(Agents(Add))",
+   "why": "decision 4: «Агенты» of the Помощник's window, «Добавить агента» → server"
+  },
+  "Settings(Assistant(Subscription(0)))": {
+   "action": "Settings(Agents(Open(0)))",
+   "why": "decision 4: the main subscription is chosen on the agent's page in «Агенты»"
+  },
+  "Settings(Assistant(Subscription(1)))": {
+   "action": "Settings(Agents(Open(1)))",
+   "why": "decision 4: the main subscription is chosen on the agent's page in «Агенты»"
+  },
+  "System(Forget { address: \"00:00:00:00:00:01\" })": {
+   "action": "Settings(Bluetooth(Open(Device(\"00:00:00:00:00:01\"))))",
+   "why": "Bluetooth v2: «Отключить» and «Забыть» are on the device's own page (its row's «›»)"
+  },
+  "System(Device { address: \"00:00:00:00:00:01\", connect: false })": {
+   "action": "Settings(Bluetooth(Open(Device(\"00:00:00:00:00:01\"))))",
+   "why": "Bluetooth v2: «Отключить» and «Забыть» are on the device's own page (its row's «›»)"
+  },
+  "System(Forget { address: \"00:00:00:00:00:02\" })": {
+   "action": "Settings(Bluetooth(Open(Device(\"00:00:00:00:00:02\"))))",
+   "why": "Bluetooth v2: «Отключить» and «Забыть» are on the device's own page (its row's «›»)"
+  },
+  "System(Device { address: \"00:00:00:00:00:02\", connect: false })": {
+   "action": "Settings(Bluetooth(Open(Device(\"00:00:00:00:00:02\"))))",
+   "why": "Bluetooth v2: «Отключить» and «Забыть» are on the device's own page (its row's «›»)"
+  },
+  "System(Forget { address: \"00:00:00:00:00:03\" })": {
+   "action": "Settings(Bluetooth(Open(Device(\"00:00:00:00:00:03\"))))",
+   "why": "Bluetooth v2: «Отключить» and «Забыть» are on the device's own page (its row's «›»)"
+  },
+  "System(Device { address: \"00:00:00:00:00:03\", connect: false })": {
+   "action": "Settings(Bluetooth(Open(Device(\"00:00:00:00:00:03\"))))",
+   "why": "Bluetooth v2: «Отключить» and «Забыть» are on the device's own page (its row's «›»)"
+  },
+  "Settings(Monitors(Refresh(0)))": {
+   "action": "Settings(Monitors(Menu(Refresh)))",
+   "why": "Мониторы v2: the refresh rates are a menu"
+  },
+  "Settings(Monitors(Resolution(0)))": {
+   "action": "Settings(Monitors(Menu(Size)))",
+   "why": "Мониторы v2: the sizes are a menu"
+  },
+  "Settings(Monitors(Refresh(1)))": {
+   "action": "Settings(Monitors(Menu(Refresh)))",
+   "why": "Мониторы v2: the refresh rates are a menu"
+  },
+  "Settings(Monitors(Resolution(1)))": {
+   "action": "Settings(Monitors(Menu(Size)))",
+   "why": "Мониторы v2: the sizes are a menu"
+  }
+ },
+ "search": {
+  "Освободить место": {
+   "gone": "decision 4: the Помощник's page left Settings; «Освободить место» is a button of the Помощник's own window (nova-brain-app tasks page)"
+  },
+  "Серверы моделей": {
+   "query": "Локальные модели и серверы"
+  },
+  "Сформировать Markdown": {
+   "query": "Собрать отчёт о системе"
+  },
+  "Что войдёт в отчёт": {
+   "query": "Собрать отчёт о системе"
+  }
+ },
+ "enums": {
+  "Claude": {
+   "to": "Cli",
+   "why": "Аккаунты v2: one type for Claude Code and Codex; `Claude` is its alias"
+  }
+ },
+ "structs": {},
+ "empty_pages": [
+  "shortcuts"
+ ]
+}

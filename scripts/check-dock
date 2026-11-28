@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check Settings → Стол и Док against a headless NovaOS, in both themes:
+the dock always there, hidden until the pointer comes to the bottom edge
+(«Автоскрытие») or off, the top bar full or only the clock and the power
+button, and the work area that takes the dock's room while it hides.
+Agents set them with `nova-ctl dock always|auto|off` and `nova-ctl bar
+full|min`, and the choice lands in settings.json — also the last of many
+made one right after another.
+
+A headless NovaOS of its own runs with a still wallpaper and reduced motion,
+so frames taken apart are the same and the dock is where it heads at once
+(the slide itself, and that nothing ticks after it, is `scripts/check-idle`'s
+«peek»). The dock's band at the bottom is compared with frames of the dock
+on and off; the left pill of the top bar is looked for by its text's ink.
+A window of NovaOS's frame (`pointer_client --server-frame`), maximized,
+shows the work area.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example pointer_client
+    scripts/check-dock [OUT_DIR]
+
+Frames stay in OUT_DIR (a temporary directory by default). The binaries come
+from $CARGO_TARGET_DIR (else target/). Needs a GPU render node.
+"""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+POINTER = os.path.join(TARGET, "release", "examples", "pointer_client")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="dock-")
+os.makedirs(OUT, exist_ok=True)
+CONF = tempfile.mkdtemp(prefix="dock-conf-")
+SETTINGS = os.path.join(CONF, "config", "nova", "settings.json")
+os.makedirs(os.path.dirname(SETTINGS))
+os.makedirs(os.path.join(CONF, "state"))
+with open(SETTINGS, "w") as f:
+    json.dump({"theme": "light", "dust": False, "motion": False}, f)
+
+TOKENS = json.load(open(os.path.join(ROOT, "design", "tokens.json")))
+SHELL, INSET = TOKENS["shell"], TOKENS["space"]["screenInset"]
+SIZE = (1920, 1080)
+# Where the dock is: its band across the middle of the bottom.
+DOCK_BOX = (SIZE[0] // 2 - 300, SIZE[1] - SHELL["dockBottom"] - SHELL["dockHeight"], SIZE[0] // 2 + 300, SIZE[1] - SHELL["dockBottom"])
+# The top bar's left pill (network, sound, layout), the right end with the
+# power button, and the clock left of it in the minimal bar.
+BAR_Y = (SHELL["topBarInset"], SHELL["topBarInset"] + SHELL["topBarHeight"])
+LEFT_BOX = (INSET, BAR_Y[0], INSET + 150, BAR_Y[1])
+POWER_BOX = (SIZE[0] - INSET - 40, BAR_Y[0], SIZE[0] - INSET, BAR_Y[1])
+CLOCK_BOX = (SIZE[0] - INSET - 110, BAR_Y[0], SIZE[0] - INSET - 45, BAR_Y[1])
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def hexrgb(s):
+    s = s.lstrip("#")
+    return tuple(int(s[i:i + 2], 16) for i in (0, 2, 4))
+
+
+class Png:
+    """Every pixel of an RGBA PNG NovaOS wrote (rows filtered None or Sub)."""
+
+    def __init__(self, path):
+        data = open(path, "rb").read()
+        pos, idat = 8, []
+        while pos < len(data):
+            length = int.from_bytes(data[pos:pos + 4], "big")
+            kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + length]
+            pos += 12 + length
+            if kind == b"IHDR":
+                self.w, self.h = int.from_bytes(body[:4], "big"), int.from_bytes(body[4:8], "big")
+            elif kind == b"IDAT":
+                idat.append(body)
+        raw, stride = zlib.decompress(b"".join(idat)), self.w * 4
+        self.rows = []
+        for y in range(self.h):
+            kind, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+            if kind == 1:
+                for i in range(4, stride):
+                    line[i] = (line[i] + line[i - 4]) & 0xFF
+            elif kind != 0:
+                raise ValueError("row filter %d: only None and Sub are decoded" % kind)
+            self.rows.append(line)
+
+    def px(self, x, y):
+        line = self.rows[int(y)]
+        return tuple(line[int(x) * 4:int(x) * 4 + 3])
+
+    def diff(self, other, box):
+        """Mean difference per channel over `box` (every other pixel)."""
+        x0, y0, x1, y1 = box
+        total = n = 0
+        for y in range(y0, y1, 2):
+            for x in range(x0, x1, 2):
+                total += sum(abs(a - b) for a, b in zip(self.px(x, y), other.px(x, y)))
+                n += 3
+        return total / max(n, 1)
+
+    def ink(self, color, box, tolerance=40):
+        """How many pixels in `box` are near `color` (text and glyphs)."""
+        x0, y0, x1, y1 = box
+        return sum(1 for y in range(y0, y1) for x in range(x0, x1) if all(abs(a - b) <= tolerance for a, b in zip(self.px(x, y), color)))
+
+
+class Run:
+    """A headless NovaOS of its own (the desktop on the monitor is never touched)."""
+
+    def __init__(self, extra=()):
+        self.socket = "wayland-dockcheck-%d" % os.getpid()
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(name, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(CONF, "config"), XDG_STATE_HOME=os.path.join(CONF, "state"))
+        self.log = open(os.path.join(OUT, "comp.log"), "a")
+        args = [COMP, "--backend", "headless", "--size", "%dx%d" % SIZE, *extra]
+        self.comp = subprocess.Popen(args, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        # Every run has the same socket name, and the one before was
+        # killed: its socket file is still there until this one binds, so
+        # it is ready when it answers, not when the file is there.
+        path = os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket)
+        until = time.time() + 30
+        while not listens(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        self.bg = []
+        time.sleep(1.0)
+
+    def ctl(self, *argv):
+        p = subprocess.run([CTL, *map(str, argv)], env=self.env, capture_output=True, timeout=30)
+        return p.returncode, (p.stdout + p.stderr).decode(errors="replace")
+
+    def set(self, what, mode):
+        code, out = self.ctl(what, mode)
+        got = saved_when(lambda s: s.get(what) == mode).get(what)
+        check(code == 0 and got == mode, "nova-ctl %s %s lands in settings.json: %s" % (what, mode, out.strip() or got))
+        time.sleep(0.3)
+
+    def pointer(self, x, y):
+        code, out = self.ctl("pointer", round(x), round(y))
+        if code != 0:
+            check(False, "pointer %s %s: %s" % (x, y, out.strip()))
+        time.sleep(0.15)
+
+    def shot(self, name):
+        time.sleep(0.3)
+        path = os.path.join(OUT, name)
+        code, out = self.ctl("screenshot", path)
+        check(code == 0, "%s captured (%s)" % (name, out.strip() or "ok"))
+        return Png(path) if code == 0 else None
+
+    def window(self, title):
+        """A window of NovaOS's frame, maximized: its frame."""
+        self.bg.append(subprocess.Popen([POINTER, "--server-frame", "--title", title, "--for", "120"], env=self.env,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        until = time.time() + 10
+        while time.time() < until:
+            wins = [w for w in json.loads(self.ctl("windows", "--json")[1] or "[]") if w["title"] == title]
+            if wins:
+                self.ctl("maximize", wins[0]["id"])
+                time.sleep(0.4)
+                return wins[0]["id"]
+            time.sleep(0.1)
+        check(False, "the window %s opened" % title)
+        return None
+
+    def frame(self, wid):
+        for w in json.loads(self.ctl("windows", "--json")[1] or "[]"):
+            if w["id"] == wid:
+                return w["frame"]
+        return None
+
+    def bottom_when(self, wid, bottom, timeout=3.0):
+        """The window's frame once it ends at `bottom`, or as it is at
+        `timeout`: the client takes the new size on its own time."""
+        until = time.time() + timeout
+        while True:
+            f = wid and self.frame(wid)
+            if (f and f["y"] + f["h"] == bottom) or time.time() > until:
+                return f
+            time.sleep(0.05)
+
+    def finish(self):
+        for p in self.bg:
+            p.kill()
+        self.comp.kill()
+        self.comp.wait()
+        self.log.close()
+
+
+def listens(path):
+    """Whether a compositor accepts connections on `path`."""
+    with socket.socket(socket.AF_UNIX) as s:
+        try:
+            s.connect(path)
+            return True
+        except OSError:
+            return False
+
+
+def saved():
+    with open(SETTINGS) as f:
+        return json.load(f)
+
+
+def saved_when(ok, timeout=3.0):
+    """settings.json once `ok` holds for it, or as it is at `timeout`:
+    NovaOS answers first and writes the file from a thread of its own."""
+    until = time.time() + timeout
+    while True:
+        s = saved()
+        if ok(s) or time.time() > until:
+            return s
+        time.sleep(0.05)
+
+
+def saved_throughout(ok, span=0.6):
+    """settings.json as it stays for `span` seconds while `ok` holds for it,
+    or the first state `ok` does not hold for: a stale write that would
+    break it has time to land."""
+    until = time.time() + span
+    while True:
+        s = saved()
+        if not ok(s) or time.time() > until:
+            return s
+        time.sleep(0.05)
+
+
+def quick_changes(run):
+    """Changes one right after another, as an agent makes them: NovaOS
+    answers each at once and its disk thread keeps only the latest file, so
+    the last one lands and nothing older comes after it."""
+    print("quick changes")
+    docks = ["off", "auto", "always"] * 4
+    for i, dock in enumerate(docks):
+        run.ctl("dock", dock)
+        run.ctl("bar", "min" if i % 2 else "full")
+    last = {"dock": docks[-1], "bar": "min" if (len(docks) - 1) % 2 else "full"}
+    lands = lambda s: all(s.get(k) == v for k, v in last.items())
+    s = saved_when(lands)
+    check(lands(s), "%d changes in a row: the last lands in settings.json (%s)" % (2 * len(docks), {k: s.get(k) for k in last}))
+    s = saved_throughout(lands)
+    check(lands(s), "and stays (%s)" % {k: s.get(k) for k in last})
+
+
+def theme_pass(run, theme):
+    ink = hexrgb(TOKENS["color"][theme]["text"])
+    run.ctl("theme", theme)
+    run.set("dock", "always")
+    run.set("bar", "full")
+    run.pointer(SIZE[0] // 2, 500)
+    always = run.shot("%s-dock-always.png" % theme)
+    run.set("dock", "off")
+    off = run.shot("%s-dock-off.png" % theme)
+    print("the dock (%s)" % theme)
+    check(always.diff(off, DOCK_BOX) > 6, "always there, and gone when off (%.1f)" % always.diff(off, DOCK_BOX))
+    run.set("dock", "auto")
+    hidden = run.shot("%s-dock-auto.png" % theme)
+    check(hidden.diff(off, DOCK_BOX) < 1.5, "«Автоскрытие» keeps it out of sight with the pointer away (%.1f)" % hidden.diff(off, DOCK_BOX))
+    run.pointer(SIZE[0] // 2, SIZE[1] - 6)
+    out = run.shot("%s-dock-peek.png" % theme)
+    check(out.diff(always, DOCK_BOX) < 1.5, "the bottom edge brings it out (%.1f)" % out.diff(always, DOCK_BOX))
+    run.pointer(SIZE[0] // 2, SIZE[1] - 40)
+    time.sleep(0.6)
+    stays = run.shot("%s-dock-over.png" % theme)
+    check(stays.diff(out, DOCK_BOX) < 6, "over it, it stays (%.1f)" % stays.diff(out, DOCK_BOX))
+    run.pointer(SIZE[0] // 2, 400)
+    time.sleep(0.6)
+    gone = run.shot("%s-dock-left.png" % theme)
+    check(gone.diff(off, DOCK_BOX) < 1.5, "and goes once the pointer left it (%.1f)" % gone.diff(off, DOCK_BOX))
+
+    print("the top bar (%s)" % theme)
+    full = always
+    run.set("bar", "min")
+    small = run.shot("%s-bar-min.png" % theme)
+    check(full.ink(ink, LEFT_BOX) > 20, "full: the left pill's text (%d px of ink)" % full.ink(ink, LEFT_BOX))
+    check(small.ink(ink, LEFT_BOX) == 0, "minimal: no left pill (%d px of ink)" % small.ink(ink, LEFT_BOX))
+    check(small.ink(ink, CLOCK_BOX, 70) > 10, "the clock is left (%d px of ink)" % small.ink(ink, CLOCK_BOX, 70))
+    check(small.diff(full, POWER_BOX) < 3, "the power button stays where it was (%.1f)" % small.diff(full, POWER_BOX))
+    run.set("bar", "full")
+
+
+def main():
+    for path in (COMP, CTL, POINTER):
+        if not os.access(path, os.X_OK):
+            raise SystemExit("%s is not built: cargo build --release -p nova-comp -p nova-ctl --bins --example pointer_client" % path)
+    run = Run()
+    try:
+        for theme in ("light", "dark"):
+            theme_pass(run, theme)
+        print("the work area")
+        above, down = SIZE[1] - SHELL["workAreaBottom"], SIZE[1] - INSET
+        run.set("dock", "always")
+        wid = run.window("dockcheck")
+        f = run.bottom_when(wid, above)
+        check(bool(f) and f["y"] + f["h"] == above, "a maximized window stops above a dock always there (%s)" % f)
+        run.set("dock", "auto")
+        f = run.bottom_when(wid, down)
+        check(bool(f) and f["y"] + f["h"] == down, "and reaches down over its place while it hides (%s)" % f)
+        run.pointer(SIZE[0] // 2, SIZE[1] - 6)
+        over = run.shot("auto-over-window.png")
+        run.ctl("dock", "always")
+        f = run.bottom_when(wid, above)
+        check(bool(f) and f["y"] + f["h"] == above, "and gives it back (%s)" % f)
+        quick_changes(run)
+        print("refusals")
+        code, out = run.ctl("dock", "hidden")
+        check(code != 0 and "always, auto or off" in out, "an unknown mode names the ones there are: %s" % out.strip())
+    finally:
+        run.finish()
+    print("the section in Settings, for a look: %s" % OUT)
+    for theme in ("light", "dark"):
+        with open(SETTINGS, "w") as f:
+            json.dump({"theme": theme, "dust": False, "motion": False, "dock": "auto", "bar": "min"}, f)
+        look = Run(["--settings", "2"])
+        try:
+            look.shot("%s-settings.png" % theme)
+        finally:
+            look.finish()
+    print("frames in", OUT)
+    if failures:
+        print("%d check(s) failed" % len(failures))
+        sys.exit(1)
+    print("all checks passed")
+
+
+main()

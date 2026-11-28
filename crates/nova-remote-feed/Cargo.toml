@@ -1,0 +1,16 @@
+[package]
+name = "nova-remote-feed"
+description = "Remote Navision: what the compositor and nova-remoted say over their Unix socket (windows' pixels in shared memory, the scene, the client's input)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-ipc.workspace = true
+nova-remote-protocol = { path = "../nova-remote-protocol" }
+rustix = { version = "1", features = ["fs", "mm", "net"] }
+serde.workspace = true
+serde_bytes = "0.11"
+
+[lints]
+workspace = true

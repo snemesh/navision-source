@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""What a pull request touches, for CI (`.github/workflows/ci.yml`,
+`headless.yml`): which crates clippy and the tests go over, and whether
+the headless scenarios run at all. A change in one crate checks that crate
+and every crate that depends on it, not the whole workspace.
+
+- a changed file belongs to the crate whose folder holds it; a crate also
+  owns the files outside its folder that its code reads at build or test
+  time (`include_str!("../../design/tokens.json")`,
+  `concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/nova-session")`);
+- affected = the changed crates and, through dependencies of every kind
+  (a dev-dependency's tests use it too), every crate depending on them;
+- everything is checked when what all crates share changes: the root
+  Cargo.toml, Cargo.lock, vendor/, .cargo/, the toolchain, the workflows,
+  this script or scripts/test-runner (every test binary runs through it);
+- a check of the quick set (and check-hitch) runs when an affected crate is
+  one it starts (the programs and examples its script and the scripts it
+  runs name, what they are built from and the services they start by name;
+  a windowed program only where the check names it), or when its scripts
+  change; all run when check-ci, the baseline, the container or the
+  session's files change. nova-comp, which every check starts, is built
+  from most crates: a change to the shell still runs them all.
+
+    scripts/ci-affected BASE        what HEAD changed since BASE
+    scripts/ci-affected --all       everything (push to main, nightly)
+
+Prints the answer; in GitHub Actions also writes it to $GITHUB_OUTPUT:
+`rust` (all, some or none), `packages` (`-p a -p b`, for some),
+`headless` (true or false), `checks` (check-ci --only: names, or all) and
+`parts` (JSON: the parts of a pull request's run with a check in them) and
+`deps` (true or false: the dependencies or deny.toml changed, so
+scripts/check-deps runs; a new RustSec advisory against an unchanged
+Cargo.lock is the night run's, .github/workflows/deps.yml, not any pull request's).
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(SCRIPTS)
+# Shared by every crate: a change here checks the whole workspace.
+EVERYTHING = ("Cargo.toml", "Cargo.lock", "vendor/", ".cargo/", "rust-toolchain", "rust-toolchain.toml",
+              "clippy.toml", ".github/workflows/", "scripts/ci-affected", "scripts/test-runner")
+# What scripts/check-deps judges: a pull request touching one of these answers for the
+# dependencies' advisories, bans and sources (Cargo.toml: the root's or any crate's).
+DEPS_FILES = ("Cargo.lock", "deny.toml", "vendor/", "scripts/check-deps", ".github/workflows/ci.yml")
+# What the scenarios read besides the crates' programs, and the system they run on.
+SCENARIO_FILES = ("docs/test-baseline/ci/", "session/", "scripts/ci-container", "scripts/ci-packages",
+                  "scripts/ci-image", "scripts/ci-env-setup", "scripts/ci-release")
+# check-ci's own scripts and the helper modules they import.
+SCENARIO_HELPERS = ("check-ci", "check-rework", "check-hitch")
+# A path leaving the crate's folder in a string literal: "../../design/tokens.json".
+UP_PATH = re.compile(r'"((?:/?\.\./)+[^"\s]+)"')
+
+
+def git(*args):
+    return subprocess.run(["git", "-C", ROOT, *args], check=True, capture_output=True, text=True).stdout
+
+
+def metadata():
+    out = subprocess.run(["cargo", "metadata", "--format-version", "1", "--no-deps"], cwd=ROOT,
+                         check=True, capture_output=True, text=True).stdout
+    return json.loads(out)["packages"]
+
+
+def rel(path):
+    return os.path.relpath(os.path.realpath(path), ROOT)
+
+
+def outside_inputs(crate_dir):
+    """Files and folders outside the crate that its sources name by a ../ path."""
+    found = set()
+    for top, dirs, files in os.walk(crate_dir):
+        dirs[:] = [d for d in dirs if d != "target"]
+        for name in files:
+            if not name.endswith(".rs"):
+                continue
+            path = os.path.join(top, name)
+            with open(path, errors="replace") as f:
+                text = f.read()
+            for m in UP_PATH.finditer(text):
+                # include_str! resolves from the file, CARGO_MANIFEST_DIR from the crate.
+                for base in (top, crate_dir):
+                    target = os.path.normpath(os.path.join(base, m.group(1).lstrip("/")))
+                    if os.path.exists(target) and not target.startswith(crate_dir + os.sep):
+                        found.add(rel(target))
+    return found
+
+
+def owner(path, dirs, extra):
+    """The crates a changed file belongs to."""
+    got = {name for name, d in dirs.items() if path == d or path.startswith(d + "/")}
+    for name, inputs in extra.items():
+        if any(path == i or path.startswith(i.rstrip("/") + "/") for i in inputs):
+            got.add(name)
+    return got
+
+
+def closure(start, edges):
+    seen, todo = set(), list(start)
+    while todo:
+        x = todo.pop()
+        if x not in seen:
+            seen.add(x)
+            todo.extend(edges.get(x, ()))
+    return seen
+
+
+def check_ci():
+    """scripts/check-ci as a module: its quick set and how it splits it in parts."""
+    sys.path.insert(0, SCRIPTS)
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("check_ci", os.path.join(SCRIPTS, "check-ci"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    ci = importlib.util.module_from_spec(spec)
+    loader.exec_module(ci)
+    return ci
+
+
+# Another script a check runs or sources: "$ROOT/scripts/own-bus", os.path.join(SCRIPTS, "nova-check.py").
+SCRIPT_REF = re.compile(r'scripts/([\w.-]+)|SCRIPTS, "([\w.-]+)"')
+
+
+def script_files(name, named=True):
+    """A check's script and what it runs of scripts/: the modules it imports and, when named,
+    the scripts it names."""
+    names, todo = set(), [name]
+    while todo:
+        name = todo.pop()
+        path = os.path.join(SCRIPTS, name)
+        if name in names or not os.path.isfile(path):
+            continue
+        names.add(name)
+        with open(path, errors="replace") as f:
+            text = f.read()
+        for m in re.finditer(r"^\s*(?:import|from)\s+(\w+)", text, re.M):
+            todo.append(m.group(1) + ".py")
+        for m in SCRIPT_REF.finditer(text) if named else ():
+            todo.append(m.group(1) or m.group(2))
+    return names
+
+
+def script_folders(files):
+    """The folders of scripts/ that the scripts `files` name: a check's helpers kept in a folder
+    beside it (`check-remote-app.d/fixtures.py`, `phone_relay_fixture/check.py`). A file in such a
+    folder is not found by its name alone: it is imported from a path the check builds. Asked of
+    the check and the modules it imports, not of every script it names: those name half of scripts/."""
+    text = ""
+    for name in files:
+        with open(os.path.join(SCRIPTS, name), errors="replace") as f:
+            text += f.read()
+    return {d for d in os.listdir(SCRIPTS) if os.path.isdir(os.path.join(SCRIPTS, d)) and d not in ("tests", "__pycache__")
+            and re.search(r"(?<![\w.-])%s(?![\w-])" % re.escape(d), text)}
+
+
+def scenario_scripts(ci=None):
+    """check-ci's scripts: the quick set, its runners and what they run of scripts/."""
+    ci = ci or check_ci()
+    names = set()
+    for name in quick_checks(ci) + list(SCENARIO_HELPERS):
+        names |= script_files(name)
+    return names
+
+
+def quick_checks(ci):
+    """Every check of a pull request's run: the quick set and check-hitch."""
+    return sorted(set(ci.QUICK) - ci.NOT_HERE) + ["check-hitch"]
+
+
+def scenario_crates(packages, scripts):
+    """The crates whose programs, examples or GTK module the scenarios start."""
+    text = ""
+    for name in scripts:
+        with open(os.path.join(SCRIPTS, name)) as f:
+            text += f.read()
+    used = set()
+    for p in packages:
+        for t in p["targets"]:
+            kind, n = set(t["kind"]), re.escape(t["name"])
+            if "bin" in kind:
+                pat = r'["/]%s["\s]|-p %s\b' % (n, re.escape(p["name"]))
+            elif "example" in kind:
+                pat = r'examples/%s\b|"examples", "%s"|--example %s\b' % (n, n, n)
+            elif "cdylib" in kind:
+                pat = r"\b%s\b" % re.escape(p["name"])
+            else:
+                continue
+            if re.search(pat, text):
+                used.add(p["name"])
+    return used
+
+
+def launches(packages, dirs):
+    """Crate → the crates of the programs it starts by name, but for windowed
+    programs (crates named *-app): a NovaOS that a check starts brings its
+    services up on its own (nova-comp names nova-hold, nova-sysd, …), while a
+    window opens only where the check opens it, and then the check names it.
+    Counting nova-comp's windows too would put every program in every check."""
+    bins = {t["name"]: p["name"] for p in packages for t in p["targets"] if "bin" in t["kind"]}
+    edges = {}
+    for p in packages:
+        text = ""
+        for top, ds, files in os.walk(os.path.join(ROOT, dirs[p["name"]], "src")):
+            for name in files:
+                if name.endswith(".rs"):
+                    with open(os.path.join(top, name), errors="replace") as f:
+                        text += f.read()
+        for b, crate in bins.items():
+            if crate != p["name"] and not crate.endswith("-app") and '"%s"' % b in text:
+                edges.setdefault(p["name"], set()).add(crate)
+    return edges
+
+
+def answer(changed):
+    """(rust, affected crates, the checks of a pull request's headless run to run, why)."""
+    packages = metadata()
+    names = {p["name"] for p in packages}
+    dirs = {p["name"]: rel(os.path.dirname(p["manifest_path"])) for p in packages}
+    extra = {p["name"]: outside_inputs(os.path.join(ROOT, dirs[p["name"]])) for p in packages}
+    users, needs = {}, {}
+    for p in packages:
+        for d in p["dependencies"]:
+            if d["name"] in names and d.get("path"):
+                users.setdefault(d["name"], set()).add(p["name"])
+                if d.get("kind") in (None, "build"):
+                    needs.setdefault(p["name"], set()).add(d["name"])
+    ci = check_ci()
+    every = quick_checks(ci)
+    if changed is None or any(f == e or f.startswith(e) for f in changed for e in EVERYTHING):
+        return "all", sorted(names), every, "shared files changed" if changed else "everything"
+    touched = set()
+    for f in changed:
+        touched |= owner(f, dirs, extra)
+    affected = closure(touched, users)
+    why = "changed: %s" % (", ".join(sorted(touched)) or "no crate")
+    rust = "some" if affected else "none"
+    # What every check runs on: the runners, the session's files, the system.
+    runner = set()
+    for name in SCENARIO_HELPERS[:2]:
+        runner |= script_files(name, named=False)
+    if any(f.startswith(SCENARIO_FILES) or (f.startswith("scripts/") and os.path.basename(f) in runner) for f in changed):
+        return rust, sorted(affected), every, why + "; what every check runs on changed"
+    runs = {k: set(v) for k, v in needs.items()}
+    for k, v in launches(packages, dirs).items():
+        runs.setdefault(k, set()).update(v)
+    script_changed = {os.path.basename(f) for f in changed if f.startswith("scripts/")}
+    folder_changed = {f.split("/")[1] for f in changed if f.startswith("scripts/") and f.count("/") > 1}
+    chosen = []
+    for check in every:
+        files = script_files(check)
+        if files & script_changed or (folder_changed and script_folders(script_files(check, named=False)) & folder_changed) \
+                or affected & closure(scenario_crates(packages, files), runs):
+            chosen.append(check)
+    return rust, sorted(affected), chosen, why
+
+
+def parts(ci, chosen):
+    """The parts of a pull request's run (check-ci --part) that have a check to run."""
+    got = []
+    if set(chosen) & (set(ci.ON_VKMS) | {"check-hitch"}):
+        got.append("lane")
+    if [c for c in chosen if c not in ci.ON_VKMS and c not in ci.CHECKS_B and c != "check-hitch"]:
+        got.append("checks-a")
+    if set(chosen) & set(ci.CHECKS_B):
+        got.append("checks-b")
+    return got
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["--all"]:
+        changed = None
+    elif len(args) == 1 and not args[0].startswith("-"):
+        changed = [l for l in git("diff", "--name-only", args[0], "HEAD").splitlines() if l]
+    else:
+        raise SystemExit(__doc__)
+    rust, crates, chosen, why = answer(changed)
+    deps = changed is None or any(f.startswith(DEPS_FILES) or os.path.basename(f) == "Cargo.toml" for f in changed)
+    ci = check_ci()
+    every = quick_checks(ci)
+    headless = bool(chosen)
+    flags = " ".join("-p " + c for c in crates) if rust == "some" else ""
+    print("%s; rust: %s (%d crates); headless: %s" % (why, rust, len(crates),
+          "all %d checks" % len(every) if len(chosen) == len(every) else "%d of %d checks" % (len(chosen), len(every)) if chosen else "no"))
+    if rust == "some":
+        print("  " + " ".join(crates))
+    if deps:
+        print("  dependencies: scripts/check-deps runs")
+    if chosen and len(chosen) < len(every):
+        print("  checks: " + " ".join(chosen))
+    out = os.environ.get("GITHUB_OUTPUT")
+    if out:
+        with open(out, "a") as f:
+            f.write("rust=%s\npackages=%s\nheadless=%s\n" % (rust, flags, "true" if headless else "false"))
+            # check-ci --only; "all" when nothing was left out. parts: never empty, a matrix needs one.
+            f.write("checks=%s\n" % ("all" if len(chosen) == len(every) else " ".join(chosen)))
+            f.write("parts=%s\n" % json.dumps(parts(ci, chosen) or ["none"]))
+            f.write("deps=%s\n" % ("true" if deps else "false"))
+
+
+if __name__ == "__main__":
+    main()

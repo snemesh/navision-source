@@ -1,0 +1,109 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Remote Navision's Mac app (docs/REMOTE.md): the client built for macOS in
+# a `Remote Navision.app` bundle, with NovaOS's own fonts inside (a Mac has
+# neither Inter nor JetBrains Mono, and the desktop must look as it does on
+# the server), signed ad hoc, and packed in a dmg to drag into Applications.
+#
+#   scripts/remote-mac-app BINARY VERSION OUT
+#
+# BINARY is target/<triple>/release/remote-navision, VERSION what the app
+# says it is (0.1.0+<short sha>), OUT a folder: OUT/Remote Navision.app and,
+# on a Mac, OUT/RemoteNavision-VERSION.dmg; an OUT/icon.png there already
+# becomes the app's icon. The fonts come from their
+# releases, checked by hash; FONT_CACHE (default OUT/.fonts) keeps them.
+set -eu
+
+[ $# -eq 3 ] || { sed -n '9,15p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+BINARY=$1 VERSION=$2 OUT=$3
+[ -x "$BINARY" ] || { echo "remote-mac-app: нет программы $BINARY" >&2; exit 1; }
+
+NAME="Remote Navision"
+APP="$OUT/$NAME.app"
+CACHE=${FONT_CACHE:-$OUT/.fonts}
+
+# The fonts NovaOS's theme names (design/tokens.json): Inter and JetBrains Mono.
+INTER_URL=https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip
+INTER_SHA=9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e
+MONO_URL=https://github.com/JetBrains/JetBrainsMono/releases/download/v2.304/JetBrainsMono-2.304.zip
+MONO_SHA=6f6376c6ed2960ea8a963cd7387ec9d76e3f629125bc33d1fdcd7eb7012f7bbf
+
+sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+
+# fetch URL SHA FILE: FILE is the release's zip, downloaded unless it is there.
+fetch() {
+    [ -f "$3" ] && [ "$(sha256 "$3")" = "$2" ] && return
+    curl -fsSL --retry 4 -o "$3.part" "$1"
+    got=$(sha256 "$3.part")
+    [ "$got" = "$2" ] || { echo "remote-mac-app: $1 — не тот хэш ($got)" >&2; rm -f "$3.part"; exit 1; }
+    mv "$3.part" "$3"
+}
+
+mkdir -p "$CACHE"
+fetch "$INTER_URL" "$INTER_SHA" "$CACHE/inter.zip"
+fetch "$MONO_URL" "$MONO_SHA" "$CACHE/mono.zip"
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/fonts"
+cp "$BINARY" "$APP/Contents/MacOS/remote-navision"
+FONTS="$APP/Contents/Resources/fonts"
+# The text faces, upright and italic; not Inter Display, not Mono's NL.
+unzip -q -j -o "$CACHE/inter.zip" 'extras/ttf/Inter-*.ttf' -d "$FONTS"
+unzip -q -j -o "$CACHE/inter.zip" LICENSE.txt -d "$FONTS/Inter"
+unzip -q -j -o "$CACHE/mono.zip" 'fonts/ttf/JetBrainsMono-*.ttf' -d "$FONTS"
+unzip -q -j -o "$CACHE/mono.zip" OFL.txt -d "$FONTS/JetBrains Mono"
+# NovaOS's licence and the notices of the crates the app is built of
+# (scripts/third-party-licenses): they go with every copy of it.
+"$(dirname "$0")/third-party-licenses" "$APP/Contents/Resources/licenses" -p nova-remote-app \
+    --platform "$(rustc -vV | sed -n 's/^host: //p')" --title "Third-party software in Remote Navision"
+
+cat >"$APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>$NAME</string>
+    <key>CFBundleDisplayName</key><string>$NAME</string>
+    <key>CFBundleIdentifier</key><string>com.novaos.remote-navision</string>
+    <key>CFBundleExecutable</key><string>remote-navision</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>${VERSION%%+*}</string>
+    <key>CFBundleVersion</key><string>$VERSION</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+    <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+</dict>
+</plist>
+EOF
+# Not on a Mac: the bundle is all (to look into); the icon, signing and the dmg are macOS's.
+command -v codesign >/dev/null || { echo "$APP"; exit 0; }
+
+# The icon: OUT/icon.png (1024 px, the example `icon` draws it) in every size a Mac asks.
+if [ -f "$OUT/icon.png" ]; then
+    SET="$OUT/.AppIcon.iconset"
+    rm -rf "$SET"
+    mkdir -p "$SET"
+    for n in 16 32 128 256 512; do
+        sips -z $n $n "$OUT/icon.png" --out "$SET/icon_${n}x${n}.png" >/dev/null
+        sips -z $((n * 2)) $((n * 2)) "$OUT/icon.png" --out "$SET/icon_${n}x${n}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$SET" -o "$APP/Contents/Resources/AppIcon.icns"
+    rm -rf "$SET"
+    plutil -insert CFBundleIconFile -string AppIcon "$APP/Contents/Info.plist"
+fi
+
+# Ad hoc: no Apple account, so Gatekeeper refuses it until the quarantine is taken off (xattr, docs/REMOTE.md).
+codesign --force --deep --sign - "$APP"
+codesign --verify --deep --strict "$APP"
+
+DMG="$OUT/RemoteNavision-$VERSION.dmg"
+STAGE="$OUT/.dmg"
+rm -rf "$STAGE" "$DMG"
+mkdir -p "$STAGE"
+cp -R "$APP" "$STAGE/"
+ln -s /Applications "$STAGE/Applications"
+hdiutil create -quiet -volname "$NAME" -srcfolder "$STAGE" -fs HFS+ -format UDZO "$DMG"
+rm -rf "$STAGE"
+echo "$DMG"

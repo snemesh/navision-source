@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Frames of «Освободить место» in the Помощник on a headless NovaOS with
+`fake_agentd` (its sample of leftovers): the page as `nova-brain --reclaim`
+opens it, a kind switched off, «Точно удалить?» after the first press, the
+page after the removal, and «Задачи» with its «Освободить место» button.
+Each in the light and the dark theme.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/brain-reclaim-look [--themes light,dark] OUT_DIR
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1), dbus-run-session and
+gdbus. Exit 1 when a control the scenario presses is not there.
+"""
+
+import os
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import Desk, own_session_bus, wait_for  # noqa: E402
+
+DESK = (1700, 1000)
+WINDOW = (30, 40, 1640, 940)
+
+
+def node(nodes, pred):
+    return next((n for n in nodes if pred(n)), None)
+
+
+def scene(theme, out):
+    from brain_desk import Brain
+    home = tempfile.mkdtemp(prefix="brain-reclaim-")
+    env = {"HOME": home, "NOVA_LANG": "ru"}
+    missing = []
+    with Desk("brc%d%s" % (os.getpid(), theme[0]), out, size=DESK, settings={"theme": theme, "dust": False}, env=env) as d:
+        b = Brain(d)
+        if not b.open(["--reclaim"]):
+            raise SystemExit("the window did not open")
+        b.place(*WINDOW)
+        win = b.window()["id"]
+
+        def shot(name):
+            d.ctl("pointer", 1500, 950)
+            d.settle()
+            d.shot("%s-%s" % (name, theme), "--window", win, "--frame")
+
+        def press(pred, what):
+            n = node(b.nodes(), pred)
+            if n is None:
+                print("  no %s: %s" % (what, [(x.name, x.role) for x in b.nodes()][-40:]))
+                missing.append(what)
+                return False
+            d.click(*n.centre)
+            d.settle()
+            return True
+
+        wait_for(lambda: any(n.name.startswith("Удалить выбранное") for n in b.nodes()), 10)
+        shot("r1-page")
+        if press(lambda n: n.name == "Остановленные копии NovaOS", "the copies' switch"):
+            shot("r2-switched")
+        if press(lambda n: n.name.startswith("Удалить выбранное"), "«Удалить выбранное»"):
+            shot("r3-sure")
+            if press(lambda n: n.name.startswith("Точно удалить"), "«Точно удалить?»"):
+                time.sleep(1)
+                shot("r4-removed")
+        if press(lambda n: n.name == "Готово", "«Готово»") and press(lambda n: n.name == "Задачи" and "button" in n.role, "«Задачи»"):
+            time.sleep(1)
+            shot("r5-tasks")
+            if press(lambda n: n.name == "Освободить место", "«Освободить место» on «Задачи»"):
+                shot("r6-again")
+    return missing
+
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = args[0] if args else tempfile.mkdtemp(prefix="brain-reclaim-look-")
+    own_session_bus()
+    missing = [m for t in themes for m in scene(t, out)]
+    print(out)
+    return 1 if missing else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

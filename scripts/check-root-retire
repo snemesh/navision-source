@@ -1,0 +1,130 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Check that a refreshed service of root's that never stops by itself is
+# asked to make way, and that what still runs its old program is said (#2450),
+# without root and without touching what runs: a made-up systemctl and busctl
+# in PATH, made-up releases for scripts/apply-release.
+#
+# nova-phone-authd runs for weeks while nova-agentd follows its feed: a
+# program refreshed under it never started. Its installer's --make-way asks
+# the running one to `Retire` (crates/nova-phone-authd: it ends with 75 once
+# no call, question or pairing is in progress, its unit starts the new one).
+#
+# - --make-way: a service that does not run is asked nothing; one that runs
+#   another file than the installed one is asked, and says `retiring`; one
+#   that cannot be asked says `old`; it is never stopped;
+# - scripts/refresh-root-services asks every `retire` row of the table after
+#   it reloaded systemd, and says the states for promote;
+# - scripts/apply-release puts them in the summary and in apply.json
+#   (separate_wait, separate_old); promote ends with 5 on `old`;
+# - the unit starts the program again on the status the service ends with;
+# - install-phone takes the owner outright (--owner), no SUDO_UID needed.
+#
+#   scripts/check-root-retire
+set -eu
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+fails=0
+
+ok() { printf 'ok    %s\n' "$1"; }
+bad() { printf 'FAIL  %s\n' "$1" >&2; [ -z "${2:-}" ] || printf '%s\n' "$2" | sed 's/^/      /' >&2; fails=$((fails + 1)); }
+check() { name=$1; shift; if "$@"; then ok "$name"; else bad "$name" "${out:-}"; fi; }
+says() { if printf '%s\n' "$out" | grep -q -- "$2"; then ok "$1"; else bad "$1" "$out"; fi; }
+
+# systemctl: the service is active when $T/active is there, its main process
+# is this check's own shell (never the installed program). busctl: notes the
+# call, and refuses it when $T/deaf is there (a service older than Retire).
+mkdir -p "$T/bin"
+cat >"$T/bin/systemctl" <<EOF2
+#!/bin/sh
+echo "\$*" >>"$T/systemctl-called"
+case "\$*" in
+    *is-active*) [ -e "$T/active" ] ;;
+    *MainPID*) echo $$ ;;
+    *) exit 1 ;;
+esac
+EOF2
+cat >"$T/bin/busctl" <<EOF2
+#!/bin/sh
+echo "\$*" >>"$T/busctl-called"
+[ ! -e "$T/deaf" ]
+EOF2
+chmod +x "$T/bin/systemctl" "$T/bin/busctl"
+way() { out=$(PATH="$T/bin:$PATH" "$ROOT/scripts/install-phone" --make-way 2>&1) && code=0 || code=$?; }
+
+way
+check "a service that does not run is asked nothing" test "$code" = 0 -a -z "$out" -a ! -e "$T/busctl-called"
+: >"$T/active"
+way
+check "a running one on another program is asked to retire" test "$out" = retiring
+check "on the system bus, by its own name" grep -qx -- "--system call org.novaos.Phone1 /org/novaos/Phone1 org.novaos.Phone1 Retire" "$T/busctl-called"
+: >"$T/deaf"
+way
+check "one that cannot be asked is said to be old" test "$out" = old
+check "and nothing ever stops it" sh -c "! grep -q 'stop\|restart\|kill' '$T/systemctl-called'"
+
+# The refresher asks the table's `retire` rows, after systemd read the new unit.
+R="$ROOT/scripts/refresh-root-services"
+check "the phone's authority is a retire row" sh -c "awk '\$1 == \"nova-phone-authd\" && \$2 == \"separate\" && \$4 == \"retire\" { f = 1 } END { exit !f }' '$ROOT/scripts/apply-table'"
+line() { grep -n -- "$1" "$R" | head -n 1 | cut -d: -f1; }
+reloaded=$(line '^    systemctl daemon-reload')
+asked=$(line '--make-way)" in')
+check "the refresher asks them after the reload" test -n "$reloaded" -a -n "$asked" -a "${reloaded:-0}" -lt "${asked:-0}"
+check "and says who makes way, who cannot, who waits for its idle stop" sh -c "grep -q 'nova-separate: \$prog retiring' '$R' && grep -q 'nova-separate: \$prog old' '$R' && grep -q 'nova-separate: \$prog idle' '$R'"
+
+# apply-release: the summary and apply.json say who still runs the old program.
+release() {
+    mkdir -p "$1/scripts"
+    echo "sha=$2" >"$1/RELEASE"
+    printf 'p1  target/release/nova-phone-authd\nr1  target/release/nova-rootd\n' >"$1/SHA256SUMS"
+    for s in nova-agentd nova-portals; do printf '#!/bin/sh\n' >"$1/scripts/$s"; chmod +x "$1/scripts/$s"; done
+}
+release "$T/old" aaaa
+release "$T/new" bbbb
+mkdir -p "$T/libexec"
+export NOVA_APPLY_RUNNING=/dev/null NOVA_APPLY_LIBEXEC="$T/libexec" NOVA_APPLY_STATE="$T/state" NOVA_APPLY_AGENTS=0
+printf 'nova-rootd idle\nnova-phone-authd retiring\n' >"$T/said"
+out=$(NOVA_APPLY_ROOT_SERVICES="$T/said" "$ROOT/scripts/apply-release" "$T/old" "$T/new" 2>&1)
+says "a broker that runs on is said to wait for its idle stop" "работают сейчас прежние — новая со следующего запуска, когда погаснут сами после простоя: nova-rootd\."
+says "the authority is said to make way by itself" "уступит место новой сама, как только в ней не будет вызова, вопроса и подключения телефона: nova-phone-authd\."
+check "apply.json keeps who waits" python3 -c '
+import json, sys
+j = json.load(open(sys.argv[1]))
+assert j["separate_wait"] == ["nova-rootd", "nova-phone-authd"] and j["separate_old"] == [] and j["separate"] == [], j
+' "$T/state/apply.json"
+printf 'nova-phone-authd old\n' >"$T/said"
+out=$(NOVA_APPLY_ROOT_SERVICES="$T/said" "$ROOT/scripts/apply-release" "$T/old" "$T/new" 2>&1)
+says "an authority that cannot be asked is said, with what to do" "ВНИМАНИЕ: служба root обновлена на диске, но работает прежняя .*: nova-phone-authd — .*sudo systemctl stop nova-phone-authd"
+check "apply.json keeps it" python3 -c '
+import json, sys
+j = json.load(open(sys.argv[1]))
+assert j["separate_old"] == ["nova-phone-authd"] and j["separate_wait"] == [], j
+' "$T/state/apply.json"
+out=$("$ROOT/scripts/apply-release" "$T/old" "$T/new" 2>&1)
+check "without a refresh nothing is said of root's services" sh -c "! printf '%s' '$out' | grep -q root"
+
+P="$ROOT/scripts/promote"
+check "promote hands what the refresher said to apply-release" grep -q 'NOVA_APPLY_ROOT_SERVICES="$running" "$(applier)" "$before" "$BASE/current"' "$P"
+check "promote ends with 5 on a service that stays old" sh -c "grep -A4 '^stuck=' '$P' | grep -q 'exit 5'"
+
+# The unit and the service agree on the status that means «start the new one».
+check "the unit starts the program again on 75" grep -qx 'RestartForceExitStatus=75' "$ROOT/session/nova-phone-authd.service"
+check "and does not call it a failure" grep -qx 'SuccessExitStatus=75' "$ROOT/session/nova-phone-authd.service"
+check "the service ends with it once it made way" grep -q '^pub(crate) const RETIRED: i32 = 75;$' "$ROOT/crates/nova-phone-authd/src/main.rs"
+
+# The owner named outright: past the arguments the installer stops at «root
+# is needed» (this check is not root), not at the usage.
+if [ "$(id -u)" -ne 0 ]; then
+    out=$("$ROOT/scripts/install-phone" --owner "$(id -u)" 2>&1) && code=0 || code=$?
+    check "install-phone takes --owner" sh -c "[ $code -eq 1 ] && printf '%s' '$out' | grep -q 'Нужны права root'"
+fi
+check "the named owner comes before SUDO_UID" grep -q '^OWNER="${named:-${SUDO_UID:-}}"$' "$ROOT/scripts/install-phone"
+
+if [ "$fails" -ne 0 ]; then
+    echo "check-root-retire: $fails failed" >&2
+    exit 1
+fi
+echo "check-root-retire: all passed"

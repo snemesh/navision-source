@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check NovaOS's keyring prompter against a real gnome-keyring, headless
+(docs/adr/0002-keyring-login.md): a daemon of its own on a bus of its own, with
+keyring files in a temporary folder — the user's keyring is never touched.
+
+1. The login keyring is made as pam_gnome_keyring makes it (the daemon
+   gets the password at its start), and a secret goes in.
+2. Locked: `nova-keyring find` tells locked from missing without a dialog,
+   `nova-keyring wait` sleeps until the keyring is unlocked;
+   a lookup asks for the password; a wrong one comes back with the
+   daemon's warning, the right one unlocks and the secret is read — so the
+   daemon decrypted what our secret exchange sent.
+3. A prompter that refuses (stdin closed: the prompt cancelled) leaves the
+   lookup failing and the keyring locked — and the next request asks again
+   and unlocks it: a refused prompt does not break the daemon.
+4. A stray keyring beside login — «Login», the default, as libsecret made
+   it on the first NovaOS machine — opens through the prompter too, and
+   `nova-keyring adopt` folds it into login and makes login the default.
+
+A new keyring's password (asked twice) is covered by the prompter's unit
+tests only: gnome-keyring 50.0 crashes on CreateCollection's prompt before it
+reaches any prompter (gcr-prompter's activation too), so it cannot be driven
+here.
+
+    cargo build -p nova-polkit-agent -p nova-keyring
+    scripts/check-keyring
+
+Needs gnome-keyring-daemon, secret-tool (libsecret-tools), dbus-run-session
+and busctl. The binaries come from $CARGO_TARGET_DIR (else target/), debug
+build unless NOVA_PROFILE=release.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+PROFILE = os.environ.get("NOVA_PROFILE", "debug")
+PROMPTER = os.path.join(TARGET, PROFILE, "nova-keyring-prompter")
+KEYRING = os.path.join(TARGET, PROFILE, "nova-keyring")
+PASSWORD = "nova-test-password"
+# Test waits. POLL: how often a test looks again for a bus name it waits
+# for (the check owns the bus; a look is one busctl call). ANSWER: how long
+# a secret-tool call or the waiter may take — a prompt the check answers
+# in milliseconds; past it the check fails with what it saw instead of
+# hanging, on a loaded machine too (the work is a few D-Bus round trips).
+POLL = 0.05
+ANSWER = 60
+SVC = ["org.freedesktop.secrets", "/org/freedesktop/secrets"]
+NAME = "org.gnome.keyring.SystemPrompter"
+
+
+# 77: scripts/check-rework and check-ci count it as skipped, not passed.
+SKIP_CODE = 77
+
+
+def need(*tools):
+    for t in tools:
+        if not (os.path.exists(t) or shutil.which(t)):
+            print(f"SKIP: no {t}")
+            sys.exit(SKIP_CODE)
+
+
+class Prompter:
+    """Our prompter on the terminal: it prints what it asks to stderr, and
+    each time it asks (a line ending in ':') the next answer goes to its
+    stdin. With no answers at all stdin is closed at once: what is asked is
+    cancelled."""
+
+    def __init__(self, answers, log):
+        self.answers = list(answers)
+        self.lines = []
+        self.p = subprocess.Popen([PROMPTER, "--tty"], stdin=subprocess.PIPE, stdout=log, stderr=subprocess.PIPE, text=True)
+        if not self.answers:
+            self.p.stdin.close()
+        self.reader = threading.Thread(target=self.read, args=(log,), daemon=True)
+        self.reader.start()
+        for _ in range(200):
+            if subprocess.run(["busctl", "--user", "status", NAME], capture_output=True).returncode == 0:
+                return
+            time.sleep(POLL)
+        raise SystemExit("the prompter did not take its name")
+
+    def read(self, log):
+        for line in self.p.stderr:
+            log.write(line)
+            log.flush()
+            self.lines.append(line)
+            if line.rstrip().endswith(":") and line.startswith("[polkit]") and not self.p.stdin.closed:
+                if self.answers:
+                    self.p.stdin.write(self.answers.pop(0) + "\n")
+                    self.p.stdin.flush()
+
+    def said(self, text):
+        return any(text in l for l in self.lines)
+
+    def stop(self):
+        if not self.p.stdin.closed:
+            self.p.stdin.close()
+        self.p.terminate()
+        self.p.wait()
+        self.reader.join(5)
+        # The bus forgets the name with the process.
+        for _ in range(100):
+            if subprocess.run(["busctl", "--user", "status", NAME], capture_output=True).returncode:
+                return
+            time.sleep(POLL)
+
+
+def inner():
+    """Runs inside dbus-run-session: the bus and the daemon are ours."""
+    fails = []
+
+    def check(ok, what):
+        print(("ok   " if ok else "FAIL ") + what, flush=True)
+        if not ok:
+            fails.append(what)
+
+    run = os.environ["XDG_RUNTIME_DIR"]
+    log = open(os.path.join(run, "prompter.log"), "a")
+    # The login keyring as pam_gnome_keyring makes it: the daemon is given
+    # the password at its start (no newline: PAM passes none).
+    daemon = subprocess.Popen(
+        ["gnome-keyring-daemon", "--foreground", "--components=secrets", "--unlock", f"--control-directory={run}/keyring"],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=open(os.path.join(run, "daemon.log"), "w"), text=True)
+    daemon.stdin.write(PASSWORD)
+    daemon.stdin.close()
+
+    def busctl(*args):
+        return subprocess.run(["busctl", "--user", *args], capture_output=True, text=True)
+
+    def secret_tool(*args, stdin=None):
+        return subprocess.run(["secret-tool", *args], input=stdin, capture_output=True, text=True, timeout=ANSWER)
+
+    def collections():
+        out = busctl("get-property", *SVC, "org.freedesktop.Secret.Service", "Collections").stdout.split()
+        return [c.strip('"') for c in out[2:]]
+
+    def lock_all():
+        paths = [c for c in collections() if not c.endswith("/session")]
+        busctl("call", *SVC, "org.freedesktop.Secret.Service", "Lock", "ao", str(len(paths)), *paths)
+
+    def find(*attrs):
+        return subprocess.run([KEYRING, "find", *attrs], capture_output=True, text=True).stdout.strip()
+
+    try:
+        # Ours owns the name before anyone asks (D-Bus may not start another).
+        for _ in range(200):
+            if "org.freedesktop.secrets" in busctl("list", "--acquired").stdout:
+                break
+            time.sleep(POLL)
+        r = secret_tool("store", "--collection=/org/freedesktop/secrets/collection/login", "--label=NovaOS check", "app", "nova-check", stdin="s3cret")
+        check(r.returncode == 0, f"a secret is stored in the login keyring ({r.stderr.strip()})")
+
+        # Locked: find tells it apart, a wrong password, then the right one.
+        lock_all()
+        check(find("app", "nova-check") == "locked", "find says locked, without a dialog")
+        check(find("app", "nothing") == "missing", "find says missing for what was never stored")
+        waiter = subprocess.Popen([KEYRING, "wait", "app", "nova-check"], stdout=subprocess.PIPE, text=True)
+        time.sleep(0.3)
+        check(waiter.poll() is None, "a reader of a locked key waits, asleep")
+        p = Prompter(["wrong-one", PASSWORD], log)
+        r = secret_tool("lookup", "app", "nova-check")
+        try:
+            said = waiter.communicate(timeout=ANSWER)[0].strip()
+        except subprocess.TimeoutExpired:
+            waiter.kill()
+            said = "still waiting"
+        check(said == "unlocked", f"and wakes when the keyring is unlocked ({said})")
+        check(r.stdout == "s3cret", f"the right password unlocks: gnome-keyring read what our exchange sent ({r.stdout!r} {r.stderr.strip()})")
+        check(p.said("Неверный пароль"), "a wrong password comes back with the daemon's warning, in Russian")
+        check(p.said("Отоприте связку ключей"), "the dialog says what is asked in its own words")
+        check(find("app", "nova-check") == "unlocked", "find says unlocked")
+        p.stop()
+
+        # A refused prompt, then the next request asks again.
+        lock_all()
+        p = Prompter([], log)
+        r = secret_tool("lookup", "app", "nova-check")
+        check(r.returncode != 0 and r.stdout == "", "a cancelled prompt reads nothing")
+        check(find("app", "nova-check") == "locked", "and the keyring stays locked")
+        p.stop()
+        p = Prompter([PASSWORD], log)
+        r = secret_tool("lookup", "app", "nova-check")
+        check(r.stdout == "s3cret", "after a refusal the next request asks again and unlocks")
+        p.stop()
+        check(daemon.poll() is None, f"gnome-keyring outlives its prompters ({daemon.poll()})")
+
+        # The window prompter on a bus with no screen (other sessions'
+        # headless checks start it too): it refuses at once, never waits.
+        lock_all()
+        windowed = subprocess.Popen([PROMPTER], stdout=log, stderr=log)
+        for _ in range(200):
+            if subprocess.run(["busctl", "--user", "status", NAME], capture_output=True).returncode == 0:
+                break
+            time.sleep(POLL)
+        r = secret_tool("lookup", "app", "nova-check")
+        check(r.returncode != 0 and find("app", "nova-check") == "locked", "a window prompter with no screen to come refuses at once")
+        windowed.terminate()
+        windowed.wait()
+        p = Prompter([PASSWORD], log)
+        check(secret_tool("lookup", "app", "nova-check").stdout == "s3cret", "and the next prompter unlocks as before")
+        p.stop()
+
+        # The stray «Login» (made before the check, as on the first NovaOS
+        # machine: a second keyring labelled Login, the default) opens with
+        # the same password through our prompter.
+        stray = "/org/freedesktop/secrets/collection/Login"
+        check(stray in collections(), "the stray «Login» keyring is there beside login")
+        p = Prompter([PASSWORD], log)
+        r = secret_tool("lookup", "app", "stray")
+        check(r.stdout == "moved", f"the stray keyring unlocks through our prompter too ({r.stderr.strip()})")
+        p.stop()
+
+        # adopt: the stray folds into login.
+        r = subprocess.run([KEYRING, "adopt"], capture_output=True, text=True)
+        check(r.returncode == 0 and "Ничего не сделано" in r.stdout, "adopt without --yes only tells")
+        r = subprocess.run([KEYRING, "adopt", "--yes"], capture_output=True, text=True)
+        check(r.returncode == 0, f"adopt --yes runs ({r.stdout.strip()} {r.stderr.strip()})")
+        check(stray not in collections(), "the stray keyring is gone")
+        r = subprocess.run([KEYRING, "status"], capture_output=True, text=True)
+        check("/collection/login\t«Login»\tотперта (default)" in r.stdout, f"login is the default ({r.stdout.strip()})")
+        check(secret_tool("lookup", "app", "stray").stdout == "moved", "the stray's secret is in login now")
+        backups = [d for d in os.listdir(os.environ["XDG_DATA_HOME"]) if d.startswith("keyrings.before-adopt-")]
+        check(len(backups) == 1, "the keyring files were copied aside first")
+    finally:
+        daemon.terminate()
+        daemon.wait()
+    if fails:
+        print(f"check-keyring: {len(fails)} failed")
+        for f in ("prompter.log", "daemon.log"):
+            print(f"--- {f}")
+            print(open(os.path.join(run, f)).read()[-3000:])
+        sys.exit(1)
+    print("check-keyring: all good")
+
+
+STRAY = r"""
+gnome-keyring-daemon --foreground --components=secrets --unlock --control-directory="$XDG_RUNTIME_DIR/keyring" <"$1" >/dev/null 2>&1 &
+d=$!
+until busctl --user list --acquired 2>/dev/null | grep -q org.freedesktop.secrets; do sleep 0.05; done
+printf moved | secret-tool store --collection=/org/freedesktop/secrets/collection/login --label=stray app stray
+kill $d
+wait $d
+"""
+
+
+def make_stray(services, keyrings, base):
+    """A keyring file labelled Login under the name Login.keyring, made by a
+    daemon of its own with the check's password, and the default alias on it."""
+    run = tempfile.mkdtemp(prefix="krs.", dir=base)
+    data = tempfile.mkdtemp(prefix="nova-keyring-stray-")
+    try:
+        os.makedirs(os.path.join(data, "dbus-1"))
+        shutil.copytree(services, os.path.join(data, "dbus-1", "services"))
+        pw = os.path.join(run, "pw")
+        with open(pw, "w") as f:
+            f.write(PASSWORD)
+        env = dict(os.environ, XDG_RUNTIME_DIR=run, XDG_DATA_HOME=data, HOME=data)
+        env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        subprocess.run(["dbus-run-session", "--", "sh", "-c", STRAY, "stray", pw], env=env, check=True, timeout=ANSWER)
+        os.makedirs(keyrings)
+        shutil.copy(os.path.join(data, "keyrings", "login.keyring"), os.path.join(keyrings, "Login.keyring"))
+        with open(os.path.join(keyrings, "default"), "w") as f:
+            f.write("Login")
+    finally:
+        shutil.rmtree(run, ignore_errors=True)
+        shutil.rmtree(data, ignore_errors=True)
+
+
+def main():
+    need("gnome-keyring-daemon", "secret-tool", "dbus-run-session", "busctl", PROMPTER, KEYRING)
+    # A short runtime folder: the daemon's control socket path must fit in sun_path.
+    base = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    run = tempfile.mkdtemp(prefix="krc.", dir=base)
+    data = tempfile.mkdtemp(prefix="nova-keyring-check-")
+    # D-Bus may not start gcr-prompter on this bus: the check's prompter is the only one.
+    services = os.path.join(data, "dbus-1", "services")
+    os.makedirs(services)
+    # Nor a second gnome-keyring: the check's daemon is the only one.
+    for name in ("org.gnome.keyring.SystemPrompter", "org.freedesktop.secrets"):
+        with open(os.path.join(services, name + ".service"), "w") as f:
+            f.write(f"[D-BUS Service]\nName={name}\nExec=/bin/false\n")
+    make_stray(services, os.path.join(data, "keyrings"), base)
+    env = dict(os.environ, XDG_RUNTIME_DIR=run, XDG_DATA_HOME=data, HOME=data, NOVA_CHECK_KEYRING_INNER="1")
+    env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    env.pop("WAYLAND_DISPLAY", None)
+    env.pop("DISPLAY", None)
+    try:
+        r = subprocess.run(["dbus-run-session", "--", sys.executable, os.path.abspath(__file__)], env=env)
+    finally:
+        shutil.rmtree(run, ignore_errors=True)
+        shutil.rmtree(data, ignore_errors=True)
+    sys.exit(r.returncode)
+
+
+if __name__ == "__main__":
+    if os.environ.get("NOVA_CHECK_KEYRING_INNER"):
+        inner()
+    else:
+        main()

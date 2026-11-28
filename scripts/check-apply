@@ -1,0 +1,220 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Check scripts/apply-release without root and without touching what runs:
+# two made-up releases, made-up running programs (NOVA_APPLY_RUNNING) and a
+# made-up nova-agentd script, all in a temporary folder.
+#
+# - every program of the workspace (install-base --bins) has its line in
+#   scripts/apply-table;
+# - a program whose hash did not change needs nothing, even when running;
+# - a changed compositor that runs says «нужен перезапуск», a changed one
+#   that does not run does not;
+# - idle services, apps, terminals, agents, root's separate copies land in
+#   their buckets, and an unknown program asks for a restart;
+# - nova-agentd restarts only with no agent under it, --check and --plan
+#   restart nothing, and apply.json is valid JSON with the buckets.
+#
+#   scripts/check-apply
+set -eu
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+APPLY="$ROOT/scripts/apply-release"
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+fails=0
+
+ok() { printf 'ok    %s\n' "$1"; }
+bad() { printf 'FAIL  %s\n' "$1" >&2; [ -z "${2:-}" ] || printf '%s\n' "$2" | sed 's/^/      /' >&2; fails=$((fails + 1)); }
+# check NAME COMMAND...: the command succeeds.
+check() { name=$1; shift; if "$@"; then ok "$name"; else bad "$name"; fi; }
+
+# Every program of the workspace is in the table.
+missing=$("$ROOT/scripts/install-base" --bins "$ROOT" | while read -r b; do
+    awk -v b="$b" '$1 == b { f = 1 } END { exit !f }' "$ROOT/scripts/apply-table" || echo "$b"
+done)
+if [ -z "$missing" ]; then ok "apply-table has every program of the workspace"; else bad "apply-table lacks programs" "$missing"; fi
+
+# release DIR SHA prog=hash...: a release folder with SHA256SUMS and RELEASE.
+release() {
+    dir=$1 sha=$2
+    shift 2
+    mkdir -p "$dir/scripts"
+    echo "sha=$sha" >"$dir/RELEASE"
+    for p; do printf '%s  target/release/%s\n' "${p#*=}" "${p%%=*}"; done >"$dir/SHA256SUMS"
+    # Its nova-agentd script only notes that it was asked to restart.
+    printf '#!/bin/sh\necho "$@" >>"%s"\n' "$T/agentd-called" >"$dir/scripts/nova-agentd"
+    chmod +x "$dir/scripts/nova-agentd"
+    # Its nova-portals notes the release it came with.
+    printf '#!/bin/sh\necho %s >>"%s"\n' "$sha" "$T/portals-called" >"$dir/scripts/nova-portals"
+    chmod +x "$dir/scripts/nova-portals"
+}
+
+release "$T/old" aaaa nova-comp=c1 nova-hold=h1 nova-voxd=v1 nova-sysd=s1 nova-files=f1 nova-editor=e1 nova-keeper=k1 \
+    nova-agentd=a1 nova-mcp=m1 nova-ctl=t1 nova-trayd=r1 libnova_gtk3_module.so=g1 nova-rootd=o1 nova-wifid=w1
+release "$T/new" bbbb nova-comp=c2 nova-hold=h2 nova-voxd=v2 nova-sysd=s2 nova-files=f2 nova-editor=e2 nova-keeper=k2 \
+    nova-agentd=a1 nova-mcp=m2 nova-ctl=t2 nova-trayd=r1 libnova_gtk3_module.so=g2 nova-rootd=o2 nova-wifid=w2 nova-new-thing=n1
+mkdir -p "$T/libexec"
+printf 'o1\n' >"$T/libexec/nova-rootd"   # older than the release's
+# nova-wifid not installed: nothing to say about it.
+
+cat >"$T/running" <<EOF
+100 nova-comp c1 /usr/lib/novaos/releases/aaaa/target/release/nova-comp
+99 nova-hold h1 /usr/lib/novaos/releases/aaaa/target/release/nova-hold
+101 nova-voxd v1 /usr/lib/novaos/releases/aaaa/target/release/nova-voxd
+102 nova-trayd r1 /usr/lib/novaos/releases/aaaa/target/release/nova-trayd
+103 nova-files f1 /usr/lib/novaos/releases/aaaa/target/release/nova-files
+104 nova-files f1 /usr/lib/novaos/releases/aaaa/target/release/nova-files
+105 nova-keeper k1 /usr/lib/novaos/releases/aaaa/target/release/nova-keeper
+106 nova-keeper k2 /usr/lib/novaos/current/target/release/nova-keeper
+107 nova-agentd a1 /usr/lib/novaos/current/target/release/nova-agentd
+EOF
+
+# The waiter for busy agents: the stub writes the command line it was given.
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s"\n' "$T/waiter" >"$T/wait"
+printf '#!/bin/sh\nexit 1\n' >"$T/wait-bad"
+chmod +x "$T/wait" "$T/wait-bad"
+
+export NOVA_APPLY_RUNNING="$T/running" NOVA_APPLY_LIBEXEC="$T/libexec" NOVA_APPLY_STATE="$T/state" NOVA_APPLY_WAIT="$T/wait"
+
+# has PLAN LINE: the plan has the line.
+has() { printf '%s\n' "$1" | grep -qxF -- "$2"; }
+hasnt() { ! printf '%s\n' "$1" | grep -q -- "$2"; }
+
+plan=$(NOVA_APPLY_AGENTS=2 "$APPLY" --plan "$T/old" "$T/new")
+check "a running old compositor needs a restart" has "$plan" "restart nova-comp"
+check "the session's holder waits for the next login" has "$plan" "login nova-hold"
+check "a running idle service is left to stop by itself" has "$plan" "wait-idle nova-voxd"
+check "an idle service that is not running is applied" has "$plan" "applied nova-sysd"
+check "open windows of an app are counted" has "$plan" "open nova-files 2 Файлы"
+check "an app that is not open is applied" has "$plan" "applied nova-editor"
+check "only terminals on the old keeper count" has "$plan" "terminals nova-keeper 1"
+check "a tool run per call is applied" has "$plan" "applied nova-ctl"
+check "the GTK module goes with the running compositor" has "$plan" "session libnova_gtk3_module.so"
+check "an unchanged running program needs nothing" hasnt "$plan" "nova-trayd"
+check "agents' helpers wait while agents run" has "$plan" "wait-agents nova-mcp 2"
+check "nova-agentd itself unchanged but its helper changed: one restart" hasnt "$plan" "nova-agentd"
+check "root's older copy is reported with its installer" has "$plan" "separate nova-rootd install-root"
+check "a root service never installed is not" hasnt "$plan" "nova-wifid"
+check "a program the table does not know" has "$plan" "unknown nova-new-thing"
+[ ! -e "$T/agentd-called" ] && ok "--plan restarts nothing" || bad "--plan restarted nova-agentd"
+
+out=$(NOVA_APPLY_AGENTS=0 "$APPLY" --check "$T/old" "$T/new")
+check "--check says a restart is needed" has "$(printf '%s\n' "$out" | sed 's/^  //')" "Нужен перезапуск NovaOS: да (изменился nova-comp; с ним же: libnova_gtk3_module.so)."
+check "--check names the holder's next login" has "$(printf '%s\n' "$out" | sed 's/^  //')" "Со следующего входа на tty1 (держит сеанс, «Перезапустить NovaOS» его не меняет): nova-hold."
+check "--check names the open app" has "$(printf '%s\n' "$out" | sed 's/^  //')" "Откроются новыми при следующем запуске (сейчас открыты со старой версией): Файлы (2)."
+[ ! -e "$T/agentd-called" ] && ok "--check restarts nothing" || bad "--check restarted nova-agentd"
+[ ! -e "$T/state/apply.json" ] && ok "--check writes nothing" || bad "--check wrote apply.json"
+[ ! -e "$T/portals-called" ] && ok "--check writes no desktop entries" || bad "--check ran nova-portals"
+
+# Agents busy: nova-agentd is left alone.
+NOVA_APPLY_AGENTS=3 "$APPLY" "$T/old" "$T/new" >"$T/out"
+[ ! -e "$T/agentd-called" ] && ok "busy nova-agentd is not restarted" || bad "busy nova-agentd was restarted"
+check "and the summary says it applies by itself" grep -q "Применится сама, как только агенты освободятся (заняты сейчас: 3 .*): nova-mcp" "$T/out"
+check "a waiter restarts it once the agents are free, the service holding new turns until then" grep -q "nova-ctl agent when-idle .*/scripts/nova-agentd restart$" "$T/waiter"
+rm -f "$T/waiter"
+NOVA_APPLY_WAIT="$T/wait-bad" NOVA_APPLY_AGENTS=3 "$APPLY" "$T/old" "$T/new" >"$T/out" 2>/dev/null
+check "a waiter that did not start is said, with the way by hand" grep -q "Применится, когда агенты освободятся (заняты сейчас: 3 .*): nova-mcp — тогда scripts/nova-agentd restart" "$T/out"
+out=$(NOVA_APPLY_AGENTS=3 "$APPLY" --check "$T/old" "$T/new")
+[ ! -e "$T/waiter" ] && ok "--check starts no waiter" || bad "--check started a waiter"
+
+# Not known whether agents run: left alone too.
+NOVA_APPLY_AGENTS=unknown "$APPLY" "$T/old" "$T/new" >"$T/out"
+[ ! -e "$T/agentd-called" ] && ok "nova-agentd of unknown business is not restarted" || bad "nova-agentd of unknown business was restarted"
+
+# No agent under it: restarted through the new release's own script.
+NOVA_APPLY_AGENTS=0 "$APPLY" "$T/old" "$T/new" >"$T/out"
+check "idle nova-agentd is restarted by the new release's script" grep -qx restart "$T/agentd-called"
+check "and the summary says so" grep -q "Перезапущена служба агентов" "$T/out"
+check "a changed nova-portals is run from the new release at each apply" test "$(grep -cx bbbb "$T/portals-called")" -eq 4
+rm -f "$T/portals-called"
+NOVA_APPLY_AGENTS=unknown NOVA_APPLY_STATE="$T/state-same" "$APPLY" "$T/new" "$T/new" >/dev/null
+[ ! -e "$T/portals-called" ] && ok "an unchanged nova-portals is not run" || bad "an unchanged nova-portals was run"
+check "apply.json is JSON with the buckets" python3 -c '
+import json, sys
+j = json.load(open(sys.argv[1]))
+assert j["release"] == "bbbb" and j["before"] == "aaaa", j
+assert j["restart_needed"] is True and j["restart"] == ["nova-comp"], j
+assert j["open"] == ["nova-files"] and j["restarted"] == ["nova-mcp"], j
+assert j["wait_idle"] == ["nova-voxd"] and j["separate"] == ["nova-rootd"], j
+assert "Нужен перезапуск NovaOS: да" in j["summary"], j
+' "$T/state/apply.json"
+
+# Nothing changed, nothing running old: nothing needed.
+release "$T/same" cccc nova-comp=c1 nova-voxd=v1 nova-trayd=r1
+printf '100 nova-comp c1 /usr/lib/novaos/current/target/release/nova-comp\n' >"$T/running1"
+out=$(NOVA_APPLY_RUNNING="$T/running1" "$APPLY" --check "$T/same" "$T/same")
+check "the same programs need no restart" has "$(printf '%s\n' "$out" | sed 's/^  //')" "Нужен перезапуск NovaOS: нет."
+
+# Two installs without a restart: the running compositor is older than both.
+release "$T/third" dddd nova-comp=c2
+out=$(NOVA_APPLY_RUNNING="$T/running" "$APPLY" --plan "$T/new" "$T/third")
+check "a compositor older than the release before still needs a restart" has "$out" "restart nova-comp"
+
+# Only the theme changed: the running compositor reads it again, no restart.
+release "$T/look1" eeee nova-comp=c1
+release "$T/look2" ffff nova-comp=c1
+mkdir -p "$T/look1/design" "$T/look2/design"
+echo '{"a": 1}' >"$T/look1/design/tokens.json"
+echo '{"a": 2}' >"$T/look2/design/tokens.json"
+printf '100 nova-comp c1 /usr/lib/novaos/current/target/release/nova-comp\n' >"$T/running2"
+out=$(NOVA_APPLY_RUNNING="$T/running2" "$APPLY" --plan "$T/look1" "$T/look2")
+check "a new theme under a compositor that stays is read again" has "$out" "reload design/tokens.json"
+printf '#!/bin/sh\necho "$@" >>"%s"\n' "$T/ctl-called" >"$T/ctl"
+chmod +x "$T/ctl"
+out=$(NOVA_APPLY_RUNNING="$T/running2" NOVA_APPLY_CTL="$T/ctl" "$APPLY" "$T/look1" "$T/look2")
+check "through nova-ctl reload" grep -qx reload "$T/ctl-called"
+check "and the summary says so" has "$out" "Тема прочитана заново без перезапуска."
+check "with no restart" has "$out" "Нужен перезапуск NovaOS: нет."
+printf '#!/bin/sh\necho "the tokens do not read" >&2\nexit 1\n' >"$T/ctl-bad"
+chmod +x "$T/ctl-bad"
+out=$(NOVA_APPLY_RUNNING="$T/running2" NOVA_APPLY_CTL="$T/ctl-bad" "$APPLY" "$T/look1" "$T/look2" 2>/dev/null)
+check "a reload that fails is said" has "$out" "Тему перечитать не удалось (см. выше): она обновится с ближайшим перезапуском NovaOS."
+printf '100 nova-comp c0 /usr/lib/novaos/releases/dddd/target/release/nova-comp\n' >"$T/running3"
+out=$(NOVA_APPLY_RUNNING="$T/running3" "$APPLY" --plan "$T/look1" "$T/look2")
+check "a compositor that restarts anyway is not asked" hasnt "$out" "reload"
+
+# The desktop's widgets (`nova-monitor --widgets`): the old ones end and
+# the compositor starts the new release's at once; a window stays open.
+release "$T/mon1" gggg nova-comp=c1 nova-monitor=n1
+release "$T/mon2" hhhh nova-comp=c1 nova-monitor=n2
+cat >"$T/running4" <<EOF
+100 nova-comp c1 /usr/lib/novaos/current/target/release/nova-comp
+200 nova-monitor:widgets n1 /usr/lib/novaos/releases/gggg/target/release/nova-monitor
+201 nova-monitor n1 /usr/lib/novaos/releases/gggg/target/release/nova-monitor
+EOF
+out=$(NOVA_APPLY_RUNNING="$T/running4" "$APPLY" --plan "$T/mon1" "$T/mon2")
+check "old widgets are started again" has "$out" "respawn nova-monitor:widgets 1 виджеты «Мониторинга»"
+check "the window is not counted with them" has "$out" "open nova-monitor 1 Мониторинг"
+printf '#!/bin/sh\necho "$@" >>"%s"\n' "$T/ended" >"$T/end"
+chmod +x "$T/end"
+rm -f "$T/ctl-called"
+out=$(NOVA_APPLY_RUNNING="$T/running4" NOVA_APPLY_CTL="$T/ctl" NOVA_APPLY_END="$T/end" "$APPLY" "$T/mon1" "$T/mon2")
+check "the old ones are ended" grep -qx 200 "$T/ended"
+check "and the compositor starts the new release's" grep -qxF "spawn $T/mon2/target/release/nova-monitor --widgets" "$T/ctl-called"
+check "and the summary says so" has "$out" "Запущены заново с новой версией: виджеты «Мониторинга»."
+check "with no restart" has "$out" "Нужен перезапуск NovaOS: нет."
+rm -f "$T/ended" "$T/ctl-called"
+out=$(NOVA_APPLY_RUNNING="$T/running4" NOVA_APPLY_CTL="$T/ctl" NOVA_APPLY_END="$T/end" "$APPLY" --check "$T/mon1" "$T/mon2")
+if [ ! -e "$T/ended" ] && [ ! -e "$T/ctl-called" ]; then ok "--check ends and starts nothing"; else bad "--check ended or started widgets"; fi
+check "--check says they will be started again" has "$(printf '%s\n' "$out" | sed 's/^  //')" "Будут запущены заново с новой версией: виджеты «Мониторинга»."
+out=$(NOVA_APPLY_RUNNING="$T/running4" NOVA_APPLY_CTL="$T/ctl-bad" NOVA_APPLY_END="$T/end" "$APPLY" "$T/mon1" "$T/mon2" 2>/dev/null)
+check "a start that fails is said" has "$out" "Не удалось запустить заново (см. выше), запустятся с ближайшим перезапуском NovaOS: виджеты «Мониторинга»."
+printf '200 nova-monitor:widgets n2 /usr/lib/novaos/current/target/release/nova-monitor\n' >"$T/running5"
+out=$(NOVA_APPLY_RUNNING="$T/running5" "$APPLY" --plan "$T/mon1" "$T/mon2")
+check "widgets of the new release are left" hasnt "$out" "respawn"
+
+# The session runs from a working folder.
+printf '100 nova-comp x /home/u/NovaOS/target/release/nova-comp\n' >"$T/running2"
+out=$(NOVA_APPLY_RUNNING="$T/running2" "$APPLY" --check - "$T/third")
+check "a session from a working folder is told so" has "$(printf '%s\n' "$out" | sed 's/^  //')" "Сеанс идёт из рабочей папки (/home/u/NovaOS/target/release/nova-comp), не из установленной версии: она начнёт работать после выхода из NovaOS и входа на tty1."
+
+# The first install: no release before.
+out=$(NOVA_APPLY_RUNNING=/dev/null "$APPLY" --plan - "$T/third")
+check "with no release before, a compositor that does not run is applied" has "$out" "applied nova-comp"
+
+if [ "$fails" -ne 0 ]; then
+    echo "check-apply: $fails failed" >&2
+    exit 1
+fi
+echo "check-apply: all passed"

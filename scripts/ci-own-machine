@@ -1,0 +1,91 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# A job of ours on the CI virtual machine (docs/CI-VM.md), first step after
+# the checkout. There the workspace stays from job to job, and target/ with
+# it: that is the cache, with no 10 GB of GitHub's and no upload. So:
+# - what the last job left (its container, untracked files of another
+#   branch) goes, target/ stays;
+# - target/ over TARGET_CAP_GB goes whole: old builds of other branches pile
+#   up in it, and one build from nothing is cheaper than a full disk;
+# - --fresh (the nightly run) builds from nothing, so what is kept never
+#   grows stale.
+#
+#   scripts/ci-own-machine [--fresh]
+set -eu
+cd "$(dirname "$0")/.."
+# A dev and a release build of the whole workspace are ~25 GB together; twice
+# that leaves room for a few branches before the cap. Five runners fit in the
+# machine's 400 GB disk with the compile cache (40 GB), the kept releases
+# (scripts/ci-release) and docker's images; a target/ removed for the cap
+# builds again mostly from the compile cache.
+TARGET_CAP_GB=50
+
+# A cancelled job's container (scripts/ci-container) goes on building in this
+# checkout's target/ until stopped: two builds in one target/ wait on its lock
+# and step on each other's files.
+if command -v docker >/dev/null 2>&1; then
+    left=$(docker ps -q --filter "label=nova-ci-checkout=$(pwd)")
+    if [ -n "$left" ]; then
+        echo "ci-own-machine: stopping the last job's container: $left"
+        # shellcheck disable=SC2086 # one id a word
+        docker kill $left >/dev/null 2>&1 || true
+    fi
+fi
+# The runner's service starts with a PATH without ~/.cargo/bin (runners made
+# before ci-vm-provision wrote their .path): dtolnay/rust-toolchain then finds
+# no rustup and installs it again on every job with `curl | sh`, rewriting
+# ~/.cargo/bin/rustup — the file every rustc and cargo there links to — while
+# the jobs started beside this one run them: "rustc: Text file busy" (exit 126).
+if [ -x "$HOME/.cargo/bin/rustup" ] && [ -n "${GITHUB_PATH:-}" ]; then
+    echo "$HOME/.cargo/bin" >>"$GITHUB_PATH"
+fi
+
+# The machine's compile cache (ci-vm-provision, docs/CI-VM.md «Compile cache»):
+# every rustc of the job's builds goes through sccache, and a crate any runner
+# of the machine compiled the same way before comes from its folder. A server
+# of the job's own, on a socket in the job's temp folder: never one of another
+# job (a container's build at /work/NovaOS is not this checkout's) and never
+# sccache's TCP port, which every container on the host network would reach.
+# scripts/ci-container gives the containers their own server too.
+SCCACHE=/usr/local/bin/sccache
+SCCACHE_DIR=/var/cache/nova-sccache
+# ~3 builds of the workspace each way (dev, check and release, at two paths):
+# old entries go first (LRU), and a full cache only means more misses.
+SCCACHE_CACHE_SIZE=40G
+# The server starts here, not with the first rustc: sccache gives a server 10 s
+# to start and then fails that compile, and the machine runs a load of twice
+# its threads. Not started, the job builds without the cache, as before. It
+# runs until the job's end (SCCACHE_IDLE_TIMEOUT=0: no timer; the runner ends
+# the job's processes), so the job's last step still reads its numbers.
+if [ -x "$SCCACHE" ] && [ -d "$SCCACHE_DIR" ] && [ -n "${GITHUB_ENV:-}" ] && [ -n "${RUNNER_TEMP:-}" ]; then
+    export SCCACHE_DIR SCCACHE_CACHE_SIZE SCCACHE_SERVER_UDS="$RUNNER_TEMP/sccache.sock" SCCACHE_IDLE_TIMEOUT=0
+    if "$SCCACHE" --start-server >/dev/null 2>&1; then
+        {
+            echo "RUSTC_WRAPPER=$SCCACHE"
+            echo "SCCACHE_DIR=$SCCACHE_DIR"
+            echo "SCCACHE_CACHE_SIZE=$SCCACHE_CACHE_SIZE"
+            echo "SCCACHE_SERVER_UDS=$SCCACHE_SERVER_UDS"
+            echo "SCCACHE_IDLE_TIMEOUT=0"
+        } >>"$GITHUB_ENV"
+        echo "ci-own-machine: rustc through sccache ($SCCACHE_DIR, $(du -sh "$SCCACHE_DIR" 2>/dev/null | cut -f1))"
+    else
+        echo "ci-own-machine: sccache's server did not start, building without the compile cache"
+    fi
+fi
+
+git clean -ffdxq -e /target
+if [ "${1:-}" = --fresh ]; then
+    # The image too: newer packages and Chrome (scripts/ci-image).
+    if command -v docker >/dev/null 2>&1; then scripts/ci-image --fresh >/dev/null; fi
+    rm -rf target
+    echo "ci-own-machine: target/ removed, building from nothing"
+elif [ -d target ]; then
+    gb=$(du -s --block-size=1G target | cut -f1)
+    if [ "$gb" -gt "$TARGET_CAP_GB" ]; then
+        rm -rf target
+        echo "ci-own-machine: target/ was ${gb} GB (cap $TARGET_CAP_GB), removed"
+    else
+        echo "ci-own-machine: target/ kept (${gb} GB)"
+    fi
+fi

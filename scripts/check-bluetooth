@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check Settings → Bluetooth against a headless NovaOS: while the section
+shows, nova-sysd is held and searches; a keyboard pairs with a code to type,
+headphones with a code to confirm; connected AirPods show their own
+features (charges, noise control, switches) and take changes; a pairing can
+be cancelled, a paired device forgotten. Devices that tell no name are rows
+too: nameless headphones pair, get a page of their own with their address,
+and stop connecting by themselves when asked; «Дополнительно» names the
+computer, makes it visible, keeps how nameless ones show in settings.json;
+an address typed is looked for; the search starts over. Once Settings
+closes the search stops.
+
+The headless backend runs `nova-sysd --fake=desktop`: its Bluetooth finds a
+Magic Keyboard, AirPods and a speaker (with makers and signals) and 9
+nameless devices (headphones, a keyboard, phones), and pairs them the way
+theirs do. The page's own controls go through the control socket
+(`settings_action`), as the Settings app sends them.
+NovaOS starts with Settings open on «Bluetooth» (`--settings 5`); changes go
+in through `nova-ctl system bluetooth …`, as an agent would make them, and
+`nova-ctl screenshot` takes the frames.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-sysd --bins
+    scripts/check-bluetooth [OUT_DIR]
+
+Frames stay in OUT_DIR (a temporary directory by default); THEME=light or
+dark draws them in that theme (else it follows the clock). The binaries come
+from $CARGO_TARGET_DIR (else target/). Needs a GPU render node.
+"""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="bluetooth-")
+os.makedirs(OUT, exist_ok=True)
+CONF = tempfile.mkdtemp(prefix="bluetooth-conf-")
+SECTION = "5"
+KEYBOARD, AIRPODS = "00:00:00:00:00:0A", "00:00:00:00:00:0B"
+NAMELESS_PODS = "02:FA:CE:00:00:02"
+
+failures = []
+
+
+def check(ok, what):
+    print(("ok   " if ok else "FAIL ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Run:
+    """A headless NovaOS of its own (the desktop on the monitor is never touched)."""
+
+    def __init__(self):
+        self.socket = "wayland-btcheck-%d" % os.getpid()
+        if os.environ.get("THEME"):
+            os.makedirs(os.path.join(CONF, "config", "nova"), exist_ok=True)
+            with open(os.path.join(CONF, "config", "nova", "settings.json"), "w") as f:
+                json.dump({"theme": os.environ["THEME"]}, f)
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(name, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, NOVA_SYSD_FAKE="desktop", XDG_CONFIG_HOME=os.path.join(CONF, "config"), XDG_STATE_HOME=os.path.join(CONF, "state"))
+        self.log = open(os.path.join(OUT, "comp.log"), "w")
+        args = [COMP, "--backend", "headless", "--size", "1600x1000", "--settings", SECTION]
+        self.comp = subprocess.Popen(args, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket)
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        time.sleep(1.0)
+
+    def ask(self, req):
+        """One request on the control socket, as the Settings app sends it; its reply."""
+        path = os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(10)
+            sock.connect(path)
+            sock.sendall(json.dumps(req).encode() + b"\n")
+            line = sock.makefile("rb").readline()
+        return json.loads(line) if line else {}
+
+    def page(self, action):
+        """A press of the page's own control."""
+        reply = self.ask({"op": "settings_action", "action": {"Bluetooth": action}})
+        check(reply.get("kind") == "ok", "the page takes %s: %s" % (json.dumps(action, ensure_ascii=False), reply))
+
+    def model(self):
+        reply = self.ask({"op": "settings_model", "section": "bluetooth"})
+        return (reply.get("model") or {}).get("model") or {}
+
+    def settings(self):
+        try:
+            with open(os.path.join(CONF, "config", "nova", "settings.json")) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def ctl(self, *argv):
+        p = subprocess.run([CTL, *argv], env=self.env, capture_output=True, timeout=30)
+        return p.returncode, (p.stdout + p.stderr).decode(errors="replace")
+
+    def bluetooth(self):
+        code, out = self.ctl("system", "--json")
+        if code != 0:
+            check(False, "nova-ctl system --json: %s" % out.strip())
+            return {}
+        return json.loads(out)["bluetooth"].get("value", {})
+
+    def until(self, what, test, seconds=5, read=None):
+        """Waits for the state (or what `read` reads) to pass `test`; returns the last one."""
+        end = time.time() + seconds
+        while True:
+            b = (read or self.bluetooth)()
+            if test(b) or time.time() > end:
+                check(test(b), what)
+                return b
+            time.sleep(0.2)
+
+    def bt(self, *argv):
+        code, out = self.ctl("system", "bluetooth", *argv)
+        check(code == 0, "nova-ctl system bluetooth %s: %s" % (" ".join(argv), out.strip() or "ok"))
+
+    def shot(self, name):
+        time.sleep(0.4)
+        path = os.path.join(OUT, name)
+        code, out = self.ctl("screenshot", path)
+        check(code == 0, "%s captured (%s)" % (name, out.strip() or "ok"))
+
+    def finish(self):
+        self.comp.kill()
+
+
+def names(devices):
+    return [d["name"] for d in devices]
+
+
+def main():
+    for path in (COMP, CTL):
+        if not os.path.exists(path):
+            raise SystemExit("%s is not built: cargo build --release -p nova-comp -p nova-ctl -p nova-sysd --bins" % path)
+    run = Run()
+    try:
+        print("the section searches while it shows")
+        b = run.until("searching, twelve devices nearby", lambda b: b.get("discovering") and len(b.get("nearby", [])) == 12)
+        named = [d for d in b.get("nearby", []) if not d.get("unnamed")]
+        check(names(named) == ["Magic Keyboard", "AirPods", "Колонка JBL"], "the named in the order they were found: %s" % names(named))
+        told = [(d.get("kind"), d.get("maker"), d.get("rssi")) for d in named]
+        check(told == [("keyboard", "Apple", -50), ("headset", "Apple", -68), ("speaker", "JBL", -84)], "kind, maker and signal: %s" % told)
+        unnamed = [(d.get("address"), d.get("kind")) for d in b.get("nearby", []) if d.get("unnamed")]
+        check(len(unnamed) == 9 and (NAMELESS_PODS, "headset") in unnamed, "the nameless ones are rows too: %s" % unnamed)
+        nameless = [(n.get("maker"), n.get("kind"), n.get("count")) for n in b.get("nameless", [])]
+        check(nameless == [("Apple", "display", 1)], "the crowd beyond the rows counted: %s" % nameless)
+        m = run.model()
+        check(m.get("page") == "list" and (m.get("prefs") or {}).get("unnamed") == "sound_and_input", "the list, nameless sound and input as rows: %s" % {k: m.get(k) for k in ("page", "prefs")})
+        run.shot("1-nearby.png")
+        run.page({"filter": "sound"})
+        check(run.model().get("filter") == "sound", "the filter by kind")
+        run.shot("1b-nearby-sound.png")
+        run.page({"filter": "all"})
+
+        print("a keyboard pairs with a code typed on it")
+        run.bt("pair", KEYBOARD)
+        b = run.until("the code to type shows", lambda b: (b.get("pairing") or {}).get("step", {}).get("step") == "type")
+        check(b["pairing"]["step"].get("code") == "482915", "its code: %s" % b["pairing"]["step"])
+        run.shot("2-type-code.png")
+        run.bt("confirm", "no")
+        run.until("cancelled", lambda b: b.get("pairing") is None)
+
+        print("headphones pair with a code confirmed")
+        run.bt("pair", AIRPODS)
+        run.until("the code to confirm shows", lambda b: (b.get("pairing") or {}).get("step", {}).get("step") == "confirm")
+        run.shot("3-confirm-code.png")
+        run.bt("confirm", "yes")
+        b = run.until("paired and connected", lambda b: "AirPods" in b.get("connected", []) and b.get("pairing") is None)
+        check("AirPods" not in names(b.get("nearby", [])), "no longer nearby")
+        run.shot("4-paired.png")
+
+        print("connected AirPods tell their features and take changes")
+        pods = next((d for d in b.get("devices", []) if d.get("name") == "AirPods"), {})
+        h = pods.get("headset") or {}
+        check((h.get("left") or {}).get("percent") == 96 and (h.get("case") or {}).get("charging") is True, "charges told: %s" % {k: h.get(k) for k in ("left", "right", "case")})
+        check(h.get("noise") == "cancel" and h.get("modes") == ["transparency", "adaptive", "cancel"], "noise control and its modes: %s %s" % (h.get("noise"), h.get("modes")))
+        run.bt("headset", AIRPODS, "noise", "transparency")
+        run.bt("headset", AIRPODS, "conversation", "off")
+        pods_now = lambda b: next((d.get("headset") or {} for d in b.get("devices", []) if d.get("name") == "AirPods"), {})
+        run.until("transparency on, conversation awareness off", lambda b: pods_now(b).get("noise") == "transparency" and pods_now(b).get("conversation") is False)
+        run.page({"open": {"device": AIRPODS}})
+        run.shot("5-airpods.png")
+        run.page({"open": "list"})
+        code, out = run.ctl("system")
+        check(code == 0 and "noise transparency" in out, "nova-ctl system tells the headset: %s" % next((l for l in out.splitlines() if l.startswith("headsets")), out.strip()))
+        code, out = run.ctl("system", "bluetooth", "headset", AIRPODS, "noise", "loud")
+        check(code != 0, "an unknown mode is refused: %s" % out.strip())
+        run.bt("forget", AIRPODS)
+        run.until("forgotten", lambda b: "AirPods" not in names(b.get("devices", [])))
+
+        print("headphones that tell no name pair and get a page of their own")
+        run.bt("pair", NAMELESS_PODS)
+        b = run.until("the code to confirm for «Без имени · Apple · наушники»", lambda b: (b.get("pairing") or {}).get("name") == "Без имени · Apple · наушники")
+        run.bt("confirm", "yes")
+        pods = lambda b: next((d for d in b.get("devices", []) if d.get("address") == NAMELESS_PODS), {})
+        run.until("paired, named once connected, connecting by itself", lambda b: pods(b).get("name") == "Beats Fit Pro" and pods(b).get("trusted") is True)
+        run.page({"open": {"device": NAMELESS_PODS}})
+        check(run.model().get("page") == {"device": NAMELESS_PODS}, "the device's page is open")
+        run.shot("6-device.png")
+        run.bt("auto", NAMELESS_PODS, "off")
+        run.until("it waits to be connected", lambda b: pods(b).get("trusted") is False)
+        run.shot("7-device-manual.png")
+
+        print("«Дополнительно»: the name, being visible, how nameless ones show")
+        run.page({"open": "more"})
+        m = run.model()
+        check(m.get("page") == "more" and (m.get("name") or {}).get("text") == "Nova", "the page, its name field holding the name: %s" % m.get("name"))
+        run.bt("name", "Студия")
+        check(run.until("renamed", lambda b: b.get("name") == "Студия") and (run.model().get("name") or {}).get("text") == "Студия", "the field follows a name given elsewhere")
+        run.bt("visible", "on")
+        run.until("visible to devices nearby", lambda b: b.get("discoverable") is True and b.get("visible_for") == 180)
+        run.page({"unnamed": "all"})
+        run.page({"near_first": False})
+        kept = run.until("settings.json keeps them", lambda s: s.get("bluetooth") == {"unnamed": "all", "near_first": False}, read=run.settings)
+        print("     %s" % kept.get("bluetooth"))
+        run.shot("8-more.png")
+        run.page({"open": "list"})
+        run.shot("9-list-all-nameless.png")
+
+        print("an address typed is looked for, the search starts over")
+        run.bt("pair", "AA:BB:CC:DD:EE:FF")
+        run.until("looked for", lambda b: (b.get("pairing") or {}).get("name") == "AA:BB:CC:DD:EE:FF")
+        run.shot("10-looking-for.png")
+        run.bt("confirm", "no")
+        run.until("let go", lambda b: b.get("pairing") is None)
+        run.bt("rescan")
+        run.until("found again", lambda b: len(b.get("nearby", [])) == 11)
+
+        print("closing Settings stops the search")
+        code, out = run.ctl("windows", "--json")
+        app = next((w for w in (json.loads(out) if code == 0 else []) if w.get("app_id") == "nova-settings"), None)
+        check(app is not None, "the Settings app's window is open")
+        if app:
+            code, out = run.ctl("close", str(app["id"]))
+            check(code == 0, "its window closes: %s" % (out.strip() or "ok"))
+        run.until("no longer searching", lambda b: not b.get("discovering") and not b.get("nearby"))
+    finally:
+        run.finish()
+    print("frames in %s" % OUT)
+    if failures:
+        print("%d failed" % len(failures))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Immutable export of the phone contract (crate nova-phone) at one commit, for the client repository.
+
+Reads the commit through git only (never the working tree), so the same revision always gives the same
+manifest. Prints the manifest; with --out also writes the files byte for byte and UPSTREAM.json beside them.
+
+The manifest is a function of the revision alone: the magic of every signed layer, each exported file with
+its SHA-256 and one `tree_sha256` over them (lines «sha256  path», sorted by path), the normative documents
+and the dependency pins (Cargo.lock, workspace Cargo.toml) with theirs, and `signal_sha256` over all three
+groups. A release signal quotes the revision and `signal_sha256`; whoever receives it runs this exporter
+FROM THAT REVISION and compares. The script refuses to describe a revision whose exporter is not itself, and
+ignores git replace refs. Whether the revision is in origin/main depends on the local refs, so it goes to
+stderr, not into the manifest. The manifest proves nothing by itself: the signal comes through the Dispatcher.
+Released profile 1 (docs/phone/b2-production-plan.md R4): magics `NAVISION-CONNECT-TRUST-1` and `-APP-1`, cargo
+feature `contract`. `release` is true only for a revision whose layers carry those magics; the exporter refuses a
+CANDIDATE magic as a release.
+"""
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CRATE = 'crates/nova-phone/'
+KEEP = re.compile(r'^(Cargo\.toml|src/.+\.rs|tests/.+vectors\.json)$')
+
+
+DOCUMENTS = ['docs/phone/b2-trust-candidate.md', 'docs/phone/b2-pairing-automata.md', 'docs/phone/b2-app-candidate.md', 'docs/phone/b2-decisions.md',
+             'docs/phone/b2-client-requirements.md', 'docs/phone/b2-production-plan.md', 'docs/phone/b2-pairing-transport.md',
+             'docs/phone/b2-manage.md', 'docs/phone/b2-media-links.md']
+PINS = ['Cargo.lock', 'Cargo.toml']
+
+
+def git(*args, text=True):
+    return subprocess.run(['git', '--no-replace-objects', '-C', str(ROOT), *args], capture_output=True, text=text, check=True).stdout
+
+
+def lines(hashes):
+    return ''.join(f'{digest}  {name}\n' for name, digest in sorted(hashes.items()))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('revision')
+    parser.add_argument('--out', type=Path, help='write the export into this new or empty directory')
+    args = parser.parse_args()
+    revision = git('rev-parse', '--verify', args.revision + '^{commit}').strip()
+    own = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    theirs = hashlib.sha256(git('show', f'{revision}:scripts/phone-export', text=False)).hexdigest()
+    if own != theirs:
+        sys.exit(f'phone-export: this script is not the exporter of {revision}: run scripts/phone-export from that revision')
+    in_main = subprocess.run(['git', '-C', str(ROOT), 'merge-base', '--is-ancestor', revision, 'origin/main'],
+                             capture_output=True).returncode == 0
+    print(f'phone-export: {revision} is {"" if in_main else "NOT "}in the local origin/main', file=sys.stderr)
+    files = {}
+    for name in git('ls-tree', '-r', '--name-only', revision, CRATE).splitlines():
+        relative = name.removeprefix(CRATE)
+        if KEEP.match(relative):
+            files[relative] = git('show', f'{revision}:{name}', text=False)
+    files['LICENSE'] = git('show', f'{revision}:LICENSE', text=False)
+    hashes = {name: hashlib.sha256(content).hexdigest() for name, content in sorted(files.items())}
+    tree = hashlib.sha256(lines(hashes).encode()).hexdigest()
+    documents = {name: hashlib.sha256(git('show', f'{revision}:{name}', text=False)).hexdigest() for name in DOCUMENTS}
+    pins = {name: hashlib.sha256(git('show', f'{revision}:{name}', text=False)).hexdigest() for name in PINS}
+    signal = hashlib.sha256((lines(hashes) + lines(documents) + lines(pins)).encode()).hexdigest()
+    magics = {}
+    for layer in ['trust', 'app']:
+        source = files.get(f'src/{layer}/mod.rs', b'').decode()
+        found = re.search(r'pub const MAGIC: &\[u8\] = b"([^"\\]+)\\0";', source)
+        profile = re.search(r'pub const PROFILE: u16 = (\d+);', source)
+        if not found or not profile:
+            sys.exit(f'phone-export: {revision} has no layer «{layer}»')
+        magics[layer] = {'magic': found[1], 'profile': int(profile[1])}
+    release = all(m['magic'] == f'NAVISION-CONNECT-{layer.upper()}-1' for layer, m in magics.items())
+    if not release:
+        print(f'phone-export: {revision} carries candidate magics: not a release', file=sys.stderr)
+    manifest = {
+        'revision': revision,
+        'release': release, 'profile': 1,
+        'layers': magics, 'cargo_feature': 'contract' if release else 'candidate',
+        'documents': documents, 'dependency_pins': pins,
+        'vectors': {name: digest for name, digest in hashes.items() if name.endswith('.json')},
+        'files': hashes, 'tree_sha256': tree, 'signal_sha256': signal,
+        'exporter': {'path': 'scripts/phone-export', 'sha256': own},
+    }
+    if args.out:
+        if args.out.exists() and any(args.out.iterdir()):
+            sys.exit(f'phone-export: {args.out} is not empty')
+        for name, content in files.items():
+            path = args.out / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        (args.out / 'UPSTREAM.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    print(json.dumps(manifest, indent=2))
+
+
+if __name__ == '__main__':
+    main()

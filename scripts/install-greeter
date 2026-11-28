@@ -1,0 +1,181 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# NovaOS's login screen in place of the text login on tty1
+# (docs/adr/0003-login-window.md). As root, from the installed release:
+#
+#   sudo scripts/install-greeter               install; it shows from the next boot
+#   sudo scripts/install-greeter remove        back to the text login, from the next boot
+#   sudo scripts/install-greeter remove --now  back at once (from another console,
+#                                              Ctrl+Alt+F2: it ends the session the login screen started)
+#   scripts/install-greeter status             what is installed, without root
+#
+# What it does: installs the greetd package with its own greetd.service
+# masked (that one would take tty7, the game mode's console), and writes
+#   /etc/greetd/novaos.toml           greetd on tty1, NovaOS as the greeter
+#   /etc/systemd/system/nova-greetd.service  started at boot as the display manager;
+#                                     failing, it gives tty1 back to the text login
+#   /etc/pam.d/novaos                 the users' sessions (password, keyring)
+#   /etc/pam.d/nova-greeter           the login screen's own session
+#   /etc/pam.d/nova-lock              the lock screen's check
+# each written beside its place and renamed over it. The keyring's lines in
+# /etc/pam.d/novaos call /usr/local/libexec/nova-keyring-socket, which
+# `sudo scripts/install-keyring` installs (docs/adr/0002-keyring-login.md):
+# without it the line, optional, does nothing, and a control socket a stray
+# daemon removed is not put back before the keyring is unlocked. The text logins on
+# tty2–tty6 and /etc/pam.d/login stay as they are. Anything that fails on
+# the way takes back what this run did.
+#
+# Undo from a console if the login screen will not let you in: Ctrl+Alt+F2,
+# log in, then
+#   sudo /usr/lib/novaos/current/scripts/install-greeter remove --now
+# or, without this script:
+#   sudo systemctl disable --now nova-greetd && sudo systemctl start getty@tty1
+set -eu
+
+SRC="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# NOVA_GREETER_ROOT (tests only): a folder standing for /, no root, no apt, no systemctl.
+R="${NOVA_GREETER_ROOT:-}"
+RELEASE="${NOVA_GREETER_RELEASE:-/usr/lib/novaos/current}"
+UNIT=nova-greetd.service
+# Each file: source in session/, destination.
+FILES="greetd-novaos.toml:/etc/greetd/novaos.toml
+nova-greetd.service:/etc/systemd/system/$UNIT
+pam-novaos:/etc/pam.d/novaos
+pam-nova-greeter:/etc/pam.d/nova-greeter
+pam-nova-lock:/etc/pam.d/nova-lock"
+GREETER_USER=_greetd
+
+test_mode() { [ -n "$R" ]; }
+sysctl() { test_mode || systemctl "$@"; }
+
+enabled() {
+    if test_mode; then [ -L "$R/etc/systemd/system/display-manager.service" ]; else systemctl is-enabled --quiet "$UNIT" 2>/dev/null; fi
+}
+
+status() {
+    if [ -e "$R/etc/systemd/system/$UNIT" ] && enabled; then
+        echo "Экран входа NovaOS установлен и включён: после загрузки на tty1 — он."
+    elif [ -e "$R/etc/systemd/system/$UNIT" ]; then
+        echo "Экран входа NovaOS установлен, но выключен: на tty1 текстовый вход."
+    else
+        echo "Экрана входа NovaOS нет: на tty1 текстовый вход."
+    fi
+    if ! test_mode; then
+        systemctl is-active --quiet "$UNIT" 2>/dev/null && echo "Сейчас работает: $UNIT."
+        command -v greetd >/dev/null 2>&1 && echo "greetd: $(command -v greetd)" || echo "greetd не установлен."
+    fi
+    for f in /etc/pam.d/nova-lock; do
+        [ -e "$R$f" ] && echo "Экран блокировки проверяет пароль через $f." || echo "Экран блокировки проверяет пароль через /etc/pam.d/login."
+    done
+}
+
+# Writes source $1 (in session/) to $2 under $R: beside it, flushed, renamed over it.
+place() {
+    dest="$R$2"
+    mkdir -p "$(dirname "$dest")"
+    tmp="$dest.nova-new"
+    cp "$SRC/session/$1" "$tmp"
+    chmod 0644 "$tmp"
+    test_mode || chown root:root "$tmp"
+    sync "$tmp"
+    mv -f "$tmp" "$dest"
+}
+
+# Removes every file of the list (what an install wrote, nothing else).
+remove_files() {
+    echo "$FILES" | while IFS=: read -r _ dest; do rm -f "$R$dest" "$R$dest.nova-new"; done
+}
+
+remove() {
+    now=${1:-}
+    sysctl disable "$UNIT" 2>/dev/null || true
+    test_mode && rm -f "$R/etc/systemd/system/display-manager.service"
+    if [ "$now" = --now ] && ! test_mode && systemctl is-active --quiet "$UNIT"; then
+        echo "Останавливаю экран входа: сеанс, который он открыл, закончится."
+        systemctl stop "$UNIT" || true
+    fi
+    remove_files
+    sysctl daemon-reload || true
+    if [ "$now" = --now ]; then
+        sysctl start getty@tty1.service || true
+        echo "Готово: на tty1 снова текстовый вход."
+    else
+        echo "Готово: со следующей загрузки на tty1 снова текстовый вход (сразу: $0 remove --now)."
+    fi
+}
+
+case "${1:-}" in
+    status) status; exit 0 ;;
+    '' | remove) ;;
+    *) sed -n '7,11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+if ! test_mode && [ "$(id -u)" -ne 0 ]; then
+    echo "Нужны права root: sudo $0 $*" >&2
+    exit 1
+fi
+if [ "${1:-}" = remove ]; then
+    remove "${2:-}"
+    exit 0
+fi
+
+# The login screen runs from the installed release, root's: the code that
+# takes every password must not be one an agent's checkout can change.
+for f in target/release/nova-comp scripts/nova-greeter; do
+    if [ ! -x "$R$RELEASE/$f" ]; then
+        echo "Нет $RELEASE/$f: сначала установите версию с экраном входа (scripts/promote)." >&2
+        exit 1
+    fi
+done
+if ! test_mode && [ "$(stat -c %u "$(readlink -f "$RELEASE")")" -ne 0 ]; then
+    echo "$RELEASE принадлежит не root: экран входа ставится только из установленной версии." >&2
+    exit 1
+fi
+# Another display manager would fight over the console.
+dm="$R/etc/systemd/system/display-manager.service"
+if [ -e "$dm" ] || [ -L "$dm" ]; then
+    case "$(readlink "$dm" 2>/dev/null)" in
+        *"/$UNIT") ;;
+        *) echo "Уже есть экран входа: $dm -> $(readlink "$dm"). Сначала уберите его." >&2; exit 1 ;;
+    esac
+fi
+
+undo() {
+    echo "Не получилось — возвращаю как было." >&2
+    remove >/dev/null 2>&1 || true
+    exit 1
+}
+
+if ! test_mode; then
+    # Masked before the package comes: its postinst would enable and start
+    # it on tty7, where the game mode runs.
+    systemctl mask greetd.service >/dev/null
+    if ! command -v greetd >/dev/null 2>&1; then
+        echo "Ставлю greetd…"
+        DEBIAN_FRONTEND=noninteractive apt-get install -y greetd >/dev/null || { echo "apt-get install greetd не удался." >&2; exit 1; }
+    fi
+    id "$GREETER_USER" >/dev/null 2>&1 || { echo "Нет пользователя $GREETER_USER (его создаёт пакет greetd)." >&2; exit 1; }
+    # The login screen draws on the GPU: logind hands it the devices of the
+    # active seat, the groups cover what is opened outside the seat.
+    usermod -aG video,render "$GREETER_USER" || undo
+fi
+
+echo "$FILES" | while IFS=: read -r src dest; do place "$src" "$dest" || exit 1; done || undo
+sysctl daemon-reload || undo
+if test_mode; then
+    ln -sfn "/etc/systemd/system/$UNIT" "$R/etc/systemd/system/display-manager.service"
+else
+    systemd-analyze verify "/etc/systemd/system/$UNIT" >/dev/null 2>&1 || echo "systemd-analyze verify ругается на $UNIT (продолжаю): systemd-analyze verify /etc/systemd/system/$UNIT" >&2
+    systemctl enable "$UNIT" >/dev/null 2>&1 || undo
+fi
+
+# What should be there now is.
+echo "$FILES" | while IFS=: read -r _ dest; do [ -s "$R$dest" ] || exit 1; done || undo
+enabled || undo
+grep -q "^command = \"$RELEASE/scripts/nova-greeter\"" "$R/etc/greetd/novaos.toml" || undo
+
+echo "Готово: экран входа NovaOS появится после перезагрузки."
+if ! test_mode && [ ! -x /usr/local/libexec/nova-keyring-socket ]; then
+    echo "Связке ключей нужен ещё sudo $RELEASE/scripts/install-keyring: он ставит nova-keyring-socket, который зовёт /etc/pam.d/novaos."
+fi
+echo "Откат с консоли (Ctrl+Alt+F2): sudo $RELEASE/scripts/install-greeter remove --now"

@@ -1,0 +1,15 @@
+[package]
+name = "nova-launch"
+description = "Starting apps on NovaOS so they outlive whoever started them: the compositor's dock and NovaOS's own apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-paths.workspace = true
+nova-panic.workspace = true
+libc = "0.2"
+tracing.workspace = true
+
+[lints]
+workspace = true

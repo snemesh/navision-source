@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Run the smoothness plan (`docs/TEST-PLAN.md`, «Плавность») on this
+checkout and compare it with the baseline taken on main before its threads
+(`docs/test-baseline/smooth/`): build, `cargo test` of the crates the
+threads touch, the timeout audit of the diff, the smoothness checks and
+their neighbours, and the frame numbers (`bench-scenes`) at the three
+monitor shapes. Writes OUT_DIR/report.md.
+
+    scripts/check-smooth [--record] [--skip-build] [--only STEPS] [--checks NAMES] [--base REF] OUT_DIR
+
+STEPS: build,test,timeouts,checks,bench (all by default). --record writes
+the results into docs/test-baseline/smooth/ instead of comparing: only on
+main before the threads, or to move the baseline on purpose. --base is
+what the timeout audit diffs against (origin/main); --checks runs only
+the named check-* scripts (comma-separated).
+
+How a check is run, retried and judged is `scripts/check-rework`'s (this
+script imports it): 0 passed, 77 skipped (function not merged yet), else
+failed; a failure is run once more and failed-then-passed is `flaky`.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import time
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(SCRIPTS)
+_loader = importlib.machinery.SourceFileLoader("check_rework", os.path.join(SCRIPTS, "check-rework"))
+_spec = importlib.util.spec_from_loader("check_rework", _loader)
+rework = importlib.util.module_from_spec(_spec)
+_loader.exec_module(rework)
+
+BASE_DIR = os.path.join(ROOT, "docs", "test-baseline", "smooth")
+# The smoothness checks, then the neighbours the threads may break: motion
+# of windows and segments, the theme reveal, idle, outputs, input, resize.
+SMOOTH = ["check-scroll", "check-desk-slide", "check-frame-latency", "check-motion"]
+NEIGHBOURS = ["check-idle", "check-window-motion", "check-segments", "check-theme-reveal", "check-outputs",
+              "check-pointer", "check-resize", "check-agent-input", "check-files-large", "check-tiling-layouts"]
+# Crates the threads write (TEST-PLAN «Плавность», ownership map).
+CRATES = ["nova-anim", "nova-app", "nova-comp", "nova-shell-ui", "nova-core", "nova-files-app", "nova-files"]
+# Monitor shapes measured: the user's 1440p at 1 and at 1.5 (the choice
+# monitor-scale weighs), and the 4K at 2 that the rework baseline used.
+SHAPES = [("2560x1440", "1"), ("2560x1440", "1.5"), ("1920x1080", "2")]
+SCENES = "still,empty,two-terminals-glass,files,settings"
+
+
+def shape_key(size, scale):
+    return "%s@%s" % (size, scale)
+
+
+def step_build(out, res):
+    code, secs, _ = rework.sh(["cargo", "build", "--release", "--workspace", "--bins", "--examples"], os.path.join(out, "build.log"))
+    res["build"] = {"status": rework.status(code), "secs": secs}
+    return code == 0
+
+
+def step_test(out, res):
+    argv = ["cargo", "test", "--no-fail-fast"] + [a for c in CRATES for a in ("-p", c)]
+    code, secs, text = rework.sh(argv, os.path.join(out, "test.log"))
+    passed = failed = ignored = 0
+    for m in rework.TEST_RESULT.finditer(text):
+        passed, failed, ignored = passed + int(m.group(2)), failed + int(m.group(3)), ignored + int(m.group(4))
+    res["test"] = {"status": rework.status(code), "secs": secs, "passed": passed, "failed": failed, "ignored": ignored, "crates": CRATES}
+
+
+def step_bench(out, res):
+    res["bench"] = {}
+    for size, scale in SHAPES:
+        key = shape_key(size, scale)
+        dest = os.path.join(out, "bench-%s.json" % key)
+        print("  bench %s" % key, flush=True)
+        code, secs, _ = rework.sh([os.path.join(SCRIPTS, "bench-scenes"), "--only", SCENES, "--size", size, "--scale", scale, dest],
+                                  os.path.join(out, "bench-%s.log" % key))
+        res.setdefault("bench_status", {})[key] = rework.status(code)
+        if code == 0:
+            with open(dest) as f:
+                res["bench"][key] = json.load(f)
+
+
+def load_base():
+    path = os.path.join(BASE_DIR, "results.json")
+    base = {}
+    if os.path.exists(path):
+        with open(path) as f:
+            base["results"] = json.load(f)
+    for size, scale in SHAPES:
+        p = os.path.join(BASE_DIR, "bench-%s.json" % shape_key(size, scale))
+        if os.path.exists(p):
+            with open(p) as f:
+                base.setdefault("bench", {})[shape_key(size, scale)] = json.load(f)
+    return base
+
+
+def report(out, res, base):
+    lines = ["# Прогон плана «Плавность»", "", "Коммит `%s`, %s, нагрузка %s." % (
+        rework.subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip(),
+        time.strftime("%Y-%m-%d %H:%M"), " / ".join("%.0f" % x for x in os.getloadavg())), ""]
+    t = res.get("test")
+    if t:
+        lines += ["## cargo test (%s)" % ", ".join(t["crates"]), "", "Прошло %d, упало %d, пропущено %d." % (t["passed"], t["failed"], t["ignored"]), ""]
+    if "timeouts" in res:
+        lines += ["## Таймауты в диффе", "", "%s; без причины: %d." % (res["timeouts"]["status"], len(res["timeouts"]["missing"]))]
+        lines += ["- `%s`" % m for m in res["timeouts"]["missing"]] + [""]
+    regress, worse = [], []
+    if "checks" in res:
+        rows, regress = rework.compare_checks(res["checks"], base.get("results", {}))
+        lines += ["## Сценарии", "", "| check | main | сейчас | итог | почему |", "|---|---|---|---|---|", *rows, ""]
+        metrics = [(n, k, v) for n, r in sorted(res["checks"].items()) for k, v in sorted(r.get("metrics", {}).items())]
+        if metrics:
+            was = {(n, k): v for n, r in base.get("results", {}).get("checks", {}).items() for k, v in r.get("metrics", {}).items()}
+            lines += ["| check | метрика | main | сейчас |", "|---|---|---|---|"]
+            lines += ["| %s | %s | %s | %s |" % (n, k, was.get((n, k), "—"), v) for n, k, v in metrics] + [""]
+    for key, now in res.get("bench", {}).items():
+        rows, w = rework.compare_bench(now, base.get("bench", {}).get(key, {}))
+        worse += w
+        lines += ["## Замеры %s" % key, "", "| что | main | сейчас | разница | |", "|---|---|---|---|---|", *rows, ""]
+    lines += ["## Итог", "", "Регрессии сценариев: " + (", ".join(regress) if regress else "нет"), "Хуже по замерам: %d" % len(worse), ""]
+    with open(os.path.join(out, "report.md"), "w") as f:
+        f.write("\n".join(lines))
+    return not regress and not worse and not (t and t["failed"])
+
+
+def main():
+    args = sys.argv[1:]
+    record, skip_build, only, base_ref, names = False, False, None, "origin/main", None
+    while args and args[0].startswith("--"):
+        flag = args.pop(0)
+        if flag == "--record":
+            record = True
+        elif flag == "--skip-build":
+            skip_build = True
+        elif flag == "--only":
+            only = set(args.pop(0).split(","))
+        elif flag == "--base":
+            base_ref = args.pop(0)
+        elif flag == "--checks":
+            names = set(args.pop(0).split(","))
+        else:
+            raise SystemExit("unknown option %s\n%s" % (flag, __doc__))
+    if len(args) != 1:
+        raise SystemExit(__doc__)
+    out = os.path.abspath(args[0])
+    os.makedirs(out, exist_ok=True)
+    want = lambda s: only is None or s in only  # noqa: E731
+    res = {"meta": {"date": time.strftime("%Y-%m-%d %H:%M"), "load": os.getloadavg()}}
+    if want("build") and not skip_build:
+        print("build", flush=True)
+        if not step_build(out, res):
+            raise SystemExit("build failed, see %s/build.log" % out)
+    if want("test"):
+        print("cargo test", flush=True)
+        step_test(out, res)
+    if want("timeouts") and not record:
+        rework.step_timeouts(out, res, base_ref)
+    if want("checks"):
+        print("checks", flush=True)
+        res["checks"] = {n: rework.run_check(n, out) for n in SMOOTH + NEIGHBOURS
+                         if os.path.exists(os.path.join(SCRIPTS, n)) and (names is None or n in names)}
+    if want("bench"):
+        print("bench", flush=True)
+        step_bench(out, res)
+    with open(os.path.join(out, "results.json"), "w") as f:
+        json.dump({k: v for k, v in res.items() if k != "bench"}, f, indent=1, ensure_ascii=False)
+    if record:
+        os.makedirs(BASE_DIR, exist_ok=True)
+        path = os.path.join(BASE_DIR, "results.json")
+        kept = {}
+        if os.path.exists(path):
+            with open(path) as f:
+                kept = json.load(f)
+        for k, v in res.items():
+            if k == "checks":
+                kept.setdefault("checks", {}).update(v)
+            elif k not in ("bench", "meta"):
+                kept[k] = v
+        kept.setdefault("meta", {})[",".join(sorted(only)) if only else "all"] = res["meta"]
+        with open(path, "w") as f:
+            json.dump(kept, f, indent=1, ensure_ascii=False)
+        for key, part in res.get("bench", {}).items():
+            with open(os.path.join(BASE_DIR, "bench-%s.json" % key), "w") as f:
+                json.dump(part, f, indent=1, ensure_ascii=False)
+        print("baseline written to %s" % BASE_DIR)
+        return
+    ok = report(out, res, load_base())
+    print("report: %s" % os.path.join(out, "report.md"))
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

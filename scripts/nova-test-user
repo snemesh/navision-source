@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""A nested test desktop under an explicitly selected local Linux account.
+
+Started through nova-sudo, with its complete command visible to the user. Root
+opens one Wayland connection, then starts NovaOS with the selected uid, HOME,
+groups, its own application profiles, and private runtime/D-Bus sessions. It proxies only that nested
+compositor's agent control socket. No permissions on the owner's files change.
+Screenshots and completed recordings are delivered by an unprivileged process
+running as the owner; the selected account never receives the owner's home,
+D-Bus session or credentials. All private state goes when the desktop ends.
+"""
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import shlex
+import signal
+import socket
+import stat
+import struct
+import time
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+
+
+def receive():
+    """Runs as the owner, never root, so paths have the owner's permissions."""
+    kind, dest = sys.argv[2:]
+    if os.geteuid() == 0:
+        raise RuntimeError("refusing to write user output as root")
+    if kind == "png":
+        Path(dest).write_bytes(sys.stdin.buffer.read())
+    elif kind == "tree":
+        Path(dest).mkdir(parents=True, exist_ok=True)
+        with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as archive:
+            archive.extractall(dest, filter="data")
+    elif kind == "proxy":
+        Path(dest).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+
+def as_user(user, helper, *args, **kwargs):
+    return subprocess.Popen(["/usr/sbin/runuser", "-u", user.pw_name, "--", "/usr/bin/python3", "-I",
+                             str(helper), *args], env={"PATH": "/usr/bin:/bin"}, **kwargs)
+
+
+def owner_write(owner, kind, dest, data=b""):
+    subprocess.run(["/usr/sbin/runuser", "-u", owner.pw_name, "--", "/usr/bin/python3", "-I",
+                    str(Path(__file__).resolve()), "--receive", kind, dest],
+                   input=data, check=True, env={"PATH": "/usr/bin:/bin"})
+
+
+def send_tree(root, inputs=False, binaries=False):
+    """Runs as an unprivileged file owner. Root never reads account-controlled files."""
+    if os.geteuid() == 0:
+        raise RuntimeError("refusing to read test output as root")
+    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as archive:
+        for folder, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = [] if binaries else [d for d in dirs if d != "__pycache__" and not Path(folder, d).is_symlink()]
+            for name in files:
+                if binaries and not name.startswith("nova-"):
+                    continue
+                path = Path(folder, name)
+                try:
+                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                except OSError:
+                    continue
+                with os.fdopen(fd, "rb") as source:
+                    info = os.fstat(source.fileno())
+                    if not stat.S_ISREG(info.st_mode) or binaries and not info.st_mode & 0o111:
+                        continue
+                    entry = tarfile.TarInfo(str(path.relative_to(root)))
+                    entry.size, entry.mode = info.st_size, (stat.S_IMODE(info.st_mode) & 0o777) if inputs else 0o600
+                    archive.addfile(entry, source)
+
+
+def deliver_tree(owner, user, helper, dest, root):
+    sender = as_user(user, helper, "--send-tree", str(root), stdout=subprocess.PIPE)
+    receiver = as_user(owner, helper, "--receive", "tree", dest, stdin=sender.stdout)
+    sender.stdout.close()
+    if receiver.wait() != 0 or sender.wait() != 0:
+        raise RuntimeError("не удалось сохранить запись")
+
+
+def read_input(path):
+    """Only the project owner's ordinary file permissions authorize input reads."""
+    if os.geteuid() == 0:
+        raise RuntimeError("refusing to read build inputs as root")
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError("build input is not a regular file")
+        mode = stat.S_IMODE(info.st_mode) & 0o777
+        sys.stdout.buffer.write(json.dumps({"mode": mode}).encode() + b"\n")
+        sys.stdout.buffer.flush()
+        shutil.copyfileobj(source, sys.stdout.buffer)
+
+
+def copy_input(owner, helper, source, dest):
+    reader = as_user(owner, helper, "--read-input", str(source), stdout=subprocess.PIPE)
+    try:
+        header = json.loads(reader.stdout.readline(128))
+        with Path(dest).open("wb") as output:
+            shutil.copyfileobj(reader.stdout, output)
+        if reader.wait() != 0:
+            raise RuntimeError("cannot read build input as its owner")
+        Path(dest).chmod(header["mode"])
+    finally:
+        reader.stdout.close()
+        if reader.poll() is None:
+            reader.terminate()
+            reader.wait()
+
+
+def copy_inputs(owner, helper, source, dest, binaries=False):
+    # The destination is still inside a root-owned 0700 session directory.
+    # The sender reads as the owner; even a symlink to /etc/shadow cannot
+    # make this bridge disclose a file the owner could not read themselves.
+    reader = as_user(owner, helper, "--send-bins" if binaries else "--send-inputs", str(source), stdout=subprocess.PIPE)
+    try:
+        Path(dest).mkdir(parents=True, exist_ok=True)
+        with tarfile.open(fileobj=reader.stdout, mode="r|") as archive:
+            archive.extractall(dest, filter="data")
+        if reader.wait() != 0:
+            raise RuntimeError("cannot read build directory as its owner")
+    finally:
+        reader.stdout.close()
+        if reader.poll() is None:
+            reader.terminate()
+            reader.wait()
+
+
+class Proxy:
+    def __init__(self, target, runtime, owner, user=None, helper=None):
+        self.target, self.runtime, self.owner = target, runtime, owner
+        self.records = {}
+        self.user = user or owner
+        self.helper = helper or Path(__file__).resolve()
+
+    def serve(self, client):
+        """Forward JSON lines in both directions, preserving streamed events."""
+        remote = socket.socket(socket.AF_UNIX)
+        pending = []
+        records = self.records
+        lock = threading.Lock()
+        try:
+            remote.connect(str(self.target))
+            def requests():
+                try:
+                    for line in client.makefile("rb"):
+                        req = json.loads(line)
+                        meta = {}
+                        if req.get("op") == "screenshot" and req.get("path"):
+                            meta["png"] = req.pop("path")
+                        if req.get("op") == "record":
+                            meta["record"] = req["path"]
+                            maker = as_user(self.user, self.helper, "--record-dir", str(self.runtime), stdout=subprocess.PIPE)
+                            req["path"] = maker.communicate()[0].decode().strip()
+                            if maker.returncode != 0:
+                                raise RuntimeError("cannot create recording directory")
+                            meta["staging"] = req["path"]
+                            req["video"] = None
+                        with lock:
+                            pending.append(meta)
+                        remote.sendall(json.dumps(req).encode() + b"\n")
+                except (OSError, ValueError, KeyError, RuntimeError):
+                    pass
+                finally:
+                    try:
+                        remote.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+            threading.Thread(target=requests, daemon=True).start()
+            for line in remote.makefile("rb"):
+                reply = json.loads(line)
+                # Events have no matching request; the next reply still does.
+                with lock:
+                    meta = pending.pop(0) if pending and reply.get("kind") != "event" else {}
+                if reply.get("kind") == "screenshot" and "png" in meta:
+                    owner_write(self.owner, "png", meta["png"], base64.b64decode(reply["png"]))
+                    reply["path"] = meta["png"]
+                if reply.get("kind") == "recording" and "record" in meta:
+                    records[reply["id"]] = (meta["record"], meta["staging"])
+                if reply.get("kind") == "recorded" and reply.get("id") in records:
+                    dest, staging = records.pop(reply["id"])
+                    deliver_tree(self.owner, self.user, self.helper, dest, staging)
+                    reply["path"] = dest
+                client.sendall(json.dumps(reply).encode() + b"\n")
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
+            try:
+                client.sendall(json.dumps({"kind": "error", "message": str(error)}).encode() + b"\n")
+            except OSError:
+                pass
+        finally:
+            client.close()
+            remote.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--owner", required=True, type=int)
+    parser.add_argument("--user", required=True)
+    parser.add_argument("--outer", required=True)
+    parser.add_argument("--display-socket")
+    parser.add_argument("--proxy", required=True)
+    parser.add_argument("--settings", required=True)
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        parser.error("запускается через nova-sudo")
+    owner, user = pwd.getpwuid(args.owner), pwd.getpwnam(args.user)
+    if owner.pw_uid == 0 or not 1000 <= user.pw_uid < 65534 or user.pw_shell.endswith(("nologin", "/false")):
+        parser.error("нужна обычная локальная учётная запись")
+    argv = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not argv or Path(argv[0]).name != "nova-comp":
+        parser.error("можно запускать только nova-comp")
+    if "--stand" in argv:
+        index = argv.index("--stand") + 1
+        if index >= len(argv):
+            parser.error("нужно имя стенда")
+        name = argv[index]
+        if len(name) > 32 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name):
+            parser.error("нужно обычное имя стенда: буквы, цифры и дефисы")
+        wayland = Path(args.outer).name + "-stand-" + name
+        agent_dir = "agent-" + wayland
+    elif "--agent-desk" in argv:
+        wayland = Path(args.outer).name + "-agent"
+        outer = Path(args.outer).name
+        agent_dir = ("agent" if outer == "wayland-nova" else "agent-" + outer) + "/desk"
+    else:
+        parser.error("нужен --agent-desk или --stand")
+    private = tempfile.mkdtemp(prefix="nova-test-user-", dir="/tmp")
+    runtime = str(Path(private, "session"))
+    Path(runtime).mkdir(mode=0o700)
+    helper = Path(private, "bridge.py")
+    shutil.copyfile(__file__, helper)
+    helper.chmod(0o644)
+    # Unprivileged copy workers can execute only this immutable bridge.
+    # The session beneath it remains root-owned 0700 until staging finishes.
+    os.chmod(private, 0o711)
+    child = None
+    listener = socket.socket(socket.AF_UNIX)
+    outer_socket = socket.socket(socket.AF_UNIX)
+    try:
+        conf = Path(runtime, "build", "config", "nova")
+        conf.mkdir(parents=True)
+        if Path(args.settings).is_file():
+            copy_input(owner, helper, args.settings, conf / "settings.json")
+        for path in [conf.parent, conf, conf / "settings.json"]:
+            if path.exists():
+                os.chown(path, user.pw_uid, user.pw_gid)
+        # A checkout can live in a private home. A private copy keeps the selected
+        # account from needing traverse permissions on the owner's directories.
+        build = Path(runtime, "build")
+        bins = build / "target" / "release"
+        bins.mkdir(parents=True)
+        original_bins = Path(argv[0]).parent
+        copy_inputs(owner, helper, original_bins, bins, binaries=True)
+        copy_input(owner, helper, argv[0], bins / "nova-comp")
+        argv[0] = str(bins / "nova-comp")
+        for i, flag in enumerate(argv[:-1]):
+            if flag == "--tokens":
+                to = build / "design" / "tokens.json"
+                to.parent.mkdir(parents=True, exist_ok=True)
+                copy_input(owner, helper, argv[i + 1], to)
+                argv[i + 1] = str(to)
+            if flag in ("--terminal", "--browser", "--claude"):
+                parts = shlex.split(argv[i + 1])
+                if not parts:
+                    continue
+                source = Path(parts[0])
+                # System commands are already accessible to the selected account.
+                if not source.is_absolute() or source.is_relative_to("/usr") or not source.is_file():
+                    continue
+                to = build / "scripts"
+                if source.parent.name == "scripts" and source.name in ("nova-term", "nova-browser", "nova-claude"):
+                    copy_inputs(owner, helper, source.parent, to)
+                    session = source.parent.parent / "session"
+                    if session.is_dir():
+                        copy_inputs(owner, helper, session, build / "session")
+                else:
+                    # A custom launcher does not authorize copying its whole home.
+                    to.mkdir(exist_ok=True)
+                    copy_input(owner, helper, source, to / source.name)
+                parts[0] = str(to / source.name)
+                argv[i + 1] = shlex.join(parts)
+        # The runtime belongs to the selected account, including its private build.
+        for folder, dirs, files in os.walk(build):
+            os.chown(folder, user.pw_uid, user.pw_gid)
+            for name in files:
+                os.chown(Path(folder, name), user.pw_uid, user.pw_gid, follow_symlinks=False)
+        owner_write(owner, "proxy", args.proxy)
+        if os.path.lexists(args.proxy):
+            old = os.lstat(args.proxy)
+            if not stat.S_ISSOCK(old.st_mode) or old.st_uid != owner.pw_uid:
+                raise RuntimeError("unsafe existing proxy socket")
+            os.unlink(args.proxy)
+        listener.bind(args.proxy)
+        os.chmod(args.proxy, 0o600)
+        os.chown(args.proxy, owner.pw_uid, owner.pw_gid)
+        # Only now can the selected account enter its runtime. The parent stays
+        # owned by root: it cannot be replaced with a symlink by either user.
+        os.chown(runtime, user.pw_uid, user.pw_gid)
+        os.chmod(private, 0o711)
+        outer_socket.connect(args.display_socket or args.outer)
+        fd = outer_socket.fileno()
+        env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": user.pw_dir,
+               "USER": user.pw_name, "LOGNAME": user.pw_name, "SHELL": user.pw_shell,
+               "XDG_RUNTIME_DIR": runtime, "NOVA_TEST_SETTINGS": str(conf / "settings.json"),
+               "WAYLAND_DISPLAY": wayland,
+               "XDG_SESSION_TYPE": "wayland", "LANG": os.environ.get("LANG", "C.UTF-8"),
+               "NOVA_TEST_BUILD": str(build), "NOVA_DBUS_RUNTIME": runtime,
+               "NOVA_DBUS_DISPLAY": str(Path(runtime, wayland)),
+               # A secondary account need not have logind's GPU ACL on this seat.
+               "LIBGL_ALWAYS_SOFTWARE": "1"}
+        def identity():
+            os.initgroups(user.pw_name, user.pw_gid)
+            os.setgid(user.pw_gid)
+            os.setuid(user.pw_uid)
+        # D-Bus activation sees the nested display and no inherited connection fd.
+        # Only the compositor receives the connection to its outer window.
+        client_env = ["/usr/bin/env", "WAYLAND_DISPLAY=" + Path(args.outer).name,
+                      "WAYLAND_SOCKET=" + str(fd)]
+        child = subprocess.Popen(["/usr/bin/dbus-run-session", "--", *client_env, *argv], env=env,
+                                 cwd=user.pw_dir, preexec_fn=identity, pass_fds=(fd,))
+        outer_socket.close()
+        target = Path(runtime, "nova", agent_dir, "comp.sock")
+        # The listening proxy appears only when the nested compositor is ready.
+        # Its socket is already bound, but accept blocks in the kernel meanwhile.
+        while not target.exists():
+            if child.poll() is not None:
+                raise RuntimeError("тестовая среда завершилась при запуске")
+            time.sleep(0.05)
+        listener.listen()
+        proxy = Proxy(target, runtime, owner, user, helper)
+        # The compositor accepts at most 32 agent clients. The bridge must not
+        # accumulate privileged threads while it refuses excess connections.
+        slots = threading.BoundedSemaphore(32)
+        def serve(client):
+            try:
+                proxy.serve(client)
+            finally:
+                slots.release()
+        def accept():
+            try:
+                while True:
+                    client, _ = listener.accept()
+                    cred = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                    if struct.unpack("3i", cred)[1] != owner.pw_uid:
+                        client.close()
+                        continue
+                    if not slots.acquire(blocking=False):
+                        client.close()
+                        continue
+                    threading.Thread(target=serve, args=(client,), daemon=True).start()
+            except OSError:
+                pass
+        threading.Thread(target=accept, daemon=True).start()
+        def end(_signum, _frame):
+            child.terminate()
+        signal.signal(signal.SIGTERM, end)
+        signal.signal(signal.SIGINT, end)
+        return child.wait()
+    finally:
+        listener.close()
+        outer_socket.close()
+        if child is not None and child.poll() is None:
+            child.terminate()
+            child.wait()
+        if os.path.exists(args.proxy) and stat.S_ISSOCK(os.lstat(args.proxy).st_mode):
+            os.unlink(args.proxy)
+        shutil.rmtree(private)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--receive"]:
+        receive()
+    elif sys.argv[1:2] == ["--send-tree"]:
+        send_tree(sys.argv[2])
+    elif sys.argv[1:2] == ["--read-input"]:
+        read_input(sys.argv[2])
+    elif sys.argv[1:2] == ["--send-inputs"]:
+        send_tree(sys.argv[2], inputs=True)
+    elif sys.argv[1:2] == ["--send-bins"]:
+        send_tree(sys.argv[2], inputs=True, binaries=True)
+    elif sys.argv[1:2] == ["--record-dir"]:
+        if os.geteuid() == 0:
+            raise RuntimeError("refusing to create recording output as root")
+        print(tempfile.mkdtemp(prefix="record-", dir=sys.argv[2]))
+    else:
+        sys.exit(main())

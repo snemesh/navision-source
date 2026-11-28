@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- What NovaOS's Wi-Fi service (crates/nova-wifid) asks polkit about.
+     The user at the seat searches, joins and forgets without a password, as
+     on macOS; anyone else needs an administrator's password to change the
+     networks. Installed with scripts/install-wifi. -->
+<policyconfig>
+  <vendor>NovaOS</vendor>
+
+  <action id="org.novaos.wifi.scan">
+    <description>Search for Wi-Fi networks</description>
+    <description xml:lang="ru">Поиск сетей Wi‑Fi</description>
+    <message>Authentication is required to search for Wi-Fi networks</message>
+    <message xml:lang="ru">Чтобы искать сети Wi‑Fi, нужна аутентификация</message>
+    <defaults>
+      <allow_any>yes</allow_any>
+      <allow_inactive>yes</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.novaos.wifi.join">
+    <description>Join a Wi-Fi network</description>
+    <description xml:lang="ru">Подключение к сети Wi‑Fi</description>
+    <message>Authentication is required to join a Wi-Fi network</message>
+    <message xml:lang="ru">Чтобы подключиться к сети Wi‑Fi, нужна аутентификация</message>
+    <defaults>
+      <allow_any>auth_admin_keep</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.novaos.wifi.forget">
+    <description>Forget a saved Wi-Fi network</description>
+    <description xml:lang="ru">Удаление сохранённой сети Wi‑Fi</description>
+    <message>Authentication is required to forget a Wi-Fi network</message>
+    <message xml:lang="ru">Чтобы забыть сеть Wi‑Fi, нужна аутентификация</message>
+    <defaults>
+      <allow_any>auth_admin_keep</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

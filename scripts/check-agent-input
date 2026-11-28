@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the agent's hands against a headless NovaOS.
+
+Gestures go through the control socket (`nova-ctl gesture`), are played as
+a person would and reach the clients the way device events do. The test
+client of `crates/nova-comp/examples/pointer_client.rs` prints what it
+hears: pointer positions, buttons, wheel steps, keys and the keyboard's
+layout group. Checked: the pointer ends where it was sent, a click focuses
+the window under it, the wheel scrolls in notches, text is typed key by
+key with the layout switched for Cyrillic and back, a combo presses its
+modifiers, a title bar drag moves a window, text no layout has fails before
+anything is typed, a second gesture meanwhile is refused, a gesture whose
+client goes away stops, and `wait_settled` answers — for one window, an
+area or redraws above a size too, while another draws all the time. Typing stops when the keyboard goes to
+another window midway; a screenshot says the part of the desktop it shows.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example pointer_client --example frame_probe
+    scripts/check-agent-input [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL and POINTER_CLIENT name them. Needs a GPU render node. A real
+user taking over (device input) cannot be faked headless: it is covered by
+unit tests and by hand.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+CLIENT = os.environ.get("POINTER_CLIENT") or os.path.join(TARGET, "release", "examples", "pointer_client")
+PROBE = os.environ.get("FRAME_PROBE") or os.path.join(TARGET, "release", "examples", "frame_probe")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-agent-input-")
+os.makedirs(OUT, exist_ok=True)
+SIZE = (1920, 1080)
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Desktop:
+    """A headless NovaOS of its own (the desktop on the monitor is never touched)."""
+
+    def __init__(self):
+        self.socket = "wayland-handscheck-%d" % os.getpid()
+        conf = tempfile.mkdtemp(prefix="check-hands-conf-")
+        os.makedirs(os.path.join(conf, "config", "nova"))
+        os.makedirs(os.path.join(conf, "state"))
+        with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+            f.write('{"theme": "light", "layouts": ["us", "ru"]}')
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(name, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+        self.log = open(os.path.join(OUT, "nova-comp.log"), "w")
+        args = [COMP, "--backend", "headless", "--size", "%dx%d" % SIZE]
+        self.comp = subprocess.Popen(args, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RUNTIME, self.socket)
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        self.clients = []
+
+    def client(self, name, *args):
+        out = open(os.path.join(OUT, name + ".out"), "w+")
+        p = subprocess.Popen([CLIENT, "--title", name, *args], env=self.env, stdout=out, stderr=subprocess.STDOUT)
+        self.clients.append(p)
+        return out
+
+    def ctl(self, *args, timeout=60):
+        return subprocess.run([CTL, *args], env=self.env, capture_output=True, text=True, timeout=timeout)
+
+    def gesture(self, g, *opts):
+        return self.ctl("gesture", json.dumps(g), *opts)
+
+    def window(self, title):
+        r = self.ctl("windows", "--json")
+        if r.returncode != 0:
+            return None  # the control socket comes up a moment after Wayland's
+        for w in json.loads(r.stdout):
+            if w["title"] == title:
+                return w
+        return None
+
+    def wait_window(self, title):
+        until = time.time() + 10
+        while time.time() < until:
+            w = self.window(title)
+            if w:
+                return w
+            time.sleep(0.1)
+        raise SystemExit("%s never showed a window" % title)
+
+    def pointer(self):
+        x, y, *_ = self.ctl("pointer-at").stdout.split()
+        return float(x), float(y)
+
+    def close(self):
+        for p in self.clients:
+            p.terminate()
+        self.comp.terminate()
+        self.comp.wait()
+
+
+def heard(out):
+    """The client's lines so far, split into words."""
+    out.flush()
+    with open(out.name) as f:
+        return [line.split() for line in f.read().splitlines() if line.strip()]
+
+
+def since(out, mark):
+    return heard(out)[mark:]
+
+
+def heard_when(out, mark, ok, timeout=3.0):
+    """The client's lines since `mark` once `ok` holds for them, or as they
+    are at `timeout`: the compositor answers when it has sent the last
+    event, and the client prints it on its own time."""
+    until = time.time() + timeout
+    while True:
+        lines = since(out, mark)
+        if ok(lines) or time.time() > until:
+            return lines
+        time.sleep(0.05)
+
+
+def keys(lines, state=None):
+    """The key lines, or the codes of those that went `state`."""
+    found = [l for l in lines if l[0] == "key"]
+    return found if state is None else [int(l[1]) for l in found if l[2] == state]
+
+
+def notches(lines):
+    return sum(int(l[2]) for l in lines if l[:2] == ["v120", "v"])
+
+
+def held(lines):
+    """Keys whose last line says pressed."""
+    down = {}
+    for l in keys(lines):
+        down[l[1]] = l[2] == "pressed"
+    return [k for k, d in down.items() if d]
+
+
+def near(p, want, tol=1.0):
+    return abs(p[0] - want[0]) <= tol and abs(p[1] - want[1]) <= tol
+
+
+def main():
+    d = Desktop()
+    try:
+        a = d.client("left")
+        d.wait_window("left")
+        b = d.client("right")
+        d.wait_window("right")
+        d.ctl("move", str(d.window("left")["id"]), "100", "100", "600", "400")
+        d.ctl("move", str(d.window("right")["id"]), "900", "300", "600", "400")
+        time.sleep(0.5)
+        check(d.window("right")["focused"], "the window opened last has the focus")
+
+        print("move: a human glide ends exactly where it was sent")
+        r = d.gesture({"kind": "move", "to": {"x": 400, "y": 300}}, "--pace", "fast", "--seed", "1")
+        check(r.returncode == 0 and r.stdout.startswith("completed"), "the reply says completed: %r %r" % (r.stdout.strip(), r.stderr.strip()))
+        check(near(d.pointer(), (400, 300)), "the pointer is at 400,300: %s" % (d.pointer(),))
+        lf = d.window("left")["frame"]
+        mark = len(heard(a))
+        print("click: the window under the pointer gets the button and the focus")
+        r = d.gesture({"kind": "click", "at": {"x": 420, "y": 320}, "target": {"w": 80, "h": 30}}, "--seed", "2")
+        check(r.returncode == 0, "the click completed: %r" % r.stdout.strip())
+        lines = heard_when(a, mark, lambda ls: ["button", "272", "released"] in ls)
+        check(["button", "272", "pressed"] in lines and ["button", "272", "released"] in lines, "the left window heard the left button go down and up")
+        check(d.window("left")["focused"], "the left window has the focus now")
+        x, y = d.pointer()
+        check(lf["x"] + 380 <= x <= lf["x"] + 460 or near((x, y), (420, 320), 40), "the pointer is on the target: %.1f %.1f" % (x, y))
+
+        print("settle: nothing changes after the click")
+        r = d.ctl("settle", "300", "5000")
+        words = r.stdout.split()
+        check(r.returncode == 0 and words[:1] == ["settled"] and int(words[1]) >= 300, "settled after at least 300 ms: %r" % r.stdout.strip())
+
+        print("scroll: three wheel notches down")
+        mark = len(heard(a))
+        r = d.gesture({"kind": "scroll", "at": {"x": 400, "y": 300}, "dy": 3}, "--pace", "fast", "--seed", "3")
+        lines = heard_when(a, mark, lambda ls: notches(ls) >= 360)
+        v120 = notches(lines)
+        axis = sum(float(l[2]) for l in lines if l[:2] == ["axis", "v"])
+        check(r.returncode == 0 and v120 == 360, "the window heard 3 notches (v120 360): %d" % v120)
+        check(axis > 0, "scrolling down: %.1f" % axis)
+
+        print("type: key by key, Shift for capitals, the Russian layout for Cyrillic and back")
+        mark = len(heard(a))
+        r = d.gesture({"kind": "type", "text": "Hi ф!"}, "--pace", "fast", "--seed", "4")
+        check(r.returncode == 0 and r.stdout.startswith("completed"), "typing completed: %r %r" % (r.stdout.strip(), r.stderr.strip()))
+        # Seven keys go down: Shift and H, I, space, Ф, Shift and 1.
+        lines = heard_when(a, mark, lambda ls: len(keys(ls, "released")) >= 7)
+        pressed, released = keys(lines, "pressed"), keys(lines, "released")
+        check([k for k in pressed if k != 42] == [35, 23, 57, 30, 2], "keys H I space Ф 1: %s" % pressed)
+        check(pressed.count(42) == 2, "Shift for H and !: %s" % pressed)
+        check(sorted(pressed) == sorted(released), "every key came up again")
+        groups = [int(l[3]) for l in lines if l[0] == "mods"]
+        check(1 in groups and groups and groups[-1] == 0, "switched to the second layout and back: groups %s" % groups)
+
+        print("keys: a combo presses its modifier first and lets it go last")
+        mark = len(heard(a))
+        r = d.gesture({"kind": "keys", "combo": "ctrl+a"}, "--pace", "fast")
+        lines = keys(heard_when(a, mark, lambda ls: ["key", "29", "released"] in ls))
+        check(r.returncode == 0 and lines == [["key", "29", "pressed"], ["key", "30", "pressed"], ["key", "30", "released"], ["key", "29", "released"]], "ctrl down, a down, a up, ctrl up: %s" % lines)
+
+        print("text no layout has fails before anything is typed")
+        mark = len(heard(a))
+        r = d.gesture({"kind": "type", "text": "ok 中"}, "--pace", "instant")
+        check(r.returncode != 0 and "中" in r.stderr, "refused with the character named: %r" % r.stderr.strip())
+        time.sleep(0.2)
+        check(not keys(since(a, mark)), "no key was pressed")
+
+        print("drag: a title bar drag moves a window")
+        c = d.client("framed", "--server-frame")
+        d.wait_window("framed")
+        d.ctl("move", str(d.window("framed")["id"]), "300", "500", "500", "300")
+        time.sleep(0.5)
+        f = d.window("framed")["frame"]
+        start = (f["x"] + 150, f["y"] + 14)
+        r = d.gesture({"kind": "drag", "from": {"x": start[0], "y": start[1]}, "to": {"x": start[0] + 300, "y": start[1] + 120}}, "--pace", "fast", "--seed", "5")
+        time.sleep(0.3)
+        g = d.window("framed")["frame"]
+        check(r.returncode == 0 and near((g["x"] - f["x"], g["y"] - f["y"]), (300, 120), 3), "moved by 300,120: %.0f,%.0f" % (g["x"] - f["x"], g["y"] - f["y"]))
+
+        print("one gesture at a time; a gesture whose client is gone stops")
+        mark = len(heard(c))
+        long = subprocess.Popen([CTL, "gesture", json.dumps({"kind": "type", "text": "slow typing takes a while"}), "--profile", "elderly"], env=d.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(0.5)
+        r = d.gesture({"kind": "move", "to": {"x": 10, "y": 10}}, "--pace", "instant")
+        check(r.returncode != 0 and "another gesture" in r.stderr, "a second gesture is refused: %r" % r.stderr.strip())
+        long.kill()
+        long.wait()
+        # Time for NovaOS to see the client gone; then the held key comes up.
+        time.sleep(0.4)
+        typed = keys(heard_when(c, mark, lambda ls: not held(ls)))
+        time.sleep(1.0)
+        check(len(keys(since(c, mark))) == len(typed), "typing stopped with its client")
+        check(not held(typed), "no key is left held: %s" % typed[-4:])
+        r = d.gesture({"kind": "move", "to": {"x": 960, "y": 540}}, "--pace", "instant")
+        check(r.returncode == 0 and near(d.pointer(), (960, 540)), "the hands are free again")
+
+        print("screenshot: it says the part of the desktop it shows")
+        lw = d.window("left")
+        r = d.ctl("screenshot", os.path.join(OUT, "left.png"), "--window", str(lw["id"]))
+        area = [l.split()[1:] for l in r.stderr.splitlines() if l.startswith("area ")]
+        content = lw.get("surface") or lw.get("content") or lw["frame"]
+        ok = r.returncode == 0 and len(area) == 1 and near((float(area[0][0]), float(area[0][1])), (content["x"], content["y"]), 2)
+        check(ok, "the window's picture starts where its surface is: %r vs %r" % (area, content))
+        r = d.ctl("screenshot", os.path.join(OUT, "part.png"), "--region", "100,50,300,200")
+        check(r.returncode == 0 and "area 100 50 300 200" in r.stderr, "a region's picture shows that region: %r" % r.stderr.strip())
+
+        print("type: the keyboard going to another window midway stops the typing")
+        d.gesture({"kind": "click", "at": {"x": 400, "y": 300}}, "--pace", "instant")
+        rw = d.window("right")
+        mark = len(heard(a))
+        slow = subprocess.Popen([CTL, "gesture", json.dumps({"kind": "type", "text": "a long reply typed slowly"}), "--profile", "elderly"], env=d.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # The keyboard goes elsewhere once the first key reached the left window.
+        heard_when(a, mark, lambda ls: len(keys(ls, "pressed")) >= 1, timeout=10.0)
+        d.ctl("focus", str(rw["id"]))
+        out, err = slow.communicate(timeout=60)
+        typed = len([k for k in keys(since(a, mark), "pressed") if k != 42])
+        check(slow.returncode != 0 and "keyboard focus moved" in err and "the rest was not typed" in err, "stopped and said why: %r" % err.strip())
+        check(0 < typed < len("a long reply typed slowly"), "only the start reached the first window: %d keys" % typed)
+        d.ctl("focus", str(lw["id"]))
+
+        print("settle: a wait for one window while another draws all the time")
+        probe = subprocess.Popen([PROBE, "--for", "30", "--size", "200x120", "--title", "busy"], env=d.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            d.wait_window("busy")
+            r = d.ctl("settle", "300", "1500")
+            check(r.returncode == 0 and r.stdout.startswith("unsettled"), "the screen never settles: %r" % r.stdout.strip())
+            r = d.ctl("settle", "--window", str(lw["id"]), "300", "5000")
+            words = r.stdout.split()
+            check(r.returncode == 0 and words[:1] == ["settled"] and int(words[1]) < 2000, "the left window settles: %r" % r.stdout.strip())
+            r = d.ctl("settle", "--window", str(d.window("busy")["id"]), "300", "800")
+            check(r.returncode == 0 and r.stdout.startswith("unsettled") and "kept drawing" in r.stdout, "the busy one does not: %r" % r.stdout.strip())
+
+            print("settle: an area, and redraws too small to count")
+            busy = d.window("busy")
+            d.ctl("move", str(busy["id"]), "900", "100", "200", "120")
+            lf = d.window("left")["frame"]
+            far = "%d,%d,%d,%d" % (lf["x"], lf["y"], lf["w"], lf["h"])
+            r = d.ctl("settle", "--area", far, "300", "5000")
+            words = r.stdout.split()
+            check(r.returncode == 0 and words[:1] == ["settled"] and int(words[1]) < 2000, "an area away from the busy window settles: %r" % r.stdout.strip())
+            bf = d.window("busy")["frame"]
+            r = d.ctl("settle", "--area", "%d,%d,%d,%d" % (bf["x"], bf["y"], bf["w"], bf["h"]), "300", "800")
+            check(r.returncode == 0 and r.stdout.startswith("unsettled"), "the area of the busy window does not: %r" % r.stdout.strip())
+            # The probe redraws all of its 200×120 (24000 px²) every frame.
+            r = d.ctl("settle", "--min-px", "40000", "300", "5000")
+            words = r.stdout.split()
+            check(r.returncode == 0 and words[:1] == ["settled"] and int(words[1]) < 2000, "redraws under --min-px do not count: %r" % r.stdout.strip())
+            r = d.ctl("settle", "--min-px", "10000", "300", "800")
+            check(r.returncode == 0 and r.stdout.startswith("unsettled"), "bigger ones do: %r" % r.stdout.strip())
+        finally:
+            probe.terminate()
+            probe.wait()
+
+        print("settle: a deadline when it cannot settle in time")
+        r = d.ctl("settle", "2000", "300")
+        words = r.stdout.split()
+        check(r.returncode == 0 and words[:1] == ["unsettled"] and 300 <= int(words[1]) < 1500, "out of time at ~300 ms: %r" % r.stdout.strip())
+        r = d.ctl("pointer-at")
+        check(r.returncode == 0 and r.stdout.split()[2:] == ["NOVA-HEADLESS-1"] or len(r.stdout.split()) == 3, "pointer-at names the output: %r" % r.stdout.strip())
+    finally:
+        d.close()
+    print("client output and the log in %s" % OUT)
+    if failures:
+        print("%d check(s) failed" % len(failures))
+        sys.exit(1)
+    print("all checks passed")
+
+
+main()

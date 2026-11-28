@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Builds the probe of the contract revision FULL (scripts/phone_media_compat/main.rs against `nova-phone` of FULL, its
+# library only, the lock of FULL) once per revision under the target directory, and prints the probe's path. Shared by
+# scripts/check-phone-media-compat, scripts/check-phone-manage-compat, scripts/check-phone-activity-compat and
+# scripts/check-phone-links-compat.
+#   scripts/phone_media_compat/probe FULL
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+command -v cargo >/dev/null || export PATH="$HOME/.cargo/bin:$PATH"
+full="$1"
+target="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+work="$target/phone-media-compat/$full"
+if [ ! -d "$work/tree" ]; then
+    rm -rf "$work.part" && mkdir -p "$work.part/tree"
+    git archive "$full" crates/nova-phone/src Cargo.lock | tar -x -C "$work.part/tree"
+    mv "$work.part" "$work"
+fi
+# The old crate outside its workspace: the same features and dependencies, its library only, the lock of REV.
+ring="$(awk '/^name = "ring"/{getline; gsub(/[^0-9.]/,""); print; exit}' "$work/tree/Cargo.lock")"
+mkdir -p "$work/driver/src"
+cp scripts/phone_media_compat/main.rs "$work/driver/src/main.rs"
+cat > "$work/tree/crates/nova-phone/Cargo.toml" <<TOML
+[package]
+name = "nova-phone"
+version = "0.1.0"
+edition = "2021"
+autotests = false
+autoexamples = false
+autobenches = false
+[features]
+contract = ["dep:ring"]
+[dependencies]
+ring = { version = "=$ring", optional = true }
+serde = { version = "1", features = ["derive"] }
+TOML
+cat > "$work/driver/Cargo.toml" <<TOML
+[package]
+name = "phone-media-compat"
+version = "0.0.0"
+edition = "2021"
+publish = false
+[workspace]
+[dependencies]
+nova-phone = { path = "../tree/crates/nova-phone", features = ["contract"] }
+TOML
+[ -f "$work/driver/Cargo.lock" ] || cp "$work/tree/Cargo.lock" "$work/driver/Cargo.lock"
+cargo build -q --manifest-path "$work/driver/Cargo.toml" --target-dir "$target/phone-media-compat/target"
+probe="$target/phone-media-compat/target/debug/phone-media-compat"
+echo "$probe"

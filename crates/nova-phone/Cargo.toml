@@ -1,0 +1,54 @@
+[package]
+name = "nova-phone"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[features]
+# The released contract, profile 1 (docs/phone/b2-production-plan.md R4): trust layer (declaration, pairing, key roles)
+# and application documents with the client adapter. No keys, transport or service.
+contract = ["dep:ring"]
+[dependencies]
+ring = { version = "0.17.14", optional = true }
+serde.workspace = true
+[dev-dependencies]
+serde_json.workspace = true
+# Published-key B2 research fixtures only. Not part of the library or client wire.
+ring = "0.17.14"
+# Actual TLS mechanics in isolated tests only, never linked into Vendor/default library.
+# tls12 is enabled solely to construct a downgrade peer; adapter configs explicitly allow TLS13 only.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "=0.13.2", default-features = false, features = ["ring", "crypto"] }
+[lints]
+workspace = true
+
+[[test]]
+name = "d1_artifact"
+required-features = ["contract"]
+
+[[test]]
+name = "d1_client"
+required-features = ["contract"]
+
+[[test]]
+name = "trust"
+required-features = ["contract"]
+
+[[test]]
+name = "voice"
+required-features = ["contract"]
+
+[[test]]
+name = "manage"
+required-features = ["contract"]
+
+[[test]]
+name = "activity"
+required-features = ["contract"]
+
+[[test]]
+name = "companion"
+required-features = ["contract"]
+
+[[test]]
+name = "voices"
+required-features = ["contract"]

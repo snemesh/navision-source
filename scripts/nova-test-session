@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Run an owner-account test desktop with its own D-Bus/portal/a11y session.
+
+Wayland and control sockets retain their public names in the owner's runtime;
+only D-Bus activation and its accessibility sockets get a private runtime.
+No service in this desktop may replace the live session's a11y socket.
+"""
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv[:1] == ["--"]:
+        argv = argv[1:]
+    if not argv or Path(argv[0]).name != "nova-comp":
+        raise SystemExit("nova-test-session: expected nova-comp")
+    runtime = os.environ["XDG_RUNTIME_DIR"]
+    outer = os.environ.get("WAYLAND_DISPLAY", "wayland-nova")
+    # In a cage WAYLAND_DISPLAY is a reachable alias, not the parent's name.
+    named = os.environ.get("NOVA_TEST_OUTER_WAYLAND", outer)
+    if "--stand" in argv:
+        nested = Path(named).name + "-stand-" + argv[argv.index("--stand") + 1]
+    else:
+        nested = Path(named).name + "-agent"
+    private = tempfile.mkdtemp(prefix="nova-test-bus-", dir="/tmp")
+    env = dict(os.environ)
+    for key in ("DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "WAYLAND_SOCKET"):
+        env.pop(key, None)
+    # Activated programs see the nested display, even when the first one is a
+    # portal. An absolute Wayland path works with the bus's private runtime.
+    env.update(XDG_RUNTIME_DIR=private, WAYLAND_DISPLAY=str(Path(runtime, nested)),
+               NOVA_DBUS_RUNTIME=private, NOVA_DBUS_DISPLAY=str(Path(runtime, nested)))
+    child = None
+    try:
+        child = subprocess.Popen(["dbus-run-session", "--", "/usr/bin/env",
+            "XDG_RUNTIME_DIR=" + runtime, "WAYLAND_DISPLAY=" + outer, *argv], env=env)
+        def end(_signum, _frame):
+            child.terminate()
+        signal.signal(signal.SIGTERM, end)
+        signal.signal(signal.SIGINT, end)
+        return child.wait()
+    finally:
+        if child is not None and child.poll() is None:
+            child.terminate()
+            child.wait()
+        shutil.rmtree(private)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

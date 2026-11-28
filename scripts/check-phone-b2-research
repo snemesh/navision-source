@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Independent OpenSSL verification of PUBLIC research fixtures. No production keys/wire."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+vectors = json.loads((ROOT / 'crates/nova-phone/tests/b2_research/vectors.json').read_text())
+assert vectors['research_only'] and not vectors['production_release']
+
+
+def integer(raw):
+    value = raw.lstrip(b'\0') or b'\0'
+    if value[0] & 128:
+        value = b'\0' + value
+    return b'\x02' + bytes([len(value)]) + value
+
+
+def verify(directory, vector, message=None, signature=None):
+    algorithm = vector['algorithm']
+    public = bytes.fromhex(vector['public_key'])
+    message = bytes.fromhex(vector['preimage']) if message is None else message
+    signature = bytes.fromhex(vector['signature']) if signature is None else signature
+    prefix = ('302a300506032b6570032100' if algorithm == 1 else
+              '3059301306072a8648ce3d020106082a8648ce3d030107034200')
+    (directory / 'public.der').write_bytes(bytes.fromhex(prefix) + public)
+    (directory / 'message').write_bytes(message)
+    if algorithm == 2:
+        fields = integer(signature[:32]) + integer(signature[32:])
+        signature = b'\x30' + bytes([len(fields)]) + fields
+    (directory / 'signature').write_bytes(signature)
+    if algorithm == 1:
+        args = ['pkeyutl', '-verify', '-pubin', '-inkey', 'public.der', '-keyform', 'DER',
+                '-rawin', '-in', 'message', '-sigfile', 'signature']
+    else:
+        args = ['dgst', '-sha256', '-keyform', 'DER', '-verify', 'public.der',
+                '-signature', 'signature', 'message']
+    result = subprocess.run(['openssl', *args], cwd=directory, capture_output=True,
+                            env={'PATH': os.defpath, 'HOME': str(directory), 'OPENSSL_CONF': '/dev/null'})
+    return result.returncode == 0
+
+
+checks = 0
+with tempfile.TemporaryDirectory(prefix='b2-public-vectors-') as temporary:
+    directory = Path(temporary)
+    for vector in vectors['positive']:
+        assert verify(directory, vector), vector['name']
+        message = bytearray.fromhex(vector['preimage'])
+        message[-1] ^= 1
+        assert not verify(directory, vector, bytes(message)), vector['name']
+        checks += 2
+    for negative in vectors['negative']:
+        vector = vectors['positive'][negative['reference']]
+        valid = verify(directory, vector, bytes.fromhex(negative['preimage']), bytes.fromhex(negative['signature']))
+        # Correct signatures do not authorize semantically forbidden messages.
+        assert valid == (negative['name'] != 'double-hash-instead-of-message'), negative['name']
+        checks += 1
+print(json.dumps({'research_only': True, 'production_release': False, 'openssl_checks': checks}))

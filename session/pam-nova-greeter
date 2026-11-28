@@ -1,0 +1,13 @@
+#%PAM-1.0
+# The login screen's own session (greetd's default_session, user _greetd):
+# no password, nothing of anyone's keyring. common-session gives it a
+# logind session of class greeter on seat0, which hands the monitor and the
+# input devices to the login screen's compositor. Installed as
+# /etc/pam.d/nova-greeter by scripts/install-greeter.
+auth     required   pam_permit.so
+@include common-account
+session  optional   pam_keyinit.so force revoke
+session  required   pam_limits.so
+session  required   pam_env.so readenv=1
+session  required   pam_env.so readenv=1 envfile=/etc/default/locale
+@include common-session

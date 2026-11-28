@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check launching a program from «Программы» frame by frame, on a
+headless NovaOS at 1 with every frame written (`nova-comp --frames DIR`)
+and motion moved by those frames, not by the wall clock (`by_frames`,
+NOVA_MOTION_FRAMES): the fading's first frames are its first steps
+however long a frame takes. On the clock a runner busy starting zenity
+drew the fading's second frame when it was nearly over, with the icon
+gone from it (#1151):
+
+- the grid fades out where it stood. Before, `nova-app` gave its title
+  strip back (nova-frame-v1) before its window: NovaOS put its own title
+  bar back in the last moment, and the picture the window fades out as
+  (`window_motion`) showed the content 37 px lower — the grid jumped down.
+  The top of the first icon, a column through its left part, may move in
+  the first frame of the fading only as the picture shrinks (`MOVE`);
+- it fades out on its glass. Before, the picture took the window's own
+  backdrop, made where it started coming in (94 %), and with none that
+  fit drew the frame solid: a flat plate in place of glass for the frames
+  it faded. The glass's blue to pink across empty spots of the window
+  (`SPOTS`) stays from the last frame before the click to the first of
+  the fading (`TINT`);
+- the program's window opens in the middle of the room for windows when
+  its app picks its own size (zenity's 300×197 against NovaOS's
+  60 %×65 %). Before, it shrank to its top left corner. Skipped without
+  zenity.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-programs-app --bins
+    scripts/check-programs-launch [OUT_DIR]
+"""
+
+import glob
+import json
+import os
+import shutil
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, ROOT, TARGET, Checks, Desk, need, wait_for  # noqa: E402
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(TARGET, "check-programs-launch")
+SIZE, SCALE = (1024, 640), 1
+# How far the icon's top may move, px: the picture shrinks to 96 % about
+# the window's middle, 100 px above the icon at most — 4 px. The title bar
+# is 37 px.
+MOVE = 10
+# Rows of violet in a row that make the icon (it is 64 px high).
+RUN = 24
+# The fading frames looked at: the first, still nearly opaque. Later ones
+# (llvmpipe draws few) may be too faint to find the icon's top in, or to
+# tell glass from a solid frame.
+FIRST = 1
+# Where the icon is looked for in the fading frames: this far around where
+# it stood, px — past the title bar's height, short of the
+# wallpaper above and below the window.
+NEAR = 60
+# Empty spots of the window, as shares of its frame: low left and low right,
+# under the grid's only row, where the glass shows blue and pink.
+SPOTS = [(0.08, 0.8), (0.92, 0.8)]
+# How far the difference between the spots' colours (left less right, per
+# channel, of 255) may move from the last frame before the click to the
+# first of the fading: the glass's blue to pink stays. With glass
+# 0-7 on llvmpipe; the solid frame 30 and more.
+TINT = 12
+# How far the program's window may stand from the middle of the screen,
+# logical px: NovaOS cascades new windows by 30 px a window it has.
+CENTRED = 40
+
+
+def frames(folder):
+    """The frames written, in the order they were drawn: (path, w, h)."""
+    out = []
+    for path in sorted(glob.glob(os.path.join(folder, "*.rgba"))):
+        w, h = map(int, os.path.basename(path)[:-5].rsplit("-", 1)[1].split("x"))
+        out.append((path, w, h))
+    return out
+
+
+def icon_top(px, w, x, y0, y1):
+    """The first row in [y0, y1) where column `x` starts RUN rows
+    of the icon's violet (blue well over green), else None: once the
+    picture is mostly faded, the wallpaper's blue shows through instead."""
+    run = 0
+    for y in range(y0, y1):
+        i = (y * w + x) * 4
+        r, g, b = px[i], px[i + 1], px[i + 2]
+        run = run + 1 if b - g > 60 and r < 210 else 0
+        if run == RUN:
+            return y - RUN + 1
+    return None
+
+
+def spot(px, w, x, y):
+    """The mean colour of the 5×5 px about (x, y)."""
+    got = [px[((y + dy) * w + x + dx) * 4 + c] for dy in range(-2, 3) for dx in range(-2, 3) for c in range(3)]
+    return [sum(got[c::3]) / 25 for c in range(3)]
+
+
+def main():
+    need(os.path.join(RELEASE, "nova-programs"), "nova-programs")
+    zenity = shutil.which("zenity")
+    os.makedirs(OUT, exist_ok=True)
+    folder = os.path.join(OUT, "frames")
+    shutil.rmtree(folder, True)
+    os.makedirs(folder)
+    data = os.path.join(OUT, "data")
+    os.makedirs(os.path.join(data, "applications"), exist_ok=True)
+    # One program, first in the grid: a small window of its own size, or
+    # one that starts and quits at once.
+    run = "zenity --info --text hello" if zenity else "true"
+    with open(os.path.join(data, "applications", "aprobe.desktop"), "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=Aprobe\nExec=%s\n" % run)
+    checks = Checks()
+    settings = {"theme": "light", "dust": False, "motion": True}
+    with Desk("pl%d" % os.getpid(), os.path.join(OUT, "desk"), size=SIZE, scale=SCALE, settings=settings,
+              args=("--frames", folder, "--apps"), env={"XDG_DATA_DIRS": data}, by_frames=True) as d:
+        d.ctl("pointer", 2, 2)
+        progs = d.wait_window(lambda w: w.get("app_id") == "nova-programs")
+        if not checks.check(progs is not None, "«Программы» open"):
+            checks.finish(OUT)
+
+        def hit():
+            got = d.ctl("hits", "--json", "LaunchApp(0)")
+            try:
+                return (json.loads(got.stdout) or [None])[0]
+            except json.JSONDecodeError:
+                return None
+
+        icon = wait_for(hit, alive=d.alive)
+        if not checks.check(icon is not None, "the first program's icon is known"):
+            checks.finish(OUT)
+        d.settle()
+        # The grid as it stands, then only what the click draws.
+        for path, _, _ in frames(folder)[:-1]:
+            os.remove(path)
+        d.ctl("pointer", round(icon["x"] + icon["w"] / 2), round(icon["y"] + icon["h"] / 2), "--click")
+        gone = wait_for(lambda: not d.window(lambda w: w.get("app_id") == "nova-programs"), alive=d.alive)
+        checks.check(bool(gone), "«Программы» close as the program starts")
+        probe = d.wait_window(lambda w: w.get("app_id") == "zenity") if zenity else None
+        d.settle()
+        if probe:
+            probe = d.window(lambda w: w["id"] == probe["id"]) or probe
+    f = progs["frame"]
+    x = int((icon["x"] + icon["w"] / 2 - 30) * SCALE)
+    y0, y1 = int(f["y"] * SCALE), int((f["y"] + f["h"]) * SCALE)
+    spots = [(int((f["x"] + sx * f["w"]) * SCALE), int((f["y"] + sy * f["h"]) * SCALE)) for sx, sy in SPOTS]
+    shots = frames(folder)
+    if not checks.check(len(shots) >= 3, "the grid before the click and its fading are drawn (%d frames)" % len(shots)):
+        checks.finish(OUT)
+    # The fading's first frames: those after the click where the grid went
+    # down (the picture shrinks about its middle, below the icon), with the
+    # icon still to be seen.
+    tops, colours = [], []
+    for path, w, _ in shots:
+        px = open(path, "rb").read()
+        near = (tops[0] - NEAR, tops[0] + NEAR) if tops and tops[0] is not None else (y0, y1)
+        top = icon_top(px, w, x, *near)
+        if not tops or (top is not None and tops[0] is not None and top > tops[0] and len(colours) <= FIRST):
+            colours.append([spot(px, w, *s) for s in spots])
+        tops.append(top)
+    shutil.rmtree(folder, True)
+    print("  icon top: %s" % " ".join("-" if t is None else str(t) for t in tops))
+    checks.check(tops[0] is not None, "the first icon is found before the click")
+    fading = [t for t in tops[1:] if t is not None and tops[0] is not None and t > tops[0]][:FIRST]
+    checks.check(len(fading) >= 1, "the closed window fades out where someone sees it, shrinking")
+    moved = [t - tops[0] for t in fading if tops[0] is not None and abs(t - tops[0]) > MOVE]
+    checks.check(not moved, "its content stays where it stood as it fades (moved by %s px)" % (moved or "none"))
+    # Glass shows blue on the left and pink on the right; a solid frame is
+    # one colour. As the picture fades the wallpaper darkens both alike.
+    span = [[a - b for a, b in zip(*frame)] for frame in colours]
+    off = max((abs(a - b) for later in span[1:] for a, b in zip(span[0], later)), default=0)
+    print("  spots: %s" % " → ".join(str([[round(c) for c in s] for s in frame]) for frame in colours))
+    checks.check(off <= TINT, "it fades on its glass, not a solid frame (spots off by %.0f of 255)" % off)
+    if zenity:
+        if checks.check(probe is not None, "the program's window comes"):
+            p = probe["frame"]
+            mid = (p["x"] + p["w"] / 2 - SIZE[0] / 2, p["y"] + p["h"] / 2 - SIZE[1] / 2)
+            print("  window %s, its middle off the screen's by %.0f, %.0f" % (p, *mid))
+            checks.check(max(map(abs, mid)) <= CENTRED, "a window its app sized opens in the middle, not at its top left")
+    else:
+        print("  skip  zenity is not there: where a window its app sized opens")
+    checks.finish(OUT)
+
+
+if __name__ == "__main__":
+    os.chdir(ROOT)
+    main()

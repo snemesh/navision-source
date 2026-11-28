@@ -1,0 +1,17 @@
+[package]
+name = "nova-root"
+description = "Root for agents without a password in their hands: the protocol of nova-rootd, NovaOS's root broker, and nova-sudo, its client (sudo for agents)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nova-sudo"
+path = "src/bin/nova-sudo.rs"
+
+[dependencies]
+nova-panic.workspace = true
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[lints]
+workspace = true

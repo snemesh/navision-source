@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check a turn that stalls (task 541, 2026-11-18): the agent wrote its
+answer, then sent nothing and ran no command, and the window said «Пишет
+ответ · 31 мин» under the watch's error; «Стоп» (answered «ok») left it so.
+
+On a private nova-agentd with a fake `claude` (a script first on PATH, the
+service of `check-agentd-limit`) that answers the first message with words
+and no end of the turn, takes `interrupt` with an «ok» and still ends
+nothing, and is told through a FIFO in its folder to say more (`more`):
+
+  a. after the service's watch (5 min, `hub::agents::WATCHDOG`): the journal
+     has a typed `stalled` entry and no `error`; the chat still works; its
+     brief says `stalled`, no error; a window opened now (attach from 0, the
+     snapshot a reopened window reads) gets the `stalled` entry;
+  b. the agent says more: the brief is no longer `stalled`;
+  c. «Стоп»: the fake answers «ok» and ends nothing; within `STOP_ACK`
+     (30 s) the service stops it, the turn ends with its words, the chat
+     sleeps;
+  d. the next message runs a normal turn on the same conversation, with no
+     `stalled` in it.
+
+Real time: the watch's five minutes are the service's own and not shortened
+(no knob in the product for a test); about six minutes in all. With
+`--hold`, the check stops after step a until the file `OUT/go` appears (and
+at the end until `OUT/end`), and prints the socket and the chat to open a window on
+(`NOVA_AGENT_SOCKET=… nova-brain --session N`) on the agent's desk.
+
+Nothing touches the user's own service: its own nova-agentd (`--socket`,
+`--state`) in its own runtime folder, home and config, NOVA_AGENT_CAGE=0,
+no session bus.
+
+    cargo build --release -p nova-agentd
+    NOVA_AGENTD=DIR/nova-agentd scripts/check-agentd-stall [--hold] [OUT_DIR]
+
+Exit 0 passed, 1 failed.
+"""
+
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import time
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPTS)
+HOLD = "--hold" in sys.argv
+if HOLD:
+    sys.argv.remove("--hold")
+from headless_desk import Checks, need, wait_for  # noqa: E402
+
+
+def load_script(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(SCRIPTS, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+limit = load_script("check-agentd-limit")
+OUT = limit.OUT
+# Events of the hub come in milliseconds; seconds on a loaded machine.
+EVENT_WAIT = 20.0
+# The service's watch (`hub::agents::WATCHDOG`) and the slack of a loaded machine.
+WATCHDOG = 5 * 60
+STALL_WAIT = WATCHDOG + 60.0
+# «Стоп» waits `hub::agents::STOP_ACK` for the turn's end, then the hub's next look.
+STOP_ACK = 30
+STOP_WAIT = STOP_ACK + 30.0
+
+limit.FAKE = r"""#!/usr/bin/env python3
+# A stand-in for Claude Code in stream-json that stalls: its first answer is
+# words with no `result`; `interrupt` is answered «ok» and ends nothing; the
+# `ctl` FIFO's `more` says more words. Started again (`--resume`), it answers
+# whole.
+import json, os, sys, threading
+if "--input-format" not in sys.argv:
+    print('{"loggedIn":false,"authMethod":"none"}')
+    sys.exit(0)
+lock = threading.Lock()
+sid = "s-" + os.path.basename(os.getcwd())
+resumed = "--resume" in sys.argv
+def out(*msgs):
+    with lock:
+        for msg in msgs:
+            sys.stdout.write(json.dumps(msg) + "\n")
+        sys.stdout.flush()
+def init():
+    return {"type": "system", "subtype": "init", "session_id": sid, "model": "m", "cwd": os.getcwd()}
+def words(text):
+    # As the CLI streams them (`--include-partial-messages`): a text block's delta.
+    words.n += 1
+    event = {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}
+    return {"type": "stream_event", "session_id": sid, "api_message_id": "msg-%d" % words.n, "event": event}
+words.n = 0
+def result(text):
+    return {"type": "result", "subtype": "success", "is_error": False, "result": text, "session_id": sid}
+def ctl():
+    path = os.path.join(os.getcwd(), "ctl")
+    if not os.path.exists(path):
+        return
+    with open(path) as f:
+        for line in f:
+            if line.strip() == "more":
+                out(words("И ещё одно."))
+if not resumed:
+    threading.Thread(target=ctl, daemon=True).start()
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        continue
+    if msg.get("type") == "control_request":
+        # Every request is taken; `interrupt` too, and nothing more comes of it.
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": msg.get("request_id"), "response": {}}})
+        continue
+    if msg.get("type") != "user":
+        continue
+    if resumed:
+        out(init(), words("Продолжаю."), result("Продолжаю."))
+    else:
+        out(init(), words("Требования переданы."))
+"""
+
+
+def kinds(entries):
+    """The agent's events' types, in order, of a client's entries."""
+    return [e.get("entry", {}).get("item", {}).get("event", {}).get("type") for e in entries]
+
+
+def hold(s, sid, name):
+    """With `--hold`: wait here until the file `OUT/name` appears, for a window on the chat."""
+    if not HOLD:
+        return
+    go = os.path.join(OUT, name)
+    print("held: NOVA_AGENT_SOCKET=%s nova-brain --session %s; touch %s to go on" % (s.sock, sid, go), flush=True)
+    # As long as the person looking needs: their file ends the wait, or the service's end.
+    wait_for(lambda: os.path.exists(go), float("inf"), s.alive)
+
+
+def main():
+    need(limit.AGENTD, "nova-agentd")
+    c = Checks()
+    s = limit.Service()
+    try:
+        a = s.start()
+        sid, folder = s.chat(a, "stall")
+        c.check(sid is not None, "the service makes the chat")
+        fifo = os.path.join(folder, "ctl")
+        os.mkfifo(fifo)
+        w = limit.Client(s.sock)
+        w.ask({"op": "attach", "id": sid, "after": 0})
+        a.ask({"op": "say", "id": sid, "text": "сверь требования"})
+        # Held open for the fake's reader: each write goes at once.
+        pipe = open(fifo, "w")
+        said = wait_for(lambda: (w.ask({"op": "list"}), "text" in kinds(w.entries))[1], EVENT_WAIT, s.alive)
+        c.check(said, "the answer's words come, no end of the turn")
+
+        print("a. the watch: %d s of nothing, no command" % WATCHDOG)
+        stalled = wait_for(lambda: (w.ask({"op": "list"}, 2.0), "stalled" in kinds(w.entries))[1], STALL_WAIT, s.alive)
+        c.check(stalled, "a typed `stalled` entry: %s" % kinds(w.entries))
+        c.check("error" not in kinds(w.entries), "and no error entry")
+        c.check(limit.info(a, sid).get("state") == "working", "the chat still works: %s" % limit.info(a, sid).get("state"))
+        brief = (a.ask({"op": "brief", "id": sid}) or {}).get("brief", {})
+        c.check(brief.get("stalled") is True and not brief.get("error"), "the brief: stalled, no error: %s" % brief)
+        fresh = limit.Client(s.sock)
+        fresh.ask({"op": "attach", "id": sid, "after": 0})
+        c.check("stalled" in kinds(fresh.entries), "a window opened now reads it: %s" % kinds(fresh.entries))
+        hold(s, sid, "go")
+
+        print("b. the agent says more")
+        pipe.write("more\n")
+        pipe.flush()
+        moved = wait_for(lambda: not (a.ask({"op": "brief", "id": sid}) or {}).get("brief", {}).get("stalled"), EVENT_WAIT, s.alive)
+        c.check(moved, "the brief is no longer stalled")
+
+        print("c. «Стоп», answered «ok», ends nothing: the service ends it within %d s" % STOP_ACK)
+        asked = time.time()
+        c.check((a.ask({"op": "interrupt", "id": sid}) or {}).get("kind") == "ok", "the stop is taken")
+        c.check(limit.info(a, sid).get("state") == "working", "not at once: the CLI has its time")
+        ended = wait_for(lambda: limit.info(a, sid).get("state") in ("asleep", "idle"), STOP_WAIT, s.alive)
+        took = time.time() - asked
+        c.check(ended and took >= STOP_ACK - 1, "the turn ends by the service after %.0f s: %s" % (took, limit.info(a, sid).get("state")))
+        w.ask({"op": "list"})
+        end = [e["entry"]["item"]["event"].get("data", {}) for e in w.entries
+               if e.get("entry", {}).get("item", {}).get("event", {}).get("type") == "turn_finished"]
+        c.check(end and "«Стоп»" in (end[-1].get("error") or ""), "the turn's end says so: %s" % end)
+
+        print("d. the next message: a normal turn on the same conversation")
+        before = len(w.entries)
+        a.ask({"op": "say", "id": sid, "text": "дальше"})
+        idle = wait_for(lambda: limit.info(a, sid).get("state") == "idle", EVENT_WAIT, s.alive)
+        w.ask({"op": "list"})
+        c.check(idle, "the turn ends well: %s" % limit.info(a, sid).get("state"))
+        c.check("stalled" not in kinds(w.entries[before:]), "no stall in it: %s" % kinds(w.entries[before:]))
+        c.check(s.alive(), "the service lives")
+        hold(s, sid, "end")
+        pipe.close()
+    finally:
+        s.clean()
+    c.finish(OUT)
+
+
+if __name__ == "__main__":
+    main()

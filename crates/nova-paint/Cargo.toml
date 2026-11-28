@@ -1,0 +1,21 @@
+[package]
+name = "nova-paint"
+description = "What the NovaOS shell and its apps paint, as plain data: primitives, styles, icons, the voice orb (no Smithay)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Serde for the types Remote Navision sends (docs/REMOTE.md); NovaOS itself
+# does not need it.
+serde = ["dep:serde", "nova-anim/serde", "nova-core/serde", "nova-theme/serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+nova-anim.workspace = true
+nova-core.workspace = true
+nova-edit.workspace = true
+nova-theme.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check «Задачи» in the Помощник (`docs/SYSTEM-BRAIN.md`, «Задачи»),
+against a headless NovaOS with `fake_agentd` and its Диспетчер (session 6,
+task 7 at work on a plan, task 8 waiting for a permission, task 90 in the
+archive) and the user's own chats (session 1 waits for a permission):
+
+- the sidebar's «Задачи» opens the page in place of the chat,
+  even with the Диспетчер's own chat shown (before, the entry only
+  selected that chat again and seemed dead), and its entry reads as on;
+- the page lists both tasks under their groups, with their buttons: task 8
+  «Разрешить» and «Отказать», task 7 «Остановить»; the line under a task
+  comes from its brief (the permission it waits for);
+- «Разрешить» answers task 8 from the page: it leaves «Ждут вас»;
+- the filter «В работе» shows only what works;
+- a chat the user started apart from the Диспетчер is on the page too
+  (2026-11-01: such a chat on Local agent could not be found);
+- ⌘K over the page searches: the letters are the query's (before, the
+  first one left the page for the Диспетчер's chat), and an archived task
+  is found too, as «Вернуть из архива: …»;
+- «Архив» lists what the Диспетчер archived, and «Вернуть» brings it back
+  to the sidebar;
+- a task's row opens its conversation, and the page goes;
+- Esc goes back to the chat; «Открыть разговор» opens the Диспетчер's.
+
+Everything is read from the window's accessibility tree (nova-mcp
+`ui_tree`); frames of each state stay in OUT_DIR.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/check-brain-tasks [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/). Needs a GPU render
+node, dbus-run-session and gdbus (the accessibility bus is its own).
+"""
+
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import Checks, Desk, own_session_bus, skip  # noqa: E402
+
+ENTRY = "Задачи"
+FIELD = "Сообщение"
+# fake_agentd's tasks under its Диспетчер (`examples/fake_agentd/dispatcher.rs`).
+TESTS = "Прогони тесты NovaOS"
+PACKAGES = "Обнови пакеты системы"
+# The user's own chat that waits (`examples/fake_agentd/scene.rs`), and the archived task.
+DOCKER = "Поставь Docker и проверь, что он работает"
+VOX = "Скачивание приложения Vox"
+WIDTH, HEIGHT = 1300, 900
+
+c = Checks()
+
+
+def one(nodes, name, role=""):
+    got = [n for n in nodes if n.name == name and role in n.role]
+    return got[0] if got else None
+
+
+def starts(nodes, prefix):
+    return next((n for n in nodes if n.name.startswith(prefix)), None)
+
+
+def main():
+    own_session_bus()
+    from brain_desk import Brain  # after the re-run inside its own bus
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="brain-tasks-")
+    with Desk("bt%d" % os.getpid(), out, size=(1600, 1000)) as d:
+        b = Brain(d, dispatcher=True)
+        try:
+            if not b.open(["--session", "6"]):
+                c.check(False, "the Помощник window opens")
+                c.finish(out)
+            b.place(40, 50, WIDTH, HEIGHT)
+            shot = lambda name: d.shot(name, "--window", b.window()["id"], "--frame")  # noqa: E731
+            nodes = b.nodes()
+            entry = one(nodes, ENTRY)
+            if entry is None:
+                skip("нет функции — пропуск: в боковой панели нет «%s»" % ENTRY)
+            c.check(one(nodes, FIELD) is not None, "the Диспетчер's chat is shown, its message field there")
+            shot("1-dispatcher-chat")
+
+            print("the entry opens the page")
+            d.click(*entry.centre)
+            tests_row = "Открыть задачу «%s»" % TESTS
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, tests_row) is not None)
+            c.check(ok, "«%s» opens the page with the Диспетчер's chat shown" % ENTRY)
+            c.check(one(nodes, FIELD) is None, "the page takes the chat's place: no message field")
+            e = one(nodes, ENTRY)
+            c.check(e is not None and e.checked, "the entry reads as on: %s" % e)
+            for name in ("Ждут вас", "В работе", "Все задачи", "Остановить задачу «%s»" % TESTS, "Открыть разговор", "Дать задачу Диспетчеру…"):
+                c.check(one(nodes, name) is not None, "the page has «%s»" % name)
+            allow = "Разрешить задаче «%s»" % PACKAGES
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, allow) is not None)
+            c.check(ok, "task 8's permission is answered in place once its brief came: «%s»" % allow)
+            c.check(one(nodes, "Отказать задаче «%s»" % PACKAGES) is not None, "and refused there too")
+            shot("2-page")
+
+            print("answer from the page")
+            a = one(nodes, allow)
+            if a:
+                d.click(*a.centre)
+                nodes, ok = b.wait_nodes(lambda ns: one(ns, allow) is None)
+                c.check(ok, "«Разрешить» answered: the buttons go")
+                shot("3-answered")
+
+            print("the filter")
+            f = one(b.nodes(), "В работе")
+            if f:
+                d.click(*f.centre)
+                nodes, ok = b.wait_nodes(lambda ns: (one(ns, "В работе") or f).checked)
+                c.check(ok, "«В работе» is on")
+                c.check(one(nodes, "Задачу «%s» в архив" % PACKAGES) is None and one(nodes, allow) is None, "only what works is listed")
+                shot("4-working")
+                d.click(*one(nodes, "Все задачи").centre)
+
+            print("the user's own chat and the archive")
+            own = "Открыть задачу «%s»" % DOCKER
+            c.check(one(b.nodes(), own) is not None, "a chat started apart from the Диспетчер is on the page: «%s»" % own)
+            print("the search over the page")
+            found = "Вернуть из архива: %s" % VOX
+            d.keys("ctrl+k")
+            d.type("vox")
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, found) is not None)
+            c.check(ok, "the search finds the archived task: «%s»" % found)
+            c.check(one(nodes, own) is not None and one(nodes, FIELD) is None, "the letters went to the search: the page stays")
+            shot("4a-search")
+            d.keys("Escape")
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, found) is None)
+            c.check(ok and one(nodes, own) is not None, "Esc closes the search, the page stays")
+
+            arch = one(b.nodes(), "Архив")
+            back = "Вернуть задачу «%s» из архива" % VOX
+            if c.check(arch is not None, "the filter «Архив» is there"):
+                d.click(*arch.centre)
+                nodes, ok = b.wait_nodes(lambda ns: one(ns, back) is not None)
+                c.check(ok, "the archive lists what the Диспетчер archived: «%s»" % back)
+                c.check(one(nodes, tests_row) is None, "and only the archive")
+                shot("4b-archive")
+                if ok:
+                    d.click(*one(nodes, back).centre)
+                    nodes, ok = b.wait_nodes(lambda ns: one(ns, back) is None and one(ns, VOX) is not None)
+                    c.check(ok, "«Вернуть» brings it back: out of the archive, in the sidebar")
+                d.click(*one(b.nodes(), "Все задачи").centre)
+
+            print("a row opens its task")
+            r = one(b.nodes(), tests_row)
+            if c.check(r is not None, "task 7's row is there"):
+                # The row's left part: its buttons are at the right.
+                d.click(r.x + 60, r.centre[1])
+                nodes, ok = b.wait_nodes(lambda ns: one(ns, FIELD) is not None)
+                c.check(ok, "the row opens task 7's conversation")
+                c.check(one(nodes, tests_row) is None, "and the page goes")
+                shot("5-task")
+
+            print("Esc and «Открыть разговор»")
+            d.click(*one(b.nodes(), ENTRY).centre)
+            b.wait_nodes(lambda ns: one(ns, tests_row) is not None)
+            d.keys("Escape")
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, FIELD) is not None)
+            c.check(ok, "Esc goes back to the chat")
+            d.click(*one(b.nodes(), ENTRY).centre)
+            nodes, _ = b.wait_nodes(lambda ns: one(ns, "Открыть разговор") is not None)
+            t = one(nodes, "Открыть разговор")
+            if t:
+                d.click(*t.centre)
+                nodes, ok = b.wait_nodes(lambda ns: one(ns, FIELD) is not None and one(ns, "Диспетчер следит за задачами: отпустить отдыхать") is not None)
+                c.check(ok, "«Открыть разговор» opens the Диспетчер's chat")
+            c.check(b.p.poll() is None, "nova-brain is alive")
+        finally:
+            b.close()
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

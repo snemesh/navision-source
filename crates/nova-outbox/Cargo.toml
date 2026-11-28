@@ -1,0 +1,14 @@
+[package]
+name = "nova-outbox"
+description = "Writing what NovaOS hands other programs through pipes (clipboard, drags) on one thread, without blocking: shared by the compositor and nova-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = "0.2"
+nova-panic.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

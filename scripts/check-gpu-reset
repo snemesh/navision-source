@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""NovaOS draws on after a GPU reset (issue #998,
+`crates/nova-comp/src/backend/gpu_reset/`). A real reset needs a real GPU
+hung on purpose; this check stages one on a headless NovaOS of its own
+(`NOVA_TEST_GPU_RESET=PATH`: the renderer's context is said to be lost
+after the first pass of frames that finds the file), with the frame probe
+(`examples/frame_probe.rs`) drawing in a corner all along:
+- before the reset the desktop is drawn (the Dock and the wallpaper);
+- the staged loss is heard once, and a new renderer is made at once — a new
+  context, canvas, buffer and damage of the monitor — said in the log;
+- the monitor's frame after it, read back from the new buffer, shows the
+  same desktop as before: the shell's shaders, glass and text and the
+  wallpaper were made again on the new renderer, not lost or black;
+- the probe's frames keep being shown after the reset: its buffers are
+  imported again by the new renderer, and the frames go on;
+- with the probe gone NovaOS sleeps: no try of a renderer, no timer is left
+  ticking once the reset is over.
+Without the fix (#998) the loss was never asked about and nothing was made
+anew; the staged loss then leaves no line in the log and the check fails.
+
+With `--kms` the same runs on a test monitor (`nova-comp --drm` on vkms, as
+`scripts/check-kms`): the monitor's renderer is made anew by the udev
+backend (`backend/udev/reset.rs`), its frames are real commits and flips,
+and «after» is what the display composed of its planes. The device:
+NOVA_KMS_DEVICE, else the first vkms card; skipped without one.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example frame_probe
+    scripts/check-gpu-reset [--kms] [OUT_DIR]
+"""
+
+import glob
+import os
+import re
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, Checks, Desk, need, proc_wakeups, skip  # noqa: E402
+
+PROBE = os.environ.get("FRAME_PROBE") or os.path.join(RELEASE, "examples", "frame_probe")
+SIZE = (1600, 1000)
+SETTINGS = {"theme": "light", "dust": False, "motion": False, "autotile": False}
+# The probe's window, away from the Dock and the top bar.
+PROBE_AT = (40, 80, 240, 180)
+
+
+def bands(p):
+    """Bands of picture p compared before and after the reset: the Dock's
+    glass at the bottom centre, and the wallpaper right of the probe (a
+    test monitor runs its own mode, so they follow the picture's size)."""
+    w, h = p.w, p.h
+    return [(w // 2 - w // 8, h - 60, w // 2 + w // 8, h - 20), (w // 2, h // 3, w // 2 + w // 4, 2 * h // 3)]
+
+
+# A channel of a pixel differs when it moved more than this (0–255): the same
+# look drawn by another renderer differs by rounding only; a black or
+# unshaded frame, by tens.
+CHANNEL = 6
+# Share of the bands' pixels that may differ between before and after.
+SAME_DIFFERS = 0.02
+# Frames read before the reset until two in a row are alike.
+STEADY_TRIES = 10
+# A frame drawn black: most of a band darker than this in every channel.
+DARK = 24
+# Frames of the probe shown after the reset, at least: about half a second
+# of 60 Hz on the software renderer too.
+FRAMES_AFTER = 20
+# How long NovaOS is watched with nothing to draw, and the context switches
+# of all its threads allowed meanwhile: a renderer tried again and again, or
+# a loop polling, would switch every frame (120 in 2 s); a sleeping one, a
+# handful.
+QUIET, QUIET_SWITCHES = 2.0, 30
+
+
+def band_pixels(p, band):
+    x0, y0, x1, y1 = band
+    return [p.rgba(x, y) for y in range(y0, y1, 2) for x in range(x0, x1, 2)]
+
+
+def differs(a, b):
+    """Share of the bands' pixels that differ between pictures a and b."""
+    n = changed = 0
+    for band in bands(a):
+        for pa, pb in zip(band_pixels(a, band), band_pixels(b, band)):
+            n += 1
+            changed += any(abs(pa[c] - pb[c]) > CHANNEL for c in range(3))
+    return changed / max(n, 1)
+
+
+def dark(p):
+    """Share of the bands' pixels drawn (nearly) black."""
+    px = [q for band in bands(p) for q in band_pixels(p, band)]
+    return sum(all(q[c] < DARK for c in range(3)) for q in px) / max(len(px), 1)
+
+
+def shown(path):
+    """Frames the probe heard were shown so far."""
+    try:
+        with open(path) as f:
+            return sum(1 for line in f if line.startswith("P "))
+    except FileNotFoundError:
+        return 0
+
+
+def vkms_card():
+    """The test monitor's card (as `scripts/check-kms` finds it), or None."""
+    want = os.environ.get("NOVA_KMS_DEVICE")
+    if want:
+        return want
+    for card in sorted(glob.glob("/sys/class/drm/card[0-9]*")):
+        if "-" in os.path.basename(card):
+            continue
+        device = os.path.realpath(os.path.join(card, "device"))
+        driver = os.path.realpath(os.path.join(card, "device", "driver"))
+        if "vkms" in (os.path.basename(device), os.path.basename(driver)):
+            return "/dev/dri/" + os.path.basename(card)
+    return None
+
+
+def main():
+    args = [a for a in sys.argv[1:] if a != "--kms"]
+    drm = None
+    if "--kms" in sys.argv[1:]:
+        drm = vkms_card()
+        if not drm or not os.access(drm, os.R_OK | os.W_OK):
+            skip("no vkms card to open (sudo modprobe vkms enable_cursor=1 enable_overlay=1 enable_writeback=1)")
+    out = args[0] if args else tempfile.mkdtemp(prefix="check-gpu-reset-")
+    need(PROBE, "frame_probe")
+    c = Checks()
+    trigger = os.path.join(out, "reset-now")
+    if os.path.exists(trigger):
+        os.remove(trigger)
+    env = {"NOVA_TEST_GPU_RESET": trigger}
+    with Desk("gpu-reset", out, size=SIZE, settings=SETTINGS, env=env, drm=drm) as d:
+        probe_out = os.path.join(out, "probe.txt")
+        probe = d.spawn([PROBE, "--size", "%dx%d" % PROBE_AT[2:]], log="probe.txt")
+        w = d.wait_window(lambda w: w.get("app_id") == "nova-frame-probe", alive=lambda: d.alive() and probe.poll() is None)
+        if not w:
+            raise SystemExit("the probe showed no window, see " + probe_out)
+        d.ctl("move", w["id"], *PROBE_AT)
+        # The window in its corner on screen: two frames alike in the bands
+        # (the move lands with a frame of its own, later on a test monitor).
+        before = d.frame("before")
+        for _ in range(STEADY_TRIES):
+            again = d.frame("before")
+            steady = before is not None and again is not None and differs(before, again) <= SAME_DIFFERS
+            before = again
+            if steady:
+                break
+        c.check(before is not None and dark(before) < 0.5, "the desktop is drawn before the reset")
+
+        def log():
+            return re.sub(r"\x1b\[[0-9;]*m", "", open(d.log_path).read())
+
+        open(trigger, "w").close()
+        remade = d.until(lambda: "a new renderer draws after the GPU reset" in log(), "a new renderer after the staged reset", waiting_on=[probe])
+        c.check(bool(remade), "the staged reset makes a new renderer")
+        heard = log().count("the GPU was reset and the renderer's context lost")
+        c.check(heard == 1, "the loss is heard once: %d" % heard)
+        at_reset = shown(probe_out)
+        after = d.frame("after")
+        if before and after:
+            share = differs(before, after)
+            c.check(share <= SAME_DIFFERS, "the new renderer draws the same desktop: %.1f%% of the Dock's and wallpaper's pixels differ (at most %.0f%%)" % (100 * share, 100 * SAME_DIFFERS))
+            c.check(dark(after) < 0.5, "the frame after the reset is not black: %.0f%% dark" % (100 * dark(after)))
+        else:
+            c.check(False, "the monitor's frame is read back after the reset")
+        more = d.until(lambda: shown(probe_out) >= at_reset + FRAMES_AFTER, "the probe's frames after the reset", waiting_on=[probe])
+        c.check(bool(more), "the probe's frames are shown after the reset: %d more" % (shown(probe_out) - at_reset))
+        probe.terminate()
+        probe.wait()
+        d.settle()
+        pid = d.comp.pid
+        start = proc_wakeups(pid)
+        time.sleep(QUIET)
+        switches = proc_wakeups(pid) - start
+        c.check(switches <= QUIET_SWITCHES, "NovaOS sleeps after the reset: %d switches in %.0f s (at most %d)" % (switches, QUIET, QUIET_SWITCHES))
+    for line in log().splitlines():
+        if "GPU reset" in line or "renderer's context lost" in line or "hears of resets" in line:
+            print("        " + line[:200])
+    c.check(log().count("a new renderer draws after the GPU reset") == 1, "one new renderer, said in the log")
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

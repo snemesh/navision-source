@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""NovaOS on two GPUs: the monitors of a second GPU show the frames the
+first one draws (docs/adr/0005-second-gpu.md, #1626).
+
+Two vkms devices stand in for the GPUs: A draws (llvmpipe on its GBM, as
+check-kms does), B has no renderer and only shows A's frames — its buffers
+are made on A in the LINEAR layout and imported on B (PRIME), as a laptop's
+HDMI on its NVIDIA shows the frames of the built-in GPU. Each device's
+writeback reads back what its display composed (`nova-ctl scanout
+--output`), and that is set beside the scene NovaOS means on that monitor
+(`nova-ctl screenshot --output --cursor`):
+
+- both monitors lit, with names of their own;
+- the desktop on each at start;
+- the pointer on B's monitor (B's cursor plane), and back on A's;
+- a window moved onto B's monitor, and the window on A's again;
+- B unplugged (configfs `enabled` 0, as an eGPU pulled out): its monitor
+  goes, the window on it moves to A's; B back: its monitor lights again
+  and shows the frames — when `sudo -n scripts/vkms-pair` may switch it.
+
+All of it twice: B taking A's buffers as they are (zero-copy), then B made
+to refuse them as a display that cannot import another GPU's buffers does
+(`NOVA_MULTI_GPU_COPY=cpu`): NovaOS falls back on their CPU copy into
+buffers of B's own (`backend/udev/copy.rs`) by itself.
+
+    sudo scripts/vkms-pair up        # two vkms devices through configfs
+    cargo build --release -p nova-comp -p nova-ctl -p nova-files-app --bins
+    scripts/check-multi-gpu [OUT_DIR]
+    sudo scripts/vkms-pair down
+
+The devices: NOVA_KMS_DEVICES="A B", else the first two vkms cards that
+have a writeback connector. The check skips without two, or when it cannot
+open them (`sudo chmod 666` those cards only, never the GPU's).
+"""
+
+import datetime
+import glob
+import importlib.machinery
+import importlib.util
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import RELEASE, Checks, Desk, Png, skip, wait_for  # noqa: E402
+from headless_png import write_png  # noqa: E402
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-multi-gpu-")
+# check-kms's comparison of a scanout with a scene: the same tolerance. It
+# reads its folder from the arguments as it loads: ours, not one more.
+sys.argv[1:2] = [OUT]
+_loader = importlib.machinery.SourceFileLoader("check_kms", os.path.join(HERE, "check-kms"))
+_spec = importlib.util.spec_from_loader("check_kms", _loader)
+kms = importlib.util.module_from_spec(_spec)
+_loader.exec_module(kms)
+
+FILES = os.path.join(RELEASE, "nova-files")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# The whole check: under a minute on a runner. A request to a nova-comp
+# stuck in a commit, or on a flip that never lands, would otherwise hold
+# CI until the job's own limit with nothing in the log.
+LIMIT = 300
+# As check-kms: the display may show a frame that came late on a busy runner.
+SECOND_LOOK = 1.0
+SETTINGS = kms.SETTINGS
+
+
+def vkms_cards():
+    """The vkms cards with a writeback connector: `/dev/dri/cardN`."""
+    want = os.environ.get("NOVA_KMS_DEVICES")
+    if want:
+        return want.split()
+    made = set(os.listdir("/sys/kernel/config/vkms")) if os.path.isdir("/sys/kernel/config/vkms") else set()
+    cards = []
+    for card in sorted(glob.glob("/sys/class/drm/card[0-9]*"), key=lambda c: int(re.sub(r"\D", "", os.path.basename(c)))):
+        if "-" in os.path.basename(card):
+            continue
+        device = os.path.basename(os.path.realpath(os.path.join(card, "device")))
+        driver = os.path.basename(os.path.realpath(os.path.join(card, "device", "driver")))
+        # The module's own device is `vkms`; one made in configfs is named after its folder.
+        if "vkms" not in (device, driver) and device not in made:
+            continue
+        if glob.glob(card + "-Writeback-*"):
+            # Devices made for checks first: the module's own may be another check's.
+            cards.append((device not in made, "/dev/dri/" + os.path.basename(card)))
+    return [c for _, c in sorted(cards, key=lambda c: c[0])]
+
+
+class Look:
+    def __init__(self, desk, checks):
+        self.desk, self.c = desk, checks
+
+    def scanout(self, name, output):
+        path = os.path.join(self.desk.out, name + "-scanout.png")
+        r = self.desk.ctl("scanout", path, "--output", output)
+        if r.returncode != 0:
+            print("  scanout %s not taken: %s" % (name, (r.stderr or r.stdout).strip()[:300]))
+            return None
+        return Png(path)
+
+    def compare(self, name, output, what):
+        """`output`'s display against its scene, after the screen settled."""
+        self.desk.settle()
+        print("  look  %s on %s at %s" % (name, output, datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S.%f")[:-3]))
+        shown = self.scanout(name, output)
+        scene = self.desk.shot(name + "-scene", "--output", output, "--cursor")
+        if not self.c.check(shown is not None and scene is not None, "%s: scanout and screenshot taken" % what):
+            return shown
+        if not self.c.check((shown.w, shown.h) == (scene.w, scene.h), "%s: same size (%dx%d, %dx%d)" % (what, shown.w, shown.h, scene.w, scene.h)):
+            return shown
+        tiles, diff = kms.differing_tiles(shown, scene)
+        late = tiles
+        if tiles:
+            path = os.path.join(self.desk.out, name + "-diff.png")
+            write_png(path, shown.w, shown.h, bytes(diff))
+            print("        %d tiles differ at %s: %s" % (len(tiles), kms.bounds(tiles), path))
+            time.sleep(SECOND_LOOK)
+            again = self.scanout(name + "-again", output)
+            late = kms.differing_tiles(again, scene)[0] if again is not None else tiles
+        self.c.check(not late, "%s: the display shows what the scene has" % what)
+        return shown
+
+
+def main():
+    sys.stdout.reconfigure(line_buffering=True)
+    cards = vkms_cards()
+    if len(cards) < 2:
+        skip("two vkms cards with writeback wanted, found %s: sudo scripts/vkms-pair up" % (cards or "none"))
+    a, b = cards[:2]
+    for card in (a, b):
+        if not os.access(card, os.R_OK | os.W_OK):
+            skip("cannot open %s: sudo chmod 666 %s (vkms cards only)" % (card, card))
+    c = Checks()
+    print("draws: %s, shows: %s" % (a, b))
+    for path, env in (("zero-copy", {}), ("cpu copy", {"NOVA_MULTI_GPU_COPY": "cpu"})):
+        print("— %s" % path)
+        run(c, a, b, path, env)
+        if c.failures:
+            break
+    return c.finish(OUT)
+
+
+def run(c, a, b, path, env):
+    """The scenario with B's frames coming by `path`."""
+    out = os.path.join(OUT, path.replace(" ", "-"))
+    with Desk("mgpu-%d" % os.getpid(), out, drm=a, args=("--drm", b), settings=SETTINGS, env=env) as desk:
+        desk.cards = (a, b)
+        look = Look(desk, c)
+        log = lambda: ANSI.sub("", open(desk.log_path, errors="replace").read())  # noqa: E731
+        c.check(wait_for(lambda: log().count("test monitor") >= 2, alive=desk.alive), "nova-comp opened both cards")
+        shown = r'its frames come from the renderer.s GPU.*path="%s"' % path
+        c.check(wait_for(lambda: re.search(shown, log()), alive=desk.alive), "the second card's frames come by %s" % path)
+        for line in log().splitlines():
+            if any(w in line for w in ("only shows", "opening a GPU", "from the renderer's GPU", "cpu copy:", "copied by the CPU")):
+                print("        " + line[line.find("Z ") + 2:][:260])
+        outputs = wait_for(lambda: (lambda o: o if len(o) >= 2 else None)(desk.ctl_json("outputs") or []), alive=desk.alive) or []
+        names = [o.get("name", "?") for o in outputs]
+        c.check(len(outputs) == 2, "two monitors lit: %s" % ", ".join(names))
+        c.check(len(set(names)) == len(names), "each has a name of its own")
+        if c.failures:
+            return
+        signal.signal(signal.SIGALRM, hung)
+        signal.alarm(LIMIT)
+        try:
+            steps(desk, look, c, outputs, log)
+        except TimeoutError as err:
+            c.check(False, str(err))
+            for line in log().splitlines()[-30:]:
+                print("        " + line[:300])
+        finally:
+            signal.alarm(0)
+
+
+def device_of(card):
+    """The configfs folder name of a vkms card made by vkms-pair, or None."""
+    name = os.path.basename(os.path.realpath("/sys/class/drm/%s/device" % os.path.basename(card)))
+    return name if os.path.isdir("/sys/kernel/config/vkms/" + name) else None
+
+
+def pair(*args):
+    return subprocess.run(["sudo", "-n", os.path.join(HERE, "vkms-pair"), *args], capture_output=True, text=True)
+
+
+def hotplug(desk, look, c, first, second, win, log):
+    """The second card unplugged and plugged back."""
+    device = device_of(desk.cards[1])
+    if device is None or subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0:
+        print("  skip  a GPU unplugged: %s is not vkms-pair's, or sudo -n is not allowed" % desk.cards[1])
+        return
+    desk.ctl("move", win["id"], int(second["x"] + 80), int(second["y"] + 80))
+    desk.settle()
+    r = pair("off", device)
+    if not c.check(r.returncode == 0, "the second card unplugged (%s off)" % device):
+        print("        " + (r.stderr or r.stdout).strip()[:300])
+        return
+    try:
+        left = wait_for(lambda: (lambda o: o if len(o) == 1 else None)(desk.ctl_json("outputs") or []), alive=desk.alive)
+        c.check(bool(left) and left[0]["name"] == first["name"], "its monitor went, the first card's stays")
+        c.check(wait_for(lambda: re.search(r"a GPU that shows went away", log()), alive=desk.alive), "the log says the GPU went away")
+        moved = desk.window(lambda w: w["id"] == win["id"])
+        f = (moved or {}).get("frame", {})
+        inside = moved and first["x"] <= f.get("x", -1) < first["x"] + first["width"]
+        c.check(bool(inside), "the window on it moved to the first card's monitor (x %s)" % f.get("x"))
+        look.compare("6-unplugged", first["name"], "the first card's monitor with the window come over")
+    finally:
+        r = pair("on", device)
+    if not c.check(r.returncode == 0, "the second card plugged back (%s on)" % device):
+        return
+    back = wait_for(lambda: (lambda o: o if len(o) == 2 else None)(desk.ctl_json("outputs") or []), alive=desk.alive) or []
+    c.check(len(back) == 2, "its monitor lit again: %s" % ", ".join(o.get("name", "?") for o in back))
+    again = [o for o in back if o["name"] != first["name"]]
+    if again:
+        shown = look.compare("7-plugged-back", again[0]["name"], "the second card's monitor back")
+        c.check(shown is not None and kms.lit(shown) > 1000, "it shows a desktop, not black")
+
+
+def hung(_signum, _frame):
+    raise TimeoutError("check-multi-gpu did not finish in %d s: a request to nova-comp never answered" % LIMIT)
+
+
+def steps(desk, look, c, outputs, log):
+    first, second = sorted(outputs, key=lambda o: o.get("x", 0))
+    for i, o in enumerate((first, second)):
+        shown = look.compare("1-start-%d" % i, o["name"], "desktop on %s at start" % o["name"])
+        c.check(shown is not None and kms.lit(shown) > 1000, "%s shows a desktop, not black (frames flipped)" % o["name"])
+
+    centre = lambda o: (int(o["x"] + o["width"] / 2), int(o["y"] + o["height"] / 2))  # noqa: E731
+    desk.ctl("pointer", *centre(second))
+    look.compare("2-pointer-second", second["name"], "the pointer on the second card's monitor")
+    look.compare("2-pointer-second-first", first["name"], "no pointer left on the first card's monitor")
+    desk.ctl("pointer", *centre(first))
+    look.compare("3-pointer-first", first["name"], "the pointer back on the first card's monitor")
+    look.compare("3-pointer-first-second", second["name"], "no pointer left on the second card's monitor")
+
+    if os.path.exists(FILES):
+        # As check-kms: straight to llvmpipe, vkms has no render node.
+        desk.spawn([FILES], env={"LIBGL_ALWAYS_SOFTWARE": "1"}, log="nova-files.log")
+        win = desk.wait_window(lambda w: w.get("app_id") == "nova-files")
+        if c.check(win is not None, "a window opened (nova-files)"):
+            desk.ctl("move", win["id"], int(second["x"] + 80), int(second["y"] + 80))
+            look.compare("4-window-second", second["name"], "a window on the second card's monitor")
+            desk.ctl("move", win["id"], int(first["x"] + 80), int(first["y"] + 80))
+            look.compare("5-window-first", first["name"], "the window back on the first card's monitor")
+            look.compare("5-window-first-second", second["name"], "the second card's monitor without it")
+            hotplug(desk, look, c, first, second, win, log)
+    else:
+        print("  skip  windows: nova-files is not built (%s)" % FILES)
+
+    c.check(desk.alive(), "nova-comp still runs")
+    # Smithay lets go of a device as if it were still there: the master
+    # lock it drops is a gone device's (EINVAL), said at its error level
+    # once per unplug. That one is the unplug, not a fault.
+    unplug = "Failed to drop drm master state"
+    errors = [l for l in log().splitlines() if " ERROR " in l and unplug not in l]
+    for line in errors[:10]:
+        print("        " + line[:300])
+    c.check(not errors, "no errors in nova-comp's log")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

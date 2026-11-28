@@ -1,0 +1,285 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Put the newest builds (and, when asked, the site) into the public repository
+# snemesh/navision, where anyone downloads them without a GitHub sign-in (the
+# code here stays private). Run by hand when the person says so: nothing runs it
+# on its own (docs/INSTALL.md, «Выкладка для всех»).
+#
+#   scripts/publish-public [--site | --site-only] [--only ubuntu|mac] [--expect SHA] [--yes] [--dry-run] [--force]
+#
+#   (nothing)    the builds: releases latest-main and remote-navision-latest
+#   --site       the builds and the site (site/, public/README.md, LICENSE)
+#   --site-only  only the site
+#   --yes        no question before it goes out (the summary is still printed)
+#   --dry-run    everything but the push: download, check, show, then stop
+#   --force      a build already public at the same commit goes again
+#   --only ubuntu   only latest-main (Navision for Ubuntu); Remote Navision stays as it is
+#   --only mac      only remote-navision-latest (the Mac app)
+#   --expect SHA    refuse unless each build going out is from this commit (its prefix):
+#                   what was checked is what goes, even if main moved on since
+#
+# What goes out comes from this repository's releases `latest-main`
+# (headless.yml) and `remote-navision-latest` (remote.yml), and the site from
+# the commit of `latest-main` (git archive), never from the working folder. Before anything is pushed:
+#   1. the release's commit is on main and its CI on main passed (ci.yml and
+#      the workflow that built it), else it is refused;
+#   2. its files are downloaded, their sums checked, install.sh pointed at the
+#      public repository;
+#   3. scripts/check-public reads every file (inside the archive and the dmg,
+#      the programs' strings too), the release texts and the site: a finding
+#      refuses it all;
+#   4. a summary — what, from which commit, its date and size, what is public
+#      now — and the question (or --yes).
+# Big files go in parts below GitHub's 100 MB limit to the branch `drop` there;
+# its workflow (.github/workflows/publish.yml in snemesh/navision) checks the
+# sums, puts them into its releases and deletes the branch. Needs gh signed in
+# with push rights to both repositories, 7z for the dmg, and a clone of NovaOS.
+# The public texts are in English.
+set -eu
+
+PRIVATE=${NOVA_PRIVATE_REPO:-}
+PUBLIC=${NOVA_PUBLIC_REPO:-}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+
+builds=1 site=0 yes=0 dry=0 force=${NOVA_PUBLISH_FORCE:+1} only= expect=
+while [ $# -gt 0 ]; do
+    a=$1; shift
+    case $a in
+        --only) [ $# -ge 1 ] || { echo "publish-public: --only ubuntu|mac" >&2; exit 2; }
+            case $1 in ubuntu|mac) only=$1 ;; *) echo "publish-public: --only ubuntu|mac, не «$1»" >&2; exit 2 ;; esac; shift ;;
+        --expect) [ $# -ge 1 ] && [ ${#1} -ge 7 ] || { echo "publish-public: --expect SHA (от 7 знаков)" >&2; exit 2; }
+            expect=$1; shift ;;
+        --site) site=1 ;;
+        --site-only) site=1 builds=0 ;;
+        --yes|-y) yes=1 ;;
+        --dry-run|-n) dry=1 ;;
+        --force) force=1 ;;
+        -h|--help) sed -n '4,38p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) printf 'publish-public: не знаю «%s»; --help — что можно\n' "$a" >&2; exit 2 ;;
+    esac
+done
+
+say() { printf 'publish-public: %s\n' "$*"; }
+die() { printf 'publish-public: %s\n' "$*" >&2; exit 1; }
+json() { python3 -I -c "import json,sys; d=json.load(open(sys.argv[1])); print($2)" "$1"; }
+git_c() { git -C "$pub" -c user.name="Navision publisher" -c user.email="noreply@github.com" "$@"; }
+
+: "${PRIVATE:?Set NOVA_PRIVATE_REPO to the build repository}"
+: "${PUBLIC:?Set NOVA_PUBLIC_REPO to the distribution repository}"
+command -v gh >/dev/null || die "нужен gh (gh auth login)"
+gh auth status >/dev/null 2>&1 || die "gh не вошёл в GitHub: gh auth login"
+[ "$builds" = 0 ] || command -v 7z >/dev/null || command -v 7zz >/dev/null \
+    || die "нужен 7z, чтобы проверить dmg изнутри: sudo apt install 7zip"
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/publish-public.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+pub="$tmp/public"
+git clone -q --depth 1 "https://github.com/$PUBLIC" "$pub"
+summary="$tmp/summary"
+: >"$summary"
+found=0
+
+# The release's commit is main's and main's CI passed on it: ci.yml on its push,
+# and $2 on a run of main that makes that release. remote.yml makes its release
+# on main's push only when the client's paths change, else at night (schedule)
+# and by hand (workflow_dispatch): a run of those on main is as good.
+gate() {
+    sha=$1 workflow=$2
+    st=$(gh api "repos/$PRIVATE/compare/$sha...main" -q .status) || die "не сравнить $sha с main"
+    case $st in ahead|identical) ;; *) die "$sha не из main ($st): выкладывается только то, что влито" ;; esac
+    for wf in ci.yml "$workflow"; do
+        events='"push"'
+        [ "$wf" = ci.yml ] || events='"push", "schedule", "workflow_dispatch"'
+        c=$(gh api "repos/$PRIVATE/actions/workflows/$wf/runs?head_sha=$sha&branch=main&per_page=20" \
+            -q "[.workflow_runs[] | select(.status == \"completed\" and (.event | IN($events)))][0].conclusion // \"нет\"")
+        [ "$c" = success ] || die "$wf на main $(echo "$sha" | cut -c1-8): $c — выкладывается только сборка, прошедшая CI"
+    done
+}
+
+# One build into drop/<tag>/: download, check, parts, sums and release.json.
+# Leaves staged=0 when the public release is already at the same commit.
+# Called plainly, not in a condition, so `set -e` holds inside.
+stage() {
+    staged=0
+    tag=$1 title=$2 pre=$3 latest=$4 workflow=$5
+    gh api "repos/$PRIVATE/releases/tags/$tag" >"$tmp/$tag.json" || die "нет релиза $tag в $PRIVATE"
+    sha=$(json "$tmp/$tag.json" 'd["target_commitish"]')
+    short=$(echo "$sha" | cut -c1-8)
+    case $sha in
+        "$expect"*) ;;
+        *) die "$tag собран на $short, а ожидается $expect (--expect): main ушёл вперёд, проверить заново" ;;
+    esac
+    now=$(gh api "repos/$PUBLIC/releases/tags/$tag" --jq .body 2>/dev/null | sed -n 's/.*built from main \([0-9a-f]\{8\}\).*/\1/p' | head -n 1)
+    if [ "$now" = "$short" ] && [ -z "$force" ]; then
+        say "$tag: в $PUBLIC уже $short"; return 0
+    fi
+    gate "$sha" "$workflow"
+    files="$tmp/files-$tag"; dir="$pub/drop/$tag"; mkdir -p "$files" "$dir"
+    json "$tmp/$tag.json" '"\n".join(str(a["id"]) + " " + a["name"] for a in d["assets"])' |
+    while read -r id name; do
+        gh api -H "Accept: application/octet-stream" "repos/$PRIVATE/releases/assets/$id" >"$files/$name"
+    done
+    for s in "$files"/*.sha256; do [ -e "$s" ] && (cd "$files" && sha256sum -c --quiet "$(basename "$s")"); done
+    if [ -e "$files/novaos-x86_64.tar.gz" ]; then
+        top=$(tar -tzf "$files/novaos-x86_64.tar.gz" | head -n 1)
+        [ "$top" = "novaos-$sha/" ] || die "$tag: в архиве $top, а релиз на $sha"
+    fi
+    if [ -e "$files/install.sh" ]; then
+        # Installation fetches the archive from the chosen distribution repository.
+        sed -i "s|^REPO=.*|REPO=\${NOVA_REPO:-$PUBLIC}|; s|^PUBLIC=\${NOVA_PUBLIC:-0}|PUBLIC=\${NOVA_PUBLIC:-1}|" "$files/install.sh"
+        grep -q "^REPO=\${NOVA_REPO:-$PUBLIC}" "$files/install.sh" || die "install.sh: не нашёл строку REPO="
+        grep -q "^PUBLIC=\${NOVA_PUBLIC:-1}" "$files/install.sh" || die "install.sh: не нашёл строку PUBLIC="
+    fi
+    day=$(gh api "repos/$PRIVATE/commits/$sha" -q '.commit.committer.date' | cut -c1-10)
+    python3 -I - "$dir/release.json" "$title" "$pre" "$latest" "$PUBLIC" "$short" "$day" "$tag" <<'EOF'
+import json, sys
+out, title, pre, latest, public, sha, day, tag = sys.argv[1:]
+if tag.startswith("remote"):
+    body = f"""Remote Navision for macOS (Apple Silicon), Beta 1 preview, built from main {sha} on {day}.
+
+Open the dmg and drag Remote Navision to Applications. The build is not notarized, so macOS refuses to open it the first time: press Open Anyway in System Settings → Privacy & Security, or run `xattr -dr com.apple.quarantine "/Applications/Remote Navision.app"`.
+
+The server needs Navision (the same install command), SSH key sign-in without a password and UDP ports 60100-60199 open. Install it on the server with that command. The public source is available from https://github.com/snemesh/navision-source/
+
+Licences: Remote Navision.app/Contents/Resources/licenses."""
+else:
+    body = f"""Navision for Ubuntu 26.04 (x86_64), Beta 1, built from main {sha} on {day}.
+
+Install or update with one command:
+
+    curl -fsSL https://github.com/{public}/releases/download/latest-main/install.sh | sh
+
+Offline: download novaos-x86_64.tar.gz and install.sh, then `sh install.sh --file novaos-x86_64.tar.gz`.
+
+Licences: the folder licenses/ in the archive (NovaOS's own and those of the software it is built with)."""
+json.dump({"name": title, "body": body, "prerelease": pre == "true", "latest": latest == "true"},
+          open(out, "w"), ensure_ascii=False, indent=1)
+EOF
+    say "$tag: проверяю каждый файл (check-public)…"
+    "$ROOT/scripts/check-public" "$files" "$dir/release.json" || found=1
+    (cd "$files" && sha256sum -- *) >"$dir/SHA256SUMS"
+    for f in "$files"/*; do split -b 45M -d -a 3 "$f" "$dir/$(basename "$f").part-"; done
+    size=$(du -ch "$files"/* | tail -n 1 | cut -f1)
+    subject=$(gh api "repos/$PRIVATE/commits/$sha" -q '.commit.message' | head -n 1)
+    printf '  %-24s %s → %s/releases/tag/%s\n  %-24s main %s, %s, «%s»\n  %-24s %s: %s\n  %-24s %s\n' \
+        "$tag" "$PRIVATE" "$PUBLIC" "$tag" "" "$short" "$day" "$subject" "" "$size" \
+        "$(cd "$files" && ls | tr '\n' ' ')" "" "сейчас публично: ${now:-ничего}" >>"$summary"
+    sent="$sent $tag:$short:$latest"
+    staged=1
+}
+
+# The site of latest-main's commit (it passed CI on main) into the public
+# clone's main as one commit; site_commit stays empty when nothing changed.
+stage_site() {
+    site_commit=
+    sha=$(gh api "repos/$PRIVATE/releases/tags/latest-main" -q .target_commitish) || die "нет релиза latest-main в $PRIVATE"
+    gate "$sha" headless.yml
+    git -C "$ROOT" cat-file -e "$sha^{commit}" 2>/dev/null || git -C "$ROOT" fetch -q origin main \
+        || die "нет commit $sha в $ROOT: git fetch origin"
+    src="$tmp/site-src"; mkdir -p "$src"
+    git -C "$ROOT" archive "$sha" site public/README.md LICENSE | tar -x -C "$src"
+    rm -rf "$pub/shots"
+    cp "$src/site/index.html" "$pub/index.html"
+    cp -r "$src/site/shots" "$pub/shots"
+    cp "$src/public/README.md" "$pub/README.md"
+    cp "$src/LICENSE" "$pub/LICENSE"
+    : >"$pub/.nojekyll"
+    say "сайт: проверяю (check-public; снимки в shots/ — глазами, текст в них не прочесть)…"
+    "$ROOT/scripts/check-public" "$src/site" "$src/public/README.md" "$src/LICENSE" || found=1
+    git_c add -A index.html shots README.md LICENSE .nojekyll
+    if git_c diff --cached --quiet; then say "сайт: без изменений"; git_c reset -q; return 0; fi
+    git_c commit -q -m "Site from NovaOS $(echo "$sha" | cut -c1-8)"
+    site_commit=$(git_c rev-parse HEAD)
+    printf '  %-24s %s/site, public/README.md, LICENSE → %s (GitHub Pages)\n  %-24s main %s, %s\n' \
+        "сайт" "$PRIVATE" "$PUBLIC" "" "$(echo "$sha" | cut -c1-8)" \
+        "$(git_c diff --stat HEAD~1 | tail -n 1)" >>"$summary"
+}
+
+n=0 site_commit= sent=
+if [ "$site" = 1 ]; then stage_site; fi
+if [ "$builds" = 1 ]; then
+    # The parts go on a branch of their own from the public main (the site commit stays off it).
+    git_c checkout -q -b drop-wip origin/main
+    if [ "$only" != mac ]; then
+        stage latest-main "Navision for Ubuntu (Beta 1)" false true headless.yml
+        n=$((n + staged))
+    fi
+    if [ "$only" != ubuntu ]; then
+        stage remote-navision-latest "Remote Navision for Mac (Beta 1 preview)" true false remote.yml
+        n=$((n + staged))
+    fi
+fi
+
+[ "$found" = 0 ] || die "check-public нашёл личное (выше): ничего не выложено. Починить в коде и дождаться новой сборки main"
+[ "$n" -gt 0 ] || [ -n "$site_commit" ] || { say "выкладывать нечего: в $PUBLIC уже то же самое"; exit 0; }
+
+printf '\nВыкладываю в открытый %s:\n' "$PUBLIC"
+cat "$summary"
+if [ "$dry" = 1 ]; then say "--dry-run: проверено, ничего не отправлено"; exit 0; fi
+if [ "$yes" = 0 ]; then
+    # A failed redirection of `exec` ends sh itself: try the terminal in a subshell first.
+    (: </dev/tty) 2>/dev/null || die "нет терминала для вопроса: --yes, если выкладку уже решили"
+    printf 'Выложить это публично? [y/N] ' >/dev/tty
+    read -r answer </dev/tty || answer=
+    case $answer in y|Y|yes|д|Д|да) ;; *) say "не выкладываю"; exit 1 ;; esac
+fi
+
+if [ -n "$site_commit" ]; then
+    git_c push -q origin "$site_commit:refs/heads/main"
+    say "сайт обновлён"
+fi
+# A run of «Publish builds» deletes the branch drop when it ends: a second drop
+# pushed while the first is in work is lost with it (2026-11-24, the Mac build
+# after Ubuntu's). So one at a time: wait for the one in work to end.
+publish_busy() {
+    gh api "repos/$PUBLIC/branches/drop" >/dev/null 2>&1 && return 0
+    gh api "repos/$PUBLIC/branches/drop-wip" >/dev/null 2>&1 && return 0
+    busy=$(gh api "repos/$PUBLIC/actions/workflows/publish.yml/runs?per_page=5" \
+        -q '[.workflow_runs[] | select(.status != "completed")] | length') || return 1
+    [ "$busy" != 0 ]
+}
+wait_free() {
+    i=0
+    while publish_busy; do
+        [ "$i" -lt 90 ] || die "«Publish builds» в $PUBLIC занят уже полчаса (ветка drop или прогон): посмотреть его, потом запустить снова"
+        [ "$i" -gt 0 ] || say "в $PUBLIC ещё идёт прошлая выкладка, жду её конца…"
+        i=$((i + 1)); sleep 20
+    done
+}
+
+if [ "$n" -gt 0 ]; then
+    wait_free
+    # Small files first, then one part per push: one big push is refused by proxies.
+    (cd "$pub" && find drop -type f -size -1000k -exec git add {} +)
+    git_c commit -q -m "drop: сборки, мелкие файлы"
+    git_c push -q origin +HEAD:refs/heads/drop-wip
+    for part in $(cd "$pub" && git ls-files --others drop); do
+        git_c add "$part"; git_c commit -q -m "drop: $part"
+        git_c push -q origin +HEAD:refs/heads/drop-wip
+    done
+    git_c push -q origin +HEAD:refs/heads/drop
+    git_c push -q origin --delete drop-wip 2>/dev/null || say "ветку drop-wip удалить не вышло, она не мешает"
+    say "$n сборки отправлены, жду workflow «Publish builds» в $PUBLIC…"
+    head=$(git_c rev-parse HEAD) run= i=0
+    while [ -z "$run" ]; do
+        [ "$i" -lt 30 ] || die "прогон «Publish builds» для $(echo "$head" | cut -c1-8) не появился за 10 минут: проверить $PUBLIC/actions"
+        i=$((i + 1)); sleep 20
+        run=$(gh api "repos/$PUBLIC/actions/workflows/publish.yml/runs?head_sha=$head&per_page=1" -q '.workflow_runs[0].id // empty')
+    done
+    gh run watch "$run" -R "$PUBLIC" --exit-status >/dev/null \
+        || die "«Publish builds» не прошёл: https://github.com/$PUBLIC/actions/runs/$run — релизы как были"
+    # The release keeps the date it was first published on (an edit does not move
+    # it), and that date is what GitHub shows: 2026-11-01 for a build of 11-24.
+    # Unpublished and published again, it gets today's.
+    for t in $sent; do
+        tag=${t%%:*} rest=${t#*:}; short=${rest%%:*} latest=${rest#*:}
+        body=$(gh api "repos/$PUBLIC/releases/tags/$tag" -q .body)
+        case $body in *"built from main $short"*) ;; *) die "$tag в $PUBLIC не на $short после выкладки" ;; esac
+        id=$(gh api "repos/$PUBLIC/releases/tags/$tag" -q .id)
+        gh api -X PATCH "repos/$PUBLIC/releases/$id" -F draft=true >/dev/null
+        if [ "$latest" = true ]; then mk=true pre=false; else mk=false pre=true; fi
+        gh api -X PATCH "repos/$PUBLIC/releases/$id" -F draft=false -F prerelease=$pre -f make_latest=$mk >/dev/null
+        say "$tag: в $PUBLIC теперь $short"
+    done
+fi

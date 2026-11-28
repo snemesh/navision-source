@@ -1,0 +1,8 @@
+{"request_id":"h","op":"hello","protocol":1}
+{"request_id":"a","op":"auth","device_id":"synthetic","capability":"test-only"}
+{"request_id":"o","op":"overview"}
+{"request_id":"e","op":"entries","project":"p1","session":1,"after":0}
+{"request_id":"w","op":"watch","project":"p1","session":1,"after":0}
+{"request_id":"s","op":"say","project":"p1","session":1,"text":"Привет","client_msg_id":"id_demo0027"}
+{"request_id":"t","op":"tasks","project":"p1"}
+{"request_id":"q","op":"questions","project":"p1"}

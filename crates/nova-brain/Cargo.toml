@@ -1,0 +1,52 @@
+[package]
+name = "nova-brain"
+description = "System Brain's chat window model: sessions, transcript and draft, talking to nova-agentd off the shell's thread"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Its threads count the jobs they do for the window (`nova_jobs::spawn`):
+# what the window's tests wait for.
+nova-jobs.workspace = true
+nova-paths.workspace = true
+nova-words.workspace = true
+nova-agent = { path = "../nova-agent" }
+# «Настроить»: what is installed from somebody else is checked first (`kit::gate`).
+nova-vet.workspace = true
+# «Навыки»: an archive's skill unpacked, never outside its folder; a skill removed to the trash (`kit::skills`).
+nova-files = { path = "../nova-files" }
+# The CI wait's gh dies with the window (`forge::watch`).
+nova-child = { path = "../nova-child" }
+libc = "0.2"
+nova-edit.workspace = true
+nova-highlight.workspace = true
+nova-ipc.workspace = true
+nova-settings.workspace = true
+nova-keep = { path = "../nova-keep" }
+# «Sudo без пароля» on the agents page: Settings' full access (`full_access`).
+nova-root = { path = "../nova-root" }
+nova-launch.workspace = true
+# «Превью»'s browser: an element of its page picked for the chat (`preview::pick`).
+nova-devtools = { path = "../nova-devtools" }
+# Its picture comes from DevTools in base64.
+base64 = "0.23"
+nova-term-view = { path = "../nova-term-view" }
+# The agent's Markdown as a document (`markdown`): the same rule the phone's links follow.
+nova-markdown.workspace = true
+# «Отложить»: its choices and times on the local wall clock (`snooze`).
+jiff = { workspace = true }
+nova-time = { workspace = true }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+
+[dev-dependencies]
+# A stand-in browser's DevTools for the pick's test.
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+# A zip made by hand for the zip-slip test (`kit::skills::stage`).
+flate2 = "1"
+
+[lints]
+workspace = true

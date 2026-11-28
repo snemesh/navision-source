@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""The licences of what a build of NovaOS carries inside, for those it goes
+to: its own LICENSE and one file with every crate its programs are built of
+and the vendored code (scripts/pack-release, scripts/remote-mac-app). MIT,
+Apache, BSD and the like ask that their notice go with every copy of the
+program, a binary one too.
+
+    scripts/third-party-licenses OUT_DIR [--platform TRIPLE] [-p PACKAGE]... [--vendor DIR]...
+
+OUT_DIR gets LICENSE (NovaOS's) and THIRD-PARTY-LICENSES.txt. Without -p the
+crates of every workspace member, with -p those PACKAGE needs to run
+(normal and build dependencies, not dev ones), for TRIPLE when given (the
+Mac app's). --vendor adds a vendored project built into a program
+(vendor/foot): its licence files. Reads `cargo metadata`, which fetches a
+crate missing from the registry as a build does. Same texts are written once,
+with the crates they cover.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# The files a crate or a project keeps its licence and notices in.
+LICENCE_FILE = re.compile(r"(?i)^(licen[cs]e|copying|notice|copyright|unlicense)([-_.].*)?$")
+
+
+# Code and data of other projects written into NovaOS's own crates (patterns,
+# prompts, a protocol's XML): no crate of theirs is linked, so cargo does not
+# list them. (project, licence, where it is, what was taken, into which crate.)
+ADAPTED = [
+    ("gitleaks", "MIT", "https://github.com/gitleaks/gitleaks", "secret patterns of config/gitleaks.toml", "nova-agentd"),
+    ("security-guidance (Anthropic)", "Apache-2.0", "https://github.com/anthropics/claude-plugins-official",
+     "rows of plugins/security-guidance/hooks/patterns.py", "nova-agentd"),
+    ("claude-code-security-review (Anthropic)", "MIT", "https://github.com/anthropics/claude-code-security-review",
+     "the review's question and filter rules (claudecode/prompts.py, findings_filter.py)", "nova-agentd"),
+    ("skill-scanner (Cisco)", "Apache-2.0", "https://github.com/cisco-ai-defense/skill-scanner",
+     "signature and YARA rule patterns", "nova-vet"),
+    ("oo7", "MIT", "https://github.com/linux-credentials/oo7", "the secret exchange (server/src/gnome/secret_exchange.rs)", "nova-keyring"),
+    ("wayland-protocols", "MIT", "https://gitlab.freedesktop.org/wayland/wayland-protocols",
+     "xdg-session-management-v1.xml", "nova-xdg-session"),
+]
+
+
+def adapted_lines():
+    lines = ["", "Adapted into NovaOS's own code (each under its licence, the text at its address):", ""]
+    for name, licence, url, what, crate in ADAPTED:
+        lines.append(f"{name:<44} {licence}  {url}")
+        lines.append(f"{'':<44} {what} (in {crate})")
+    notice_dir = os.path.join(ROOT, "licenses", "third-party")
+    for filename in sorted(os.listdir(notice_dir)):
+        if filename.endswith(".txt"):
+            with open(os.path.join(notice_dir, filename), encoding="utf-8") as notice:
+                lines.extend(["", filename, notice.read().rstrip()])
+    return lines
+
+
+def metadata(platform):
+    cmd = ["cargo", "metadata", "--format-version", "1", "--locked"]
+    if platform:
+        cmd += ["--filter-platform", platform]
+    return json.loads(subprocess.run(cmd, cwd=ROOT, check=True, capture_output=True, text=True).stdout)
+
+
+def needed(meta, roots):
+    """The ids of the packages `roots` need to build and run: the roots
+    themselves and their normal and build dependencies, transitively."""
+    nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+    todo, seen = list(roots), set()
+    while todo:
+        pid = todo.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        for dep in nodes[pid]["deps"]:
+            if any(k["kind"] in (None, "build") for k in dep["dep_kinds"]):
+                todo.append(dep["pkg"])
+    return seen
+
+
+def licence_files(folder):
+    try:
+        names = sorted(n for n in os.listdir(folder) if LICENCE_FILE.match(n))
+    except OSError:
+        return []
+    return [os.path.join(folder, n) for n in names if os.path.isfile(os.path.join(folder, n))]
+
+
+def read(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read().strip()
+
+
+def entries(meta, packages):
+    """(name version, licence, where, [(file name, text)]) of each crate
+    not of this workspace, sorted by name."""
+    ours = set(meta["workspace_members"])
+    out = []
+    for p in meta["packages"]:
+        if p["id"] not in packages or p["id"] in ours:
+            continue
+        files = [(os.path.basename(f), read(f)) for f in licence_files(os.path.dirname(p["manifest_path"]))]
+        if not files and p.get("license_file"):
+            f = os.path.join(os.path.dirname(p["manifest_path"]), p["license_file"])
+            files = [(os.path.basename(f), read(f))] if os.path.isfile(f) else []
+        out.append((f"{p['name']} {p['version']}", p.get("license") or "see its licence file",
+                    p.get("repository") or "", files))
+    return sorted(out, key=lambda e: e[0])
+
+
+def vendored(folder):
+    name = os.path.basename(os.path.normpath(folder))
+    files = [(os.path.basename(f), read(f)) for f in licence_files(folder)]
+    return (f"{name} (vendored)", "see its licence file", "", files)
+
+
+def render(crates, title, adapted=False):
+    """The text of THIRD-PARTY-LICENSES.txt: the list, then each distinct
+    licence text once with whom it is for."""
+    lines = [title, "=" * len(title), "",
+             "These programs are built with the open-source software below, each under its own",
+             "licence. Its notices follow the list: each distinct text once, with the projects it is for.",
+             "The crates are used as published: the source of each is at https://crates.io/crates/<name>/<version>.", ""]
+    texts = {}
+    for name, licence, repo, files in crates:
+        lines.append(f"{name:<44} {licence}" + (f"  {repo}" if repo else ""))
+        for fname, text in files:
+            key = re.sub(r"\s+", " ", text)
+            texts.setdefault(key, (fname, text, []))[2].append(name)
+    if adapted:
+        lines += adapted_lines()
+    lines.append("")
+    for fname, text, names in texts.values():
+        lines += ["-" * 78, f"{fname} of: {', '.join(names)}", "-" * 78, "", text, ""]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("out")
+    ap.add_argument("--platform")
+    ap.add_argument("-p", "--package", action="append", default=[])
+    ap.add_argument("--vendor", action="append", default=[])
+    ap.add_argument("--title", default="Third-party software in NovaOS")
+    a = ap.parse_args(argv)
+    meta = metadata(a.platform)
+    by_name = {p["name"]: p["id"] for p in meta["packages"] if p["id"] in meta["workspace_members"]}
+    try:
+        roots = [by_name[n] for n in a.package] or meta["workspace_members"]
+    except KeyError as e:
+        sys.exit(f"third-party-licenses: no package {e} in the workspace")
+    crates = entries(meta, needed(meta, roots))
+    crates += [vendored(os.path.join(ROOT, v) if not os.path.isabs(v) else v) for v in a.vendor]
+    bare = [c[0] for c in crates if not c[3]]
+    os.makedirs(a.out, exist_ok=True)
+    with open(os.path.join(a.out, "THIRD-PARTY-LICENSES.txt"), "w", encoding="utf-8") as f:
+        # The Mac app is built of none of the crates they went into.
+        f.write(render(crates, a.title, adapted=not a.package))
+    with open(os.path.join(a.out, "LICENSE"), "w", encoding="utf-8") as f:
+        f.write(read(os.path.join(ROOT, "LICENSE")) + "\n")
+    print(f"third-party-licenses: {len(crates)} projects into {a.out}"
+          + (f"; no licence file, only the expression: {', '.join(bare)}" if bare else ""))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

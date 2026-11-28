@@ -1,0 +1,120 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# The headless scenarios on the system NovaOS runs on, not on the runner's.
+#
+# NovaOS's machines run Ubuntu 26.04 (PipeWire 1.6, GTK, Mesa, foot 1.25,
+# bubblewrap 0.11); GitHub's newest runner is 24.04, two years older, and a
+# check that fails there for an old library guards nothing (check-aec on
+# PipeWire 1.0, the agents' sandbox on bubblewrap 0.9). So CI builds and
+# runs the scenarios in a container of scripts/ci-image's image (its
+# packages: scripts/ci-packages) with this checkout at /work/NovaOS (below),
+# as a user with the host user's uid (what it writes stays the
+# runner's: the cache saves it) and sudo without a password (check-greetd).
+#
+#   scripts/ci-container CMD...        run CMD in the container
+#
+# Google Chrome (check-browser-window, check-a11y, check-foreign-scroll) is
+# in the image; --chrome is kept for older workflows and does nothing. Rust comes
+# from the host's ~/.cargo and ~/.rustup (glibc of 24.04 runs on 26.04).
+# The container is privileged: bubblewrap makes namespaces and mounts in it
+# as on a desktop. Needs docker; on a developer's machine, too, the same
+# command reproduces a CI run (docs/test-baseline/ci/README.md).
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+if [ "${1:-}" = --inside ]; then
+    shift
+    # The packages and Chrome are in scripts/ci-image's image; a bare
+    # Ubuntu (NOVA_CI_IMAGE) gets them here, every time.
+    [ -e /etc/nova-ci-env ] || sh "$ROOT/scripts/ci-env-setup" "$ROOT/scripts/ci-packages"
+    # The host user, by uid, with the host's Rust.
+    id -u "$HOST_UID" >/dev/null 2>&1 || useradd -m -u "$HOST_UID" -s /bin/bash nova
+    user=$(id -nu "$HOST_UID")
+    echo "$user ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/ci && chmod 440 /etc/sudoers.d/ci
+    # X11's socket folder, which a desktop's tmpfiles make at boot: without
+    # it Xwayland cannot listen and no X11 program opens.
+    mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
+    runtime=/run/user/$HOST_UID
+    mkdir -p "$runtime" && chown "$HOST_UID" "$runtime" && chmod 700 "$runtime"
+    # The scenarios start `foot`: NovaOS's own, as the desktop's terminal is.
+    [ -x "$ROOT/target/release/nova-foot" ] && ln -sf "$ROOT/target/release/nova-foot" /usr/local/bin/foot
+    keep=CARGO_HOME,RUSTUP_HOME,PATH,GITHUB_STEP_SUMMARY,GITHUB_ACTIONS,NOVA_SOFTWARE_RENDER,LANG,LP_NUM_THREADS,CARGO_TERM_COLOR
+    keep=$keep,CARGO_INCREMENTAL,CARGO_PROFILE_RELEASE_DEBUG,CARGO_PROFILE_RELEASE_LTO,CARGO_PROFILE_RELEASE_CODEGEN_UNITS,HITCH_SIZE
+    home="$(getent passwd "$user" | cut -d: -f6)"
+    if [ -z "${RUSTC_WRAPPER:-}" ]; then
+        exec sudo -u "$user" --preserve-env="$keep" env XDG_RUNTIME_DIR="$runtime" HOME="$home" "$@"
+    fi
+    # The machine's compile cache (below): what it did for this command goes
+    # to the log as the server stops.
+    # Started first, as scripts/ci-own-machine does on the host: a server
+    # slow to start fails the compile; one that does not start, no cache.
+    keep=$keep,RUSTC_WRAPPER,SCCACHE_DIR,SCCACHE_CACHE_SIZE,SCCACHE_SERVER_UDS,SCCACHE_IDLE_TIMEOUT
+    export SCCACHE_IDLE_TIMEOUT=0
+    if ! sudo -u "$user" --preserve-env="$keep" "$RUSTC_WRAPPER" --start-server >/dev/null 2>&1; then
+        echo "ci-container: sccache's server did not start, building without the compile cache"
+        exec sudo -u "$user" --preserve-env="$keep" env -u RUSTC_WRAPPER XDG_RUNTIME_DIR="$runtime" HOME="$home" "$@"
+    fi
+    code=0
+    sudo -u "$user" --preserve-env="$keep" env XDG_RUNTIME_DIR="$runtime" HOME="$home" "$@" || code=$?
+    sudo -u "$user" --preserve-env="$keep" "$RUSTC_WRAPPER" --stop-server 2>/dev/null || true
+    exit "$code"
+fi
+
+if [ "${1:-}" = --chrome ]; then shift; fi
+[ $# -gt 0 ] || { sed -n '4,22p' "$0" >&2; exit 2; }
+IMAGE=$("$ROOT/scripts/ci-image")
+cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+# What the job set for the build and the scenarios goes in; the rest is the
+# container's own.
+# The label names the checkout: on our own CI machine a cancelled job leaves
+# its container running, and the next job there stops it first
+# (scripts/ci-own-machine).
+# The checkout is built and run at one path on every runner, WORK, not at its
+# own (/opt/actions-runner-N/...): the programs keep the path they were built
+# at (env!("CARGO_MANIFEST_DIR"): design/tokens.json and more), and one
+# runner's release build is taken by the others (scripts/ci-release). Built at
+# runner 4's path, nova-comp on runner 2 found no tokens and did not start
+# (2026-11-11, the train's first batch). The checkout's own path is mounted
+# too, for the paths of the job given in CMD.
+WORK=/work/NovaOS
+# A compile cache the job uses (RUSTC_WRAPPER, on our CI machine sccache:
+# scripts/ci-own-machine) comes in at its own paths. Its server is the
+# container's own, on a socket in the container's /tmp: the host's server
+# would compile at its paths, not at WORK, and one of another container in
+# another checkout.
+cache=
+if [ -n "${RUSTC_WRAPPER:-}" ] && [ -x "$RUSTC_WRAPPER" ] && [ -d "${SCCACHE_DIR:-}" ]; then
+    cache="-v $RUSTC_WRAPPER:$RUSTC_WRAPPER:ro -v $SCCACHE_DIR:$SCCACHE_DIR -e RUSTC_WRAPPER -e SCCACHE_DIR -e SCCACHE_CACHE_SIZE"
+    cache="$cache -e SCCACHE_SERVER_UDS=/tmp/nova-sccache.sock"
+fi
+# Who gets the CPU (docs/CI-VM.md, «Runners and the cache»): docker puts a
+# container in a cgroup of its own beside the runners' services, at weight
+# 100, so the weight a runner's service has (1000 for the lane's runner) never
+# reached the scenarios it runs. NOVA_CI_CPU_WEIGHT (headless.yml's scenario
+# step) puts the container in a slice of that weight beside system.slice,
+# where the other runners' builds run at 50.
+weight=
+if [ -n "${NOVA_CI_CPU_WEIGHT:-}" ] && command -v systemctl >/dev/null; then
+    slice="ci_w${NOVA_CI_CPU_WEIGHT}.slice"
+    if sudo -n systemctl set-property --runtime "$slice" "CPUWeight=$NOVA_CI_CPU_WEIGHT" "IOWeight=$NOVA_CI_CPU_WEIGHT" 2>/dev/null; then
+        weight="--cgroup-parent $slice"
+    else
+        echo "ci-container: no slice of weight $NOVA_CI_CPU_WEIGHT (systemctl refused): the container runs at docker's own weight" >&2
+    fi
+fi
+# shellcheck disable=SC2086 # $cache, $weight: options a word each, paths without spaces
+set -- docker run --rm --privileged --network host $weight --label "nova-ci-checkout=$ROOT" \
+    -v "$ROOT:$ROOT" -v "$ROOT:$WORK" -w "$WORK" \
+    -v "$cargo_home:/opt/cargo" -v "$rustup_home:/opt/rustup" \
+    -e HOST_UID="$(id -u)" -e CARGO_HOME=/opt/cargo -e RUSTUP_HOME=/opt/rustup \
+    -e PATH="/opt/cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+    ${GITHUB_STEP_SUMMARY:+-v "$(dirname "$GITHUB_STEP_SUMMARY"):$(dirname "$GITHUB_STEP_SUMMARY")" -e GITHUB_STEP_SUMMARY -e GITHUB_ACTIONS} \
+    ${RUNNER_TEMP:+-v "$RUNNER_TEMP:$RUNNER_TEMP"} \
+    -e http_proxy -e https_proxy -e HTTP_PROXY -e HTTPS_PROXY -e no_proxy \
+    -e NOVA_SOFTWARE_RENDER -e LANG -e LP_NUM_THREADS -e CARGO_TERM_COLOR -e CARGO_INCREMENTAL \
+    -e CARGO_PROFILE_RELEASE_DEBUG -e CARGO_PROFILE_RELEASE_LTO -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS -e HITCH_SIZE \
+    $cache "$IMAGE" "$WORK/scripts/ci-container" --inside "$@"
+exec "$@"

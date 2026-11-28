@@ -1,0 +1,116 @@
+{
+ "meta": {
+  "date": "2026-10-27 13:52",
+  "commit": "ff30d1fb",
+  "live": false,
+  "load": [
+   4.03173828125,
+   15.82275390625,
+   21.916015625
+  ],
+  "cpus": 24,
+  "load_end": [
+   6.99072265625,
+   15.033203125,
+   21.38720703125
+  ]
+ },
+ "apps": {
+  "files": {
+   "direct": {
+    "first_frame_ms": 38.2,
+    "first_first_frame_ms": 47.0,
+    "ready_ms": 65.0,
+    "first_ready_ms": 54.7,
+    "toplevel_ms": 1.6,
+    "first_toplevel_ms": 1.5,
+    "runs": 3
+   },
+   "spawn": {
+    "toplevel_ms": 3.2,
+    "first_toplevel_ms": 3.0,
+    "runs": 3
+   }
+  },
+  "editor": {
+   "direct": {
+    "first_frame_ms": 34.4,
+    "first_first_frame_ms": 35.8,
+    "ready_ms": 63.9,
+    "first_ready_ms": 65.2,
+    "toplevel_ms": 1.8,
+    "first_toplevel_ms": 2.4,
+    "runs": 3
+   },
+   "spawn": {
+    "toplevel_ms": 3.5,
+    "first_toplevel_ms": 3.5,
+    "runs": 3
+   }
+  },
+  "settings": {
+   "direct": {
+    "first_frame_ms": 47.5,
+    "first_first_frame_ms": 48.7,
+    "ready_ms": 61.8,
+    "first_ready_ms": 65.2,
+    "toplevel_ms": 1.7,
+    "first_toplevel_ms": 1.5,
+    "runs": 3
+   },
+   "spawn": {
+    "toplevel_ms": 2.9,
+    "first_toplevel_ms": 4.1,
+    "runs": 3
+   }
+  },
+  "brain": {
+   "direct": {
+    "first_frame_ms": 45.3,
+    "first_first_frame_ms": 60.1,
+    "ready_ms": 239.9,
+    "first_ready_ms": 248.8,
+    "toplevel_ms": 2.0,
+    "first_toplevel_ms": 13.8,
+    "runs": 3
+   },
+   "spawn": {
+    "toplevel_ms": 3.5,
+    "first_toplevel_ms": 3.5,
+    "runs": 3
+   }
+  },
+  "foot": {
+   "direct": {
+    "first_frame_ms": 12.9,
+    "first_first_frame_ms": 12.9,
+    "ready_ms": 35.6,
+    "first_ready_ms": 36.0,
+    "toplevel_ms": 8.0,
+    "first_toplevel_ms": 8.0,
+    "runs": 3
+   },
+   "spawn": {
+    "toplevel_ms": 13.9,
+    "first_toplevel_ms": 24.8,
+    "runs": 3
+   }
+  },
+  "chrome": {
+   "direct": {
+    "first_frame_ms": 223.8,
+    "first_first_frame_ms": 430.7,
+    "ready_ms": 453.8,
+    "first_ready_ms": 760.7,
+    "toplevel_ms": 152.9,
+    "first_toplevel_ms": 256.8,
+    "runs": 3
+   },
+   "spawn": {
+    "toplevel_ms": 141.9,
+    "first_toplevel_ms": 140.7,
+    "runs": 3
+   }
+  }
+ }
+}

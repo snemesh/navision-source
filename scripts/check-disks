@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check «Диски» end to end against a headless NovaOS and the fake disks:
+every flow is driven the way a person drives it (clicks on the regions the
+window reports, keys), and each one is checked down to the udisks2 call it
+would send and the fake's disks after it.
+
+The window runs over the fake (`NOVA_DISKS_FAKE=instant`, the development
+server's disks in memory). `NOVA_DISKS_PROBE` makes it write what it shows
+(each region and what it does, the sheet, the menu, every message);
+`NOVA_DISKS_FAKE_TRACE` makes the fake write each step it runs with the
+udisks2 calls it stands for (`Iface.Method path {options} (arguments)`),
+and its disks after it. Nothing here touches a real disk or udisks2.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-disks-app
+    scripts/check-disks [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL and NOVA_DISKS name them. Needs a GPU render node.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import headless_wait  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+DISKS = os.environ.get("NOVA_DISKS") or os.path.join(TARGET, "release", "nova-disks")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-disks-")
+os.makedirs(OUT, exist_ok=True)
+
+DRIVES = "/org/freedesktop/UDisks2/drives/"
+BLOCKS = "/org/freedesktop/UDisks2/block_devices/"
+SYSTEM = DRIVES + "KINGSTON_SFYR2S2T0_50026B7200000A01"
+SEAGATE = DRIVES + "ST16000NT001_3MC_WZ00EXAK"
+MAC = DRIVES + "KINGSTON_SH103S3_50026B7300000B02"
+WD = DRIVES + "WD_BLACK_SN7100_2TB_25453Q806284"
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def row(drive):
+    return 'Row(Drive(ObjectId("%s")))' % drive
+
+
+class Disks:
+    """A headless NovaOS with «Диски» over the fake, and what both report."""
+
+    def __init__(self):
+        self.socket = "wayland-diskscheck-%d" % os.getpid()
+        self.home = tempfile.mkdtemp(prefix="check-disks-home-")
+        for d in ("config/nova", "cache", "state", "Загрузки"):
+            os.makedirs(os.path.join(self.home, d))
+        with open(os.path.join(self.home, "config", "nova", "settings.json"), "w") as f:
+            json.dump({"theme": "light", "motion": False}, f)
+        # A file the fake attaches as an ISO 9660 image (it asks only the size).
+        with open(os.path.join(self.home, "Загрузки", "ubuntu.iso"), "wb") as f:
+            f.truncate(64 << 20)
+        self.probe = os.path.join(OUT, "probe.txt")
+        self.trace = os.path.join(OUT, "trace.txt")
+        for p in (self.probe, self.trace, self.trace + ".state"):
+            if os.path.exists(p):
+                os.remove(p)
+        env = {k: v for k, v in os.environ.items() if k not in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY")}
+        env.update(
+            NOVA_WAYLAND_SOCKET=self.socket,
+            HOME=self.home,
+            XDG_CONFIG_HOME=os.path.join(self.home, "config"),
+            XDG_CACHE_HOME=os.path.join(self.home, "cache"),
+            XDG_STATE_HOME=os.path.join(self.home, "state"),
+            NOVA_DISKS_FAKE="instant",
+            NOVA_DISKS_PROBE=self.probe,
+            NOVA_DISKS_FAKE_TRACE=self.trace,
+        )
+        self.log = open(os.path.join(OUT, "nova-comp.log"), "w")
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "1600x1000", "--scale", "1", "--spawn", DISKS], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket, NOVA_COMP_SOCKET=os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket))
+        until = time.time() + 15
+        while self.window() is None:
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("«Диски» did not show a window, see %s" % self.log.name)
+            time.sleep(0.1)
+        # Tall enough that the card and its tiles need no scrolling.
+        self.ctl("move", str(self.window()["id"]), "40", "40", "1400", "940")
+        # Until the app drew that size: clicks go where it drew, and a click
+        # placed by the frame before that missed the drive's row on a
+        # loaded runner (run 43202292144).
+        self.drew(1400)
+        self.wait(lambda s: any(a.startswith("Row(") for a in s["acts"]), "the drives are read")
+
+    def drew(self, w):
+        """Until the app drew its window `w` px wide (its surface)."""
+        self.wait(lambda s: round(((self.window() or {}).get("surface") or {}).get("w", 0)) == w, "the app drew %d px" % w)
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *args], env=self.env, capture_output=True, text=True, timeout=30)
+
+    def window(self):
+        try:
+            ws = json.loads(self.ctl("windows", "--json").stdout)
+        except (json.JSONDecodeError, subprocess.TimeoutExpired):
+            return None
+        return next((w for w in ws if w.get("app_id") == "nova-disks"), None)
+
+    def show(self):
+        """What the window reports: sheet, menu, messages, regions."""
+        s = {"sheet": None, "menu": False, "toasts": [], "hits": [], "acts": []}
+        try:
+            text = open(self.probe).read()
+        except FileNotFoundError:
+            return s
+        for line in text.splitlines():
+            kind, _, rest = line.partition(" ")
+            if kind == "sheet":
+                s["sheet"] = None if rest == "none" else rest
+            elif kind == "menu":
+                s["menu"] = rest == "true"
+            elif kind == "toast":
+                s["toasts"].append(rest.partition(" ")[2])
+            elif kind == "hit":
+                x, y, w, h, act = rest.split(" ", 4)
+                s["hits"].append((float(x), float(y), float(w), float(h), act))
+                s["acts"].append(act)
+        return s
+
+    def wait(self, ok, what, timeout=None):
+        """What the window reports once `ok` holds. Waited for as an event
+        (headless_wait.until): given up only when nothing of the check runs
+        any more, never after a guessed time — on a runner half as fast
+        «a sheet (waited 5s)» failed with the sheet on its way (run
+        43202292144). `timeout` is kept for the callers' sake, unused."""
+        try:
+            return headless_wait.until(lambda: (lambda s: s if ok(s) else None)(self.show()), what, waiting_on=[self.comp])
+        except headless_wait.Stuck as e:
+            check(False, "%s: %s" % (what, e))
+            return self.show()
+
+    def has(self, act):
+        """Whether the window comes to offer `act` (a click just before may
+        still be laying it out)."""
+        try:
+            return bool(headless_wait.until(lambda: act in self.show()["acts"], "%s offered" % act, waiting_on=[self.comp]))
+        except headless_wait.Stuck:
+            return False
+
+    def click(self, act):
+        """Clicks the region doing `act` at its middle, once nothing (a
+        message, a sliding sheet) lies over that point."""
+
+        def open_at(s):
+            hit = next((h for h in s["hits"] if h[4] == act), None)
+            if hit is None:
+                return False
+            x, y = hit[0] + hit[2] / 2, hit[1] + hit[3] / 2
+            top = next((h for h in s["hits"] if h[0] <= x < h[0] + h[2] and h[1] <= y < h[1] + h[3]), None)
+            return top is not None and top[4] == act
+
+        s = self.wait(open_at, "a region does %s, uncovered" % act, timeout=8)
+        hit = next((h for h in s["hits"] if h[4] == act), None)
+        if hit is None:
+            return
+        w = self.window()
+        c = w.get("content") or w["frame"]
+        x, y = c["x"] + hit[0] + hit[2] / 2, c["y"] + hit[1] + hit[3] / 2
+        self.ctl("pointer", "%.1f" % x, "%.1f" % y, "--click")
+        time.sleep(0.3)
+
+    def keys(self, combo):
+        self.ctl("gesture", json.dumps({"kind": "keys", "combo": combo}), "--pace", "instant")
+        time.sleep(0.25)
+
+    def type(self, text):
+        self.ctl("gesture", json.dumps({"kind": "type", "text": text}), "--pace", "instant")
+        time.sleep(0.25)
+
+    def steps(self):
+        try:
+            return open(self.trace).read()
+        except FileNotFoundError:
+            return ""
+
+    def state(self):
+        try:
+            return open(self.trace + ".state").read()
+        except FileNotFoundError:
+            return ""
+
+    def run(self, act, until, what, timeout=5):
+        """Clicks `act` and waits for the trace to show `until` after it."""
+        before = len(self.steps())
+        self.click(act)
+        try:
+            return headless_wait.until(lambda: (lambda new: new if until in new else None)(self.steps()[before:]), "the trace shows «%s»" % until,
+                                       waiting_on=[self.comp])
+        except headless_wait.Stuck as e:
+            check(False, "%s: %s" % (what, e))
+            return self.steps()[before:]
+
+    def toast(self, text, what):
+        s = self.wait(lambda s: any(text in t for t in s["toasts"]), what)
+        return s
+
+    def shot(self, name):
+        self.ctl("screenshot", os.path.join(OUT, name + ".png"))
+
+    def close(self):
+        self.comp.terminate()
+        try:
+            self.comp.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.comp.kill()
+
+
+def vol_line(state, dev):
+    return next((l for l in state.splitlines() if l.startswith("vol %s " % dev)), "")
+
+
+def drive_line(state, dev):
+    return next((l for l in state.splitlines() if l.startswith("drive %s " % dev)), "")
+
+
+def seagate(d):
+    print("Seagate: mount, check, repair, SMART, resize, format")
+    d.click(row(SEAGATE))
+    for act in ("Unmount", "Check", "Format", "Resize", "Open", "Ask", "SmartUpdate", "Bench", "More"):
+        check(d.has(act), "%s is live on /srv/storage" % act)
+    new = d.run("Unmount", "call Filesystem.Unmount " + BLOCKS + "sda1", "«Отмонтировать»")
+    check("ok Done" in new, "unmounted")
+    d.toast("«ServerData» отмонтирован", "the message says so")
+    check("mounts= " in vol_line(d.state(), "/dev/sda1"), "sda1 has no mount point")
+    new = d.run("Mount", "call Filesystem.Mount " + BLOCKS + "sda1", "«Смонтировать»")
+    check("ok Mounted(\"/srv/storage\")" in new, "mounted where /etc/fstab says")
+    d.toast("смонтирован в /srv/storage", "the message names the place")
+
+    d.click("Check")
+    d.wait(lambda s: s["sheet"] == "check", "«Проверить…» opens its sheet")
+    new = d.run("SheetNext", "call Filesystem.Mount", "«Проверить»")
+    check(new.index("Filesystem.Unmount") < new.index("Filesystem.Check") < new.index("Filesystem.Mount"), "unmount, check, mount back")
+    d.toast("ошибок не найдено", "«ошибок не найдено»")
+    check("mounts=/srv/storage" in vol_line(d.state(), "/dev/sda1"), "mounted again after the check")
+
+    d.click("Check")
+    d.wait(lambda s: s["sheet"] == "check", "the check sheet again")
+    d.click("Toggle(Repair)")
+    d.run("SheetNext", "call Filesystem.Repair " + BLOCKS + "sda1", "«Исправлять найденное»")
+    d.toast("исправлен", "«… исправлен»")
+
+    check("smart=NotRead" in drive_line(d.state(), "/dev/sda"), "SMART not read yet")
+    d.run("SmartUpdate", "call Drive.Ata.SmartUpdate " + SEAGATE, "«Считать» SMART")
+    d.toast("ST16000NT001-3MC» считан", "SMART read")
+    d.wait(lambda s: "Smart" in s["acts"] and "SmartUpdate" not in s["acts"], "the tile now says «Подробнее»")
+    check("smart=Read" in drive_line(d.state(), "/dev/sda"), "the fake's drive is read")
+    d.click("More")
+    d.wait(lambda s: s["menu"], "«⋯» opens the menu")
+    d.click("Menu(Smart)")
+    d.wait(lambda s: s["sheet"] == "smart", "«SMART…» opens its sheet")
+    d.run("SelfTest", "call Drive.Ata.SmartSelftestStart " + SEAGATE + " {} (short)", "«Короткий тест»")
+    d.toast("самотест идёт", "the self-test message")
+
+    d.click("Resize")
+    d.wait(lambda s: s["sheet"] == "resize", "«Размер…» opens its sheet")
+    d.keys("ctrl+a")
+    d.type("8000G")
+    d.keys("enter")
+    d.wait(lambda s: "SheetBack" in s["acts"], "shrinking asks first")
+    new = d.run("SheetNext", "call Partition.Resize " + BLOCKS + "sda1", "«Уменьшить»", timeout=8)
+    fs_at, part_at = new.find("call Filesystem.Resize " + BLOCKS + "sda1"), new.find("call Partition.Resize")
+    check(new.find("Filesystem.Unmount") < fs_at < part_at, "unmounted, the filesystem shrinks before the partition")
+    size = int(new[part_at:].split("(", 1)[1].split(")", 1)[0])
+    check(abs(size - 8 * 10**12) < 2 << 20 and size % (1 << 20) == 0, "to 8 TB in whole MiB: %d" % size)
+    line = vol_line(d.state(), "/dev/sda1")
+    check(("size=%d" % size) in line and "mounts=/srv/storage" in line, "the fake's sda1 has it, mounted again")
+
+    d.click("Format")
+    d.wait(lambda s: s["sheet"] == "format", "«Форматировать…» opens its sheet")
+    d.click("Choose(Fs(2))")
+    d.click("SheetNext")
+    d.wait(lambda s: s["sheet"] == "confirm", "«Далее» asks before erasing")
+    new = d.run("SheetNext", "call Block.Format " + BLOCKS + "sda1", "«Форматировать»", timeout=8)
+    check("label=ServerData" in new and "(exfat)" in new and "tear-down=true" in new, "exFAT with its name, torn down first")
+    check(" exfat label=ServerData" in vol_line(d.state(), "/dev/sda1"), "the fake's sda1 is exFAT")
+    d.toast("exFAT", "the message names the filesystem")
+
+
+def wd_black(d):
+    print("WD_BLACK (empty): partition the whole disk, then format it bare")
+    d.click(row(WD))
+    check(d.has("Partition"), "«Разметить диск…» is on the empty disk")
+    d.click("Partition")
+    d.wait(lambda s: s["sheet"] == "partition", "its sheet opens")
+    d.click("SheetNext")
+    d.wait(lambda s: s["sheet"] == "confirm", "and asks")
+    new = d.run("SheetNext", "call PartitionTable.CreatePartitionAndFormat " + BLOCKS + "nvme1n1", "«Разметить»", timeout=8)
+    check("call Block.Format " + BLOCKS + "nvme1n1 {} (gpt)" in new,
+          "a GPT first, on the block device, without tear-down: nothing configured on it")
+    check("label=Данные" in new, "then one partition named «Данные»")
+    d.toast("на весь диск", "«на весь диск»")
+    check("table=gpt" in drive_line(d.state(), "/dev/nvme1n1") and vol_line(d.state(), "/dev/nvme1n1p1"), "the fake has the table and the partition")
+
+    d.click("More")
+    d.click("Menu(FormatDisk)")
+    d.wait(lambda s: s["sheet"] == "partition", "«Форматировать диск…» opens the partition sheet")
+    d.click("Choose(Table(2))")
+    d.type("DATA")
+    d.click("SheetNext")
+    d.wait(lambda s: s["sheet"] == "confirm", "and asks")
+    new = d.run("SheetNext", "call Block.Format", "«Без разметки»", timeout=8)
+    check("call Block.Format " + BLOCKS + "nvme1n1 " in new, "formats the block device")
+    check("call Block.Format " + DRIVES not in new, "never the drive object (it has no Block)")
+    check("table=none" in drive_line(d.state(), "/dev/nvme1n1"), "the fake's disk has no table now")
+
+
+def mac_and_system(d):
+    print("dead controls: the Mac SSD's APFS, the system drive")
+    d.click(row(MAC))
+    check("SmartUpdate" not in d.show()["acts"], "SMART udisks cannot see is not offered to read")
+    d.click("Piece(1)")
+    s = d.wait(lambda s: "Format" in s["acts"], "the APFS volume can be formatted")
+    check("Mount" not in s["acts"] and "Check" not in s["acts"], "but not mounted or checked")
+    d.click(row(SYSTEM))
+    d.wait(lambda s: "More" in s["acts"], "the system drive shows")
+    d.click("Piece(2)")
+    s = d.wait(lambda s: "Check" in s["acts"], "the root volume can be checked")
+    check(not any(a in s["acts"] for a in ("Format", "Resize", "Unmount")), "but not formatted, resized or unmounted")
+    d.click("Check")
+    d.wait(lambda s: s["sheet"] == "check", "its check sheet")
+    before = len(d.steps())
+    d.click("SheetNext")
+    d.toast("скоро", "the root's check at boot is not there yet («скоро»)")
+    check(len(d.steps()) == before, "and nothing ran")
+    d.click("More")
+    s = d.wait(lambda s: s["menu"], "its menu")
+    check("Menu(FormatDisk)" not in s["acts"], "«Форматировать диск…» is dead")
+    d.keys("escape")
+    d.wait(lambda s: not s["menu"], "Esc closes the menu")
+
+
+def images(d):
+    print("disk images: attach an .iso, detach it")
+    d.click("Attach")
+    d.wait(lambda s: s["sheet"] == "image", "«Подключить образ…» opens its sheet")
+    d.type("ubuntu.iso")
+    new = d.run("SheetNext", "call Manager.LoopSetup", "«Подключить»", timeout=8)
+    check("{read-only=true}" in new, "read-only, as the toggle says")
+    s = d.wait(lambda s: any(a.startswith("Row(Image(") for a in s["acts"]), "it shows under «ОБРАЗЫ»")
+    d.click(next(a for a in s["acts"] if a.startswith("Row(Image(")))
+    d.click("More")
+    new = d.run("Menu(Detach)", "call Loop.Delete", "«Отключить образ»")
+    d.wait(lambda s: not any(a.startswith("Row(Image(") for a in s["acts"]), "and goes away")
+
+
+def keyboard(d):
+    print("keys: Esc closes a sheet, Enter is its main button")
+    d.click(row(SEAGATE))
+    d.click("Check")
+    d.wait(lambda s: s["sheet"] == "check", "a sheet")
+    d.keys("escape")
+    d.wait(lambda s: s["sheet"] is None, "Esc closes it")
+    d.click("Check")
+    d.wait(lambda s: s["sheet"] == "check", "again")
+    before = len(d.steps())
+    d.keys("enter")
+    try:
+        headless_wait.until(lambda: "Filesystem.Check" in d.steps()[before:], "Enter checks", waiting_on=[d.comp])
+    except headless_wait.Stuck:
+        pass
+    check("Filesystem.Check" in d.steps()[before:], "Enter checks")
+
+
+def narrow(d):
+    print("a narrow window: the card's buttons do not overlap")
+    d.click(row(SEAGATE))
+    # Seagate's card (its /srv/storage is mounted: «Unmount»), not the card
+    # of the drive shown before the click, which a loaded runner still had.
+    d.wait(lambda s: "Unmount" in s["acts"], "Seagate's card shows")
+    for w in (946, 760):
+        d.ctl("move", str(d.window()["id"]), "40", "40", str(w), "900")
+        # The card's buttons as laid out at the new width: once the app drew
+        # it (its surface), not a guessed time after the move — on a slow
+        # runner the probe still had the old width's buttons (run 43202292144).
+        d.drew(w)
+        s = d.wait(lambda s, w=w: "Open" in s["acts"] and "Unmount" in s["acts"] and all(h[0] + h[2] <= w + 1 for h in s["hits"]), "the card shows at %d px" % w)
+        card = [h for h in s["hits"] if h[4] in ("Unmount", "Mount", "Check", "Format", "Resize", "Open", "Ask")]
+        clash = [(a[4], b[4]) for i, a in enumerate(card) for b in card[i + 1:]
+                 if not (a[0] + a[2] <= b[0] or b[0] + b[2] <= a[0] or a[1] + a[3] <= b[1] or b[1] + b[3] <= a[1])]
+        check(len(card) == 6 and not clash, "%d px: %d buttons, overlapping: %s" % (w, len(card), clash))
+    d.ctl("move", str(d.window()["id"]), "40", "40", "1400", "940")
+    d.drew(1400)
+
+
+for path in (COMP, CTL, DISKS):
+    if not os.path.exists(path):
+        raise SystemExit("%s is missing: cargo build --release -p nova-comp -p nova-ctl -p nova-disks-app" % path)
+d = Disks()
+try:
+    narrow(d)
+    seagate(d)
+    wd_black(d)
+    mac_and_system(d)
+    images(d)
+    keyboard(d)
+    d.shot("last")
+finally:
+    d.close()
+print("\nwindow, trace and state in %s" % OUT)
+if failures:
+    print("%d failed" % len(failures))
+    sys.exit(1)
+print("all passed")

@@ -1,0 +1,305 @@
+# Remote Navision (docs/REMOTE.md): its crates build and pass their tests
+# on macOS, where its client runs, and the client is packed as a Mac app in
+# a dmg (scripts/remote-mac-app): main's is the release
+# `remote-navision-latest`. NovaOS itself is ci.yml's. Runs on the merge
+# train's batch (docs/TRAIN.md), not on each pull request, and on main only
+# when something Remote Navision is built from changes; every night (the paths
+# below are kept by hand, and a crate the client newly depends on would
+# otherwise go unchecked) and by hand.
+#
+# The macOS jobs run on a self-hosted Mac (docs/CI-MAC.md): GitHub's
+# macOS minutes cost ten times Linux's, and they spent the account's Actions
+# budget (November 2026). MAC_RUNS_ON="macos-15" sends them back to GitHub.
+# The Mac is the user's own: one job at a time, and the batch gets the
+# client's clippy and tests only; the dmg is built for main, the night and
+# a hand-run, or when the batch changes how it is packed.
+name: Remote Navision
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/nova-remote-*/**"
+      - "crates/nova-render-wgpu/**"
+      - "crates/nova-paint/**"
+      - "crates/nova-anim/**"
+      - "crates/nova-core/**"
+      - "crates/nova-theme/**"
+      - "crates/nova-edit/**"
+      - "design/tokens.json"
+      - "Cargo.lock"
+      - "crates/nova-raster/**"
+      # The client lays its dock out with the shell's code: nova-shell-ui
+      # and what it builds on must build on macOS too.
+      - "crates/nova-shell-ui/**"
+      - "crates/nova-shell-live/**"
+      - "crates/nova-apps/**"
+      - "crates/nova-settings/**"
+      - "crates/nova-ipc/**"
+      - "crates/nova-media/**"
+      - "crates/nova-system/**"
+      - "crates/nova-tray/**"
+      - "crates/nova-child/**"
+      - "crates/nova-launch/**"
+      - "crates/nova-motion/**"
+      - "crates/nova-packages/**"
+      - "crates/nova-wifi/**"
+      - "crates/nova-paths/**"
+      - "crates/nova-panic/**"
+      - "crates/nova-words/**"
+      - "scripts/remote-mac-app"
+      - ".github/workflows/remote.yml"
+      # Every test binary runs through it (docs/SANDBOX.md), on the Mac too.
+      - ".cargo/**"
+      - "scripts/test-runner"
+  pull_request:
+    paths:
+      - "crates/nova-remote-*/**"
+      - "crates/nova-render-wgpu/**"
+      - "crates/nova-paint/**"
+      - "crates/nova-anim/**"
+      - "crates/nova-core/**"
+      - "crates/nova-theme/**"
+      - "crates/nova-edit/**"
+      - "design/tokens.json"
+      - "Cargo.lock"
+      - "crates/nova-raster/**"
+      # The client lays its dock out with the shell's code: nova-shell-ui
+      # and what it builds on must build on macOS too.
+      - "crates/nova-shell-ui/**"
+      - "crates/nova-shell-live/**"
+      - "crates/nova-apps/**"
+      - "crates/nova-settings/**"
+      - "crates/nova-ipc/**"
+      - "crates/nova-media/**"
+      - "crates/nova-system/**"
+      - "crates/nova-tray/**"
+      - "crates/nova-child/**"
+      - "crates/nova-launch/**"
+      - "crates/nova-motion/**"
+      - "crates/nova-packages/**"
+      - "crates/nova-wifi/**"
+      - "crates/nova-paths/**"
+      - "crates/nova-panic/**"
+      - "crates/nova-words/**"
+      - "scripts/remote-mac-app"
+      - ".github/workflows/remote.yml"
+      # Every test binary runs through it (docs/SANDBOX.md), on the Mac too.
+      - ".cargo/**"
+      - "scripts/test-runner"
+  schedule:
+    # 01:40 UTC: night at the Mac, after main's day of merges.
+    - cron: "40 1 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: remote-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # The same toolchain as ci.yml.
+  RUST_TOOLCHAIN: "1.99.1"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUST_BACKTRACE: "1"
+  # The crates of Remote Navision that run on the client's machine. The
+  # server's (nova-remoted, the compositor's backend) are Linux and ci.yml's.
+  CLIENT_CRATES: >-
+    -p nova-remote-protocol
+    -p nova-remote-client
+    -p nova-remote-app
+    -p nova-shell-live
+    -p nova-anim
+
+jobs:
+  macos:
+    name: client crates on macOS
+    # Of pull requests only the train's: each is checked there, with the others.
+    if: github.event_name != 'pull_request' || github.head_ref == 'train'
+    runs-on: ${{ fromJSON(vars.MAC_RUNS_ON || '["self-hosted","macOS","novaos-mac"]') }}
+    # A build from nothing on the Mac takes ~10 minutes; GitHub's macos-15 up to 30.
+    timeout-minutes: 40
+    outputs:
+      app: ${{ steps.app.outputs.app }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The merge commit and its base: what a pull request changes.
+          fetch-depth: 2
+      - name: On the Mac the build stays, under its cap, and the Mac stays awake
+        if: runner.environment != 'github-hosted'
+        run: scripts/ci-own-mac
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+      # GitHub's machine starts empty; the Mac keeps its build (CARGO_TARGET_DIR).
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clippy
+        run: cargo clippy $CLIENT_CRATES --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test $CLIENT_CRATES --locked --no-fail-fast
+      # The dmg: always for main, the night and a hand-run; for a pull
+      # request only when it changes how the app is packed. Its code is
+      # built and linked by the tests above already.
+      - id: app
+        run: |
+          app=true
+          if [ "${{ github.event_name }}" = pull_request ] &&
+              ! git diff --name-only HEAD^1 HEAD | grep -qx -e scripts/remote-mac-app -e .github/workflows/remote.yml; then
+              app=false
+          fi
+          echo "app=$app" | tee -a "$GITHUB_OUTPUT"
+
+  # The app to install: Remote Navision.app with NovaOS's fonts, in a dmg.
+  # Apple Silicon (the runner's own); signed ad hoc, not notarized.
+  # After the tests: on the Mac one job runs at a time anyway, and a client
+  # that fails them is no app to publish.
+  app:
+    name: Mac app (dmg)
+    needs: macos
+    if: needs.macos.outputs.app == 'true'
+    runs-on: ${{ fromJSON(vars.MAC_RUNS_ON || '["self-hosted","macOS","novaos-mac"]') }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: On the Mac the build stays, under its cap, and the Mac stays awake
+        if: runner.environment != 'github-hosted'
+        run: scripts/ci-own-mac
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The app goes to other people (scripts/publish-public): nothing in it may
+      # name this machine. Panics and logs name their sources by path, so the
+      # home folder reads as GitHub's runner's (in Rust and in the C of ring,
+      # zstd, blake3); the debug map, which names every object file where it was
+      # built, is stripped (on a Mac the line tables stay in those files anyway,
+      # so a backtrace loses nothing). For the job's every cargo, the icon's too.
+      - name: A build that names no folder of this machine
+        run: |
+          echo "RUSTFLAGS=--remap-path-prefix=$HOME=/Users/runner" >>"$GITHUB_ENV"
+          echo "CFLAGS=-ffile-prefix-map=$HOME=/Users/runner" >>"$GITHUB_ENV"
+          echo "CARGO_PROFILE_RELEASE_STRIP=debuginfo" >>"$GITHUB_ENV"
+      - name: Build (release)
+        run: cargo build --release --locked -p nova-remote-app --bin remote-navision --example icon
+      - name: Pack the app
+        run: |
+          set -eu
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          rm -rf "$RUNNER_TEMP/mac"
+          mkdir -p "$RUNNER_TEMP/mac"
+          # The icon: NovaOS's orb on a Mac's tile (examples/icon.rs).
+          cargo run --release --locked -p nova-remote-app --example icon -- "$RUNNER_TEMP/mac/icon.png"
+          # The Mac's runner builds outside the checkout (CARGO_TARGET_DIR, docs/CI-MAC.md).
+          scripts/remote-mac-app "${CARGO_TARGET_DIR:-target}/release/remote-navision" \
+              "$v+$(git rev-parse --short=8 HEAD)" "$RUNNER_TEMP/mac"
+      # The publisher's audit on the app before it is kept: a dmg that names
+      # this machine never reaches a release (publish-public reads it again).
+      - name: Nothing personal in the app (scripts/check-public)
+        run: python3 scripts/check-public "$RUNNER_TEMP/mac/Remote Navision.app"
+      # On the Mac the dmg stays on the Mac (~/novaos-ci/dmg, the last ten
+      # runs): GitHub's artifact storage is paid and was full (2026-11-12).
+      # The release job below takes it there.
+      - name: Keep the dmg on the Mac
+        id: keep
+        if: runner.environment != 'github-hosted'
+        run: |
+          set -eu
+          d="$NOVA_MAC_RUNNER/dmg/$GITHUB_RUN_ID"
+          mkdir -p "$d"
+          cp "$RUNNER_TEMP"/mac/*.dmg "$d/"
+          ls -1dt "$NOVA_MAC_RUNNER"/dmg/*/ | tail -n +11 | while read -r old; do rm -rf "$old"; done
+          echo "kept=true" >>"$GITHUB_OUTPUT"
+          echo "dmg на Mac: \`$(ls "$d"/*.dmg)\`" >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: steps.keep.outputs.kept != 'true'
+        with:
+          name: remote-navision-dmg
+          path: ${{ runner.temp }}/mac/*.dmg
+          retention-days: 3
+
+  # The dmg anyone installs from: `remote-navision-latest` holds the newest
+  # main whose client built and passed its tests. A pre-release, so NovaOS's
+  # own (latest-main, headless.yml) stays the repository's latest. On the Mac
+  # too, which has the dmg; a job of its own, so that a pull request's build
+  # never holds a token that may write releases.
+  release:
+    name: release (Mac app)
+    needs: [macos, app]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ${{ fromJSON(vars.MAC_RUNS_ON || '["self-hosted","macOS","novaos-mac"]') }}
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: release-remote-navision
+      cancel-in-progress: false
+    steps:
+      # The job's temp folder, emptied after every job: on our own runner
+      # the workspace stays, and an older run's dmg would be a second one.
+      - name: Take the dmg
+        id: take
+        run: |
+          kept="${NOVA_MAC_RUNNER:-/nonexistent}/dmg/$GITHUB_RUN_ID"
+          if ls "$kept"/*.dmg >/dev/null 2>&1; then
+            mkdir -p "$RUNNER_TEMP/dmg"
+            cp "$kept"/*.dmg "$RUNNER_TEMP/dmg/"
+            echo "found=true" >>"$GITHUB_OUTPUT"
+          fi
+      - if: steps.take.outputs.found != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: remote-navision-dmg
+          path: ${{ runner.temp }}/dmg
+      - name: Publish remote-navision-latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          tag=remote-navision-latest
+          # A newer main may have published already: an older one leaves it be.
+          if gh release view "$tag" --json targetCommitish -q .targetCommitish >current 2>/dev/null; then
+            now=$(cat current)
+            # The night's run of a main published already: nothing new.
+            if [ "$now" = "$GITHUB_SHA" ]; then
+              echo "$tag is already $now"
+              exit 0
+            fi
+            if [ -n "$now" ] && gh api "repos/$GH_REPO/compare/$GITHUB_SHA...$now" -q .status | grep -qx ahead; then
+              echo "$tag is already $now, newer than $GITHUB_SHA"
+              exit 0
+            fi
+          fi
+          # One name for every build, so README and the site link to it for good:
+          # releases/download/remote-navision-latest/RemoteNavision.dmg. Its version is in the notes.
+          built=$(basename dmg/*.dmg .dmg)
+          mkdir -p out && cp dmg/*.dmg out/RemoteNavision.dmg
+          notes="Remote Navision for macOS (Apple Silicon), $built, main $(echo "$GITHUB_SHA" | cut -c1-8), built $(date -u +%Y-%m-%d).
+          Open the dmg and drag Remote Navision into Applications. The app is signed ad hoc, not notarized:
+          before the first start run xattr -dr com.apple.quarantine '/Applications/Remote Navision.app' (on macOS 15 a right click → Open no longer lets it start).
+          The server needs NovaOS with nova-remote (docs/REMOTE.md)."
+          gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$tag" -f sha="$GITHUB_SHA" -F force=true >/dev/null 2>&1 \
+            || gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # One dmg in the release: older builds carried their version in the name.
+            for old in $(gh release view "$tag" --json assets -q '.assets[].name'); do
+              gh release delete-asset "$tag" "$old" -y
+            done
+            gh release edit "$tag" --title "Remote Navision (main)" --notes "$notes" --target "$GITHUB_SHA" --prerelease
+            gh release upload "$tag" out/RemoteNavision.dmg --clobber
+          else
+            gh release create "$tag" out/RemoteNavision.dmg --title "Remote Navision (main)" --notes "$notes" --target "$GITHUB_SHA" --prerelease --latest=false
+          fi

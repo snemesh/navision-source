@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""The bright widgets of «Мониторинг» on the desktop (`nova-monitor --widgets`,
+docs/MONITOR.md, «Яркие виджеты»).
+
+On a headless NovaOS of its own (1920×1080, dark) with all eleven saved in
+monitor-widgets.json, as on the mockup's board «Новые виджеты»:
+- they all show (a snapshot: OUT_DIR/bright.png) and the process lives;
+- the gallery lists them in two columns (OUT_DIR/gallery.png);
+- «Ядра»'s menu (right click) closes with a click on the bare desktop
+  and opens nothing; its W makes them four cells wide, somewhere free
+  near where they were;
+- under a window that covers them the process does nothing at all, the
+  ones that turn by themselves (fan, liquid, a working agent's orb)
+  included: no frame callbacks, no frames, no reads.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-monitor-app
+    scripts/check-bright-widgets [OUT_DIR]
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1); never touches the
+desktop on the monitor.
+"""
+
+import json
+import os
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, UI_WAIT, Checks, Desk, need, proc_cpu_ticks, wait_for  # noqa: E402
+
+APP = os.path.join(RELEASE, "nova-monitor")
+SIZE = (1920, 1080)
+SETTINGS = {"theme": "dark", "dust": False, "motion": False}
+# The grid (cells.rs): nine cells of 180 and gaps of 16 centred across
+# 1920 (from 86), from TOP 72 down.
+X = lambda col: 86 + col * 196  # noqa: E731
+Y = lambda row: 72 + row * 196  # noqa: E731
+SAVED = {
+    "widgets": [
+        {"kind": "pulse", "size": "L", "x": X(0), "y": Y(0)},
+        {"kind": "cores", "size": "M", "x": X(2), "y": Y(0)},
+        {"kind": "gauge", "size": "S", "x": X(4), "y": Y(0)},
+        {"kind": "liquid", "size": "S", "x": X(5), "y": Y(0)},
+        {"kind": "agents", "size": "L", "x": X(6), "y": Y(0)},
+        {"kind": "wave", "size": "M", "x": X(2), "y": Y(1)},
+        {"kind": "fans", "size": "S", "x": X(4), "y": Y(1)},
+        {"kind": "clock", "size": "S", "x": X(5), "y": Y(1)},
+        {"kind": "week", "size": "W", "x": X(0), "y": Y(2)},
+        {"kind": "rings", "size": "M", "x": X(4), "y": Y(2)},
+        {"kind": "memmap", "size": "M", "x": X(6), "y": Y(2)},
+    ]
+}
+# «Готово» at the gallery's top right (panels.rs).
+DONE = (1830, 105)
+# Inside «Пульс системы»'s rings: drawn once the widgets are.
+PULSE = (X(0) + 188, Y(0) + 150)
+# «Ядра»'s menu (panels.rs): 196 wide, 12 right of the widget; its sizes
+# M L W in a row 12 in, 34 high; W the third of three.
+CORES = (X(2), Y(0), 376, 180)
+MENU = (CORES[0] + CORES[2] + 12 + 98, CORES[1] + 70)
+W_SIZE = (CORES[0] + CORES[2] + 24 + int(172 * 5 / 6), CORES[1] + 12 + 17)
+BARE_DESK = (1750, 800)
+# Bare wallpaper, off every widget: it must not go when the menu opens.
+WALLPAPER = [BARE_DESK, (1750, 300), (300, 860)]
+# How long the process is watched, s, and how long it gets to go quiet
+# under the window.
+WATCH = 6.0
+SETTLE = 5.0
+# Ticks (10 ms) of a process that does nothing: a stray event's.
+IDLE_TICKS = 1
+
+
+def ticks(pid, secs):
+    first = proc_cpu_ticks(pid)
+    time.sleep(secs)
+    return proc_cpu_ticks(pid) - first
+
+
+def differs(a, b):
+    return sum(abs(x - y) for x, y in zip(a, b)) > 30
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="bright-widgets-")
+    need(APP, "nova-monitor")
+    checks = Checks()
+    with Desk("brw", out, size=SIZE, settings=dict(SETTINGS)) as d:
+        os.makedirs(os.path.join(d.config, "nova"), exist_ok=True)
+        with open(os.path.join(d.config, "nova", "monitor-widgets.json"), "w") as f:
+            json.dump(SAVED, f)
+        d.settle()
+        before = d.shot("before")
+        widgets = d.spawn([APP, "--widgets"], log="widgets.log")
+        pulse = lambda png: png.rgba(*PULSE)[:3] if png else (0, 0, 0)  # noqa: E731
+        shown = wait_for(lambda: differs(pulse(d.shot("bright")), pulse(before)) or None, limit=UI_WAIT)
+        checks.check(shown is not None, "the eleven show on the desktop")
+        # Two readings: rates, the wave and the bars have something to draw.
+        time.sleep(3)
+        d.settle()
+        d.shot("bright")
+        shown_ticks = ticks(widgets.pid, WATCH)
+        checks.check(widgets.poll() is None, "and the process lives (%d ticks in %.0f s shown)" % (shown_ticks, WATCH))
+
+        gallery = d.spawn([APP, "--widgets", "--gallery"], log="gallery.log")
+        time.sleep(2)
+        d.settle()
+        d.shot("gallery")
+        checks.check(wait_for(lambda: gallery.poll() is not None or None, limit=UI_WAIT) is not None, "the gallery opens in the running one")
+        d.click(*DONE)
+        time.sleep(1)
+
+        cores_at = (CORES[0] + 100, CORES[1] + 100)
+        plain = d.shot("menu-before")
+        d.ctl("pointer", *cores_at, "--right-click")
+        time.sleep(1)
+        d.settle()
+        opened = d.shot("menu")
+        px = lambda png: png.rgba(*MENU)[:3] if png else (0, 0, 0)  # noqa: E731
+        checks.check(differs(px(opened), px(plain)), "a right click opens «Ядра»'s menu")
+        # The menu takes the pointer all over the desk, but the wallpaper stays drawn under it.
+        desk = lambda png: [png.rgba(*p)[:3] if png else (0, 0, 0) for p in WALLPAPER]  # noqa: E731
+        kept = all(not differs(a, b) for a, b in zip(desk(opened), desk(plain)))
+        checks.check(kept, "and the wallpaper stays under it (%s, was %s)" % (desk(opened), desk(plain)))
+        d.click(*BARE_DESK)
+        time.sleep(1)
+        d.settle()
+        closed = d.shot("menu-closed")
+        checks.check(not differs(px(closed), px(plain)), "a click on the bare desktop closes it")
+        checks.check(d.window(lambda w: w.get("app_id") == "nova-monitor") is None, "and opens nothing")
+        d.ctl("pointer", *cores_at, "--right-click")
+        time.sleep(1)
+        d.click(*W_SIZE)
+
+        def cores():
+            try:
+                with open(os.path.join(d.config, "nova", "monitor-widgets.json")) as f:
+                    return next(w for w in json.load(f)["widgets"] if w["kind"] == "cores")
+            except (OSError, ValueError, StopIteration):
+                return None
+        wide = wait_for(lambda: (cores() or {}).get("size") == "W" or None, limit=UI_WAIT)
+        c = cores() or {}
+        checks.check(wide is not None, "its W makes them four cells wide (at %s, %s)" % (c.get("x"), c.get("y")))
+        checks.check(c.get("x", 9999) < SIZE[0] / 2, "near where they were, not at the far end")
+        time.sleep(1)
+        d.settle()
+        d.shot("resized")
+
+        # A menu left open when a window comes over them: it closes, or the
+        # widgets would take the whole desk and never count as covered.
+        cx, cy = int(c.get("x", CORES[0])), int(c.get("y", CORES[1]))
+        menu_at = (cx + 768 + 12 + 98, cy + 70)
+        bare = d.shot("menu-left-before")
+        d.ctl("pointer", cx + 100, cy + 100, "--right-click")
+        time.sleep(1)
+        d.settle()
+        left = d.shot("menu-left-open")
+        at = lambda png: png.rgba(*menu_at)[:3] if png else (0, 0, 0)  # noqa: E731
+        checks.check(differs(at(left), at(bare)), "the W one's menu opens too")
+        monitor = d.spawn([APP], log="monitor.log")
+        checks.check(d.wait_window(lambda w: w.get("app_id") == "nova-monitor") is not None, "«Мониторинг» opens over them")
+        time.sleep(SETTLE)
+        d.settle()
+        d.shot("covered")
+        under = ticks(widgets.pid, WATCH)
+        checks.check(under <= IDLE_TICKS, "covered by a window (their menu was open), they do nothing (%d ticks in %.0f s)" % (under, WATCH))
+        checks.check(widgets.poll() is None, "and keep running")
+        monitor.terminate()
+        monitor.wait(timeout=10)
+        time.sleep(1)
+        d.settle()
+        after = d.shot("menu-after-window")
+        checks.check(not differs(at(after), at(bare)), "the window took the menu with it: closed once it is gone")
+
+        # NovaOS restarts (a supervisor's mark by the socket, as in a
+        # session): the widgets end with it, so the new compositor starts
+        # them from the release it runs, not the old one kept waiting.
+        open(os.path.join(d.runtime, d.socket + ".alive"), "w").close()
+        d.comp.terminate()
+        d.comp.wait(timeout=10)
+        ended = wait_for(lambda: widgets.poll() is not None or None, limit=UI_WAIT)
+        checks.check(ended is not None, "a restart of NovaOS ends them (the new one starts them again)")
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

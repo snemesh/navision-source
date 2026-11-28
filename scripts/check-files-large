@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check «Файлы» (nova-files) on huge folders: 100 000 entries, and with
+`--million` (or NOVA_CHECK_MILLION=1) 1 000 000 too, made by
+`scripts/gen-big-tree` on the SSD scratch (kept between runs: the
+generator's stamp makes a second run instant).
+
+For each folder, on a headless NovaOS of its own, in list view:
+
+- time until the window shows entries (first rows on the accessibility
+  tree, read with nova-mcp's ui_tree — the rows on screen are the rows
+  drawn; the time includes one ui_tree round trip), and until the whole
+  folder is read and sorted (it comes in pieces; then the first folder by
+  name heads the list);
+- sort by size, date and name with the list's column headers (clicked
+  with the hands at their a11y bounds): time until the rows change, and
+  the rows on screen are in that order (sizes, mtimes, the index every
+  generated name starts with; folders may come first, so each kind is
+  checked apart);
+- type-to-filter: ⌘F and «needle» leave the one entry with it; the query
+  erased brings the rest back;
+- scroll to the end with the wheel (flicked again while the rows move):
+  the last entry (by name) shows;
+- the window stays responsive (nova-ctl settle answers, Files lives) and
+  the RSS of nova-files (VmRSS) after load and at the end.
+
+Every measurement is a `METRIC name=value unit` line for the orchestrator
+(`files_first_frame_100k_ms`, `files_rss_loaded_100k_kb`, …). Pass: entries
+show within UI_WAIT, each step's rows within UI_WAIT, Files answers.
+
+Runs in a session bus of its own (dbus-run-session), as check-own-a11y, so
+the accessibility it turns on never reaches the user's session.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-files-app -p nova-mcp --bins
+    scripts/check-files-large [OUT_DIR] [--million]
+
+Binaries from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP, NOVA_CTL,
+NOVA_FILES and NOVA_MCP name them. Needs a GPU render node, dbus-run-session
+and at-spi2-core.
+"""
+
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import (RELEASE, UI_WAIT, Checks, Desk, Mcp, a11y_items, metric, need,  # noqa: E402
+                           own_session_bus, proc_rss_kb, wait_for)
+
+FILES = os.environ.get("NOVA_FILES") or os.path.join(RELEASE, "nova-files")
+MCP = os.environ.get("NOVA_MCP") or os.path.join(RELEASE, "nova-mcp")
+GEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gen-big-tree")
+ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
+OUT = ARGS[0] if ARGS else tempfile.mkdtemp(prefix="check-files-large-")
+MILLION = "--million" in sys.argv or os.environ.get("NOVA_CHECK_MILLION") == "1"
+ENTRY = re.compile(r"^(\d{7})-")
+# Wheel notches of one flick. One huge flick does not reach the end of a
+# million rows (it stopped near row 180 000), so the wheel is turned again
+# while the rows still move; this many notches keep the pixel amount far
+# from any integer limit on the way.
+SCROLL_NOTCHES = 100_000
+# The generator puts a folder at every tenth index from the third (gen-big-tree's DIR_EVERY, DIR_AT).
+DIR_EVERY, DIR_AT = 10, 3
+
+c = Checks()
+
+
+def tag(n):
+    return "%dk" % (n // 1000) if n < 1_000_000 else "%dm" % (n // 1_000_000)
+
+
+def generate(n):
+    """The folder of `n` entries; the generator's own time, however long
+    (it writes while it lives; nothing to cut short)."""
+    r = subprocess.run([GEN, "--entries", str(n)], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit("gen-big-tree failed: " + r.stderr)
+    return r.stdout.strip().splitlines()[-1]
+
+
+class Rows:
+    """The entries Files shows, from the accessibility tree."""
+
+    def __init__(self, d, mcp, wid):
+        self.d, self.mcp, self.wid = d, mcp, wid
+
+    def items(self):
+        tree = self.mcp.call("ui_tree", window_id=self.wid) or ""
+        return a11y_items(tree), a11y_items(tree, "button")
+
+    def names(self):
+        rows = [(b[1] if b else 0, n) for n, b in self.items()[0] if ENTRY.match(n)]
+        return [n for _, n in sorted(rows)]
+
+    def wait(self, cond, limit=UI_WAIT):
+        """The rows once `cond(rows)` holds, and how long it took (ms)."""
+        t0 = time.time()
+        got = wait_for(lambda: (lambda r: r if r and cond(r) else None)(self.names()), limit, self.d.alive)
+        return got, int((time.time() - t0) * 1000)
+
+
+def monotonic(values):
+    return all(a <= b for a, b in zip(values, values[1:])) or all(a >= b for a, b in zip(values, values[1:]))
+
+
+def index(name):
+    return int(ENTRY.match(name).group(1))
+
+
+def ordered(folder, names, key):
+    """`names` in `key`'s order (either way), folders and files apart.
+    A row's name is matched to its file by the index it starts with: the
+    accessible name is the drawn one, where two spaces show as one."""
+    with os.scandir(folder) as it:
+        real = {index(e.name): e.name for e in it if ENTRY.match(e.name)}
+    is_dir = lambda n: index(n) % DIR_EVERY == DIR_AT
+    for kind in (True, False):
+        vals = [key(os.path.join(folder, real[index(n)]), n) for n in names if is_dir(n) == kind]
+        if not monotonic(vals):
+            return False
+    return True
+
+
+def one(n):
+    t = tag(n)
+    folder = generate(n)
+    print("%s entries in %s" % (t, folder))
+    out = os.path.join(OUT, t)
+    with Desk("fl" + t, out) as d:
+        t0 = time.time()
+        p = d.spawn([FILES, "--view", "list", "--folder", folder], log="nova-files.log")
+        w = d.wait_window(lambda w: w.get("app_id") == "nova-files", alive=lambda: d.alive() and p.poll() is None)
+        if not c.check(w is not None, "the Files window opens"):
+            return
+        mcp = Mcp(d, MCP)
+        try:
+            rows = Rows(d, mcp, w["id"])
+            first, _ = rows.wait(lambda r: True)
+            ms = int((time.time() - t0) * 1000)
+            metric("files_first_frame_%s_ms" % t, ms, "ms")
+            c.check(first is not None, "entries show within UI_WAIT (%d ms): %s…" % (ms, (first or [""])[0]))
+            d.shot("1-loaded")
+            if not first:
+                return
+            # The whole folder read and sorted (it comes in pieces): the
+            # first folder by name, 0000003, heads the list.
+            done, _ = rows.wait(lambda r: r[0].startswith("%07d-" % DIR_AT))
+            ms = int((time.time() - t0) * 1000)
+            metric("files_loaded_%s_ms" % t, ms, "ms")
+            c.check(done is not None, "the whole folder is read and sorted within UI_WAIT (%d ms)" % ms)
+            metric("files_rss_loaded_%s_kb" % t, proc_rss_kb(p.pid), "kB")
+            stat = {"size": lambda path, n: os.stat(path).st_size, "date": lambda path, n: os.stat(path).st_mtime,
+                    "name": lambda path, n: index(n)}
+            # The rows once the folder is read and sorted: the first frame
+            # may show a part of it, and a sort that changes nothing on
+            # screen would then look like one that did.
+            before = done
+            for by, header in (("size", "Размер"), ("date", "Дата изменения"), ("name", "Имя")):
+                buttons = rows.items()[1]
+                b = next((bb for name, bb in buttons if name == header and bb), None)
+                if not c.check(b is not None, "the list has the column header «%s»" % header):
+                    continue
+                d.click(b[0] + b[2] / 2, b[1] + b[3] / 2)
+                if by == "size" and ordered(folder, before, stat[by]):
+                    # The rows on screen are folders of 0 B, first and by
+                    # name: sorted by size they stay as they are, so the new
+                    # order cannot be seen changing, only checked. (By date
+                    # and by name the rows do move: `ordered` takes either
+                    # direction, so it cannot tell those apart.)
+                    got, ms = rows.wait(lambda r: ordered(folder, r, stat[by]))
+                    print("  note  sorted by %s: the rows on screen were already in that order" % by)
+                else:
+                    got, ms = rows.wait(lambda r: r != before)
+                    metric("files_sort_%s_%s_ms" % (by, t), ms, "ms")
+                d.shot("2-sort-" + by)
+                c.check(got is not None and ordered(folder, got, stat[by]), "sorted by %s in %d ms: %s…" % (by, ms, (got or [""])[:2]))
+                before = got or before
+            d.keys("ctrl+f")
+            d.type("needle")
+            got, ms = rows.wait(lambda r: all("needle" in x for x in r))
+            metric("files_filter_%s_ms" % t, ms, "ms")
+            d.shot("3-filter")
+            c.check(got is not None and len(got) == 1, "⌘F «needle» leaves its one entry in %d ms: %s" % (ms, got))
+            # Esc leaves the field but keeps the query: the text goes first.
+            d.keys("ctrl+a")
+            d.keys("backspace")
+            got, ms = rows.wait(lambda r: len(r) > 1)
+            c.check(got is not None, "the query cleared brings the rest back (%d ms)" % ms)
+            d.keys("escape")
+            # The last entry by name: the last folder and the last file
+            # (whichever comes last, folders first or mixed).
+            last = {i for i in range(n - 1, max(-1, n - 1 - DIR_EVERY), -1)}
+            item = next(((nm, bb) for nm, bb in rows.items()[0] if ENTRY.match(nm) and bb), None)
+            if c.check(item is not None, "a row to scroll over"):
+                bb = item[1]
+                t1, flicks, seen, got = time.time(), 0, rows.names(), None
+                at = lambda r: any(index(x) in last for x in r)
+                # Turned again while the rows move: a list stuck short of
+                # the end ends the loop, not a count or a clock. (Moving,
+                # not growing: past the folders the indices start again.)
+                while got is None:
+                    d.gesture({"kind": "scroll", "at": {"x": bb[0] + bb[2] / 2, "y": bb[1] + bb[3] / 2}, "dy": SCROLL_NOTCHES})
+                    flicks += 1
+                    now, _ = rows.wait(lambda r: at(r) or r != seen)
+                    if not now:
+                        break
+                    got, seen = (now if at(now) else None), now
+                ms = int((time.time() - t1) * 1000)
+                metric("files_scroll_end_%s_flicks" % t, flicks, "flicks")
+                metric("files_scroll_end_%s_ms" % t, ms, "ms")
+                d.shot("4-end")
+                c.check(got is not None, "the wheel reaches the end: %s (%d ms)" % ((got or [""])[-1:], ms))
+            t1 = time.time()
+            settled = d.ctl("settle").returncode == 0
+            metric("files_settle_%s_ms" % t, int((time.time() - t1) * 1000), "ms")
+            c.check(settled and p.poll() is None, "Files is alive and the desk settles")
+            metric("files_rss_end_%s_kb" % t, proc_rss_kb(p.pid) if p.poll() is None else 0, "kB")
+        finally:
+            mcp.close()
+
+
+def main():
+    own_session_bus()
+    need(FILES, "nova-files")
+    need(MCP, "nova-mcp")
+    os.makedirs(OUT, exist_ok=True)
+    for n in [100_000] + ([1_000_000] if MILLION else []):
+        one(n)
+    c.finish(OUT)
+
+
+if __name__ == "__main__":
+    main()

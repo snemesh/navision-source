@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check NovaOS's installer for other machines (docs/INSTALL.md) without
+root, a build or a network:
+
+- scripts/machine-detect reads a machine from a folder standing for /:
+  Ubuntu Server with an AMD card and no display manager, Ubuntu Desktop with
+  GDM, NetworkManager and an NVIDIA card without modeset, a machine without
+  a GPU; install-system detect tells them in words;
+- scripts/install-gpu --dry-run (#1630) on made-up machines: NVIDIA on nouveau
+  gets the driver, modeset, its Wayland EGL; an old driver the newer one
+  Ubuntu offers; missing sleep units and video memory kept over sleep;
+  nomodeset out of GRUB; Mesa on AMD; a machine in order — nothing;
+- scripts/install-base --archive (in --dry-run) installs a release packed as
+  scripts/pack-release packs it: `current`, the programs, RELEASE with where
+  it came from, `packages`, `licenses/`; and refuses an archive whose programs do not
+  match SHA256SUMS, with a program SHA256SUMS does not name, with a link,
+  with a path outside a release, or whose RELEASE names another commit;
+- the commands a person types (nova-ctl, #1324) are links in the bin folder
+  through `current`, none to a program the release lacks, and
+  `install-base unlink` (install-system remove) takes away only its own;
+- install-system remove on a machine with the phone's authority takes its
+  service away with the state it deletes (#2504), and calls no installer of
+  a part that is not installed;
+- session/novaos.desktop starts the `novaos` install-base installs, without
+  XDG_CURRENT_DESKTOP (nova-session refuses to start where it says NovaOS).
+
+    scripts/check-install
+"""
+
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(ROOT, "scripts")
+SHA = "0123456789abcdef0123456789abcdef01234567"
+failures = []
+
+
+def check(ok, what):
+    print(("ok    " if ok else "FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def write(path, text, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, mode)
+
+
+def link(target, path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.symlink(target, path)
+
+
+def detect(root):
+    out = subprocess.run([os.path.join(SCRIPTS, "machine-detect")], env=dict(os.environ, NOVA_DETECT_ROOT=root, NOVA_DETECT_ARCH="x86_64"),
+                         capture_output=True, text=True, check=True).stdout
+    facts = {}
+    for line in out.splitlines():
+        key, _, value = line.partition("=")
+        facts.setdefault(key, []).append(value)
+    return {k: v if k == "gpu" else v[0] for k, v in facts.items()}
+
+
+def card(root, n, vendor, driver, connected):
+    dev = os.path.join(root, f"sys/devices/pci0000:00/0000:0{n}:00.0")
+    write(os.path.join(dev, "vendor"), vendor + "\n")
+    os.makedirs(os.path.join(root, "sys/bus/pci/drivers", driver), exist_ok=True)
+    link(os.path.join(root, "sys/bus/pci/drivers", driver), os.path.join(dev, "driver"))
+    link(dev, os.path.join(root, f"sys/class/drm/card{n}/device"))
+    write(os.path.join(root, f"sys/class/drm/card{n}-DP-1/status"), ("connected" if connected else "disconnected") + "\n")
+
+
+def os_release(root, version):
+    write(os.path.join(root, "etc/os-release"), f'NAME="Ubuntu"\nID=ubuntu\nVERSION_ID="{version}"\n')
+    os.makedirs(os.path.join(root, "run/systemd/system"), exist_ok=True)
+
+
+def machines(tmp):
+    # Ubuntu Server: AMD, text login, networkd with Wi‑Fi, sound, RAPL, a SATA disk.
+    server = os.path.join(tmp, "server")
+    os_release(server, "26.04")
+    card(server, 1, "0x1002", "amdgpu", True)
+    link("/lib/systemd/system/systemd-networkd.service", os.path.join(server, "etc/systemd/system/multi-user.target.wants/systemd-networkd.service"))
+    os.makedirs(os.path.join(server, "sys/class/net/wlp3s0/wireless"))
+    write(os.path.join(server, "proc/asound/cards"), " 0 [Generic        ]: HDA-Intel - HD-Audio Generic\n")
+    write(os.path.join(server, "sys/class/powercap/intel-rapl:0/energy_uj"), "1\n")
+    write(os.path.join(server, "sys/block/sda/device/vendor"), "ATA     \n")
+    f = detect(server)
+    check(f["os"] == "ubuntu" and f["version"] == "26.04" and f["systemd"] == "yes", f"server: Ubuntu 26.04 with systemd ({f['os']} {f['version']})")
+    check(f["gpu"] == ["amd"] and f["gpu_driver"] == "amdgpu" and f["nvidia_modeset"] == "-", f"server: AMD on amdgpu ({f['gpu']} {f['gpu_driver']})")
+    check(f["dm"] == "none" and f["network"] == "networkd", f"server: no display manager, networkd ({f['dm']}, {f['network']})")
+    check((f["wifi"], f["audio"], f["rapl"], f["sata"], f["bluetooth"]) == ("yes", "yes", "yes", "yes", "no"), "server: Wi‑Fi, sound, RAPL, SATA, no Bluetooth")
+
+    # Ubuntu Desktop: Intel on board without a monitor, NVIDIA with one, GDM, NetworkManager.
+    desk = os.path.join(tmp, "desk")
+    os_release(desk, "26.04")
+    card(desk, 1, "0x8086", "i915", False)
+    card(desk, 2, "0x10de", "nvidia", True)
+    write(os.path.join(desk, "sys/module/nvidia_drm/parameters/modeset"), "N\n")
+    link("/lib/systemd/system/gdm3.service", os.path.join(desk, "etc/systemd/system/display-manager.service"))
+    link("/lib/systemd/system/NetworkManager.service", os.path.join(desk, "etc/systemd/system/multi-user.target.wants/NetworkManager.service"))
+    os.makedirs(os.path.join(desk, "sys/class/bluetooth/hci0"))
+    f = detect(desk)
+    check(f["gpu"] == ["nvidia", "intel"] and f["gpu_driver"] == "nvidia", f"desktop: the card with the monitor first ({f['gpu']} {f['gpu_driver']})")
+    check(f["nvidia_modeset"] == "N" and f["nvidia_gbm"] == "no", f"desktop: nvidia-drm without modeset, no GBM ({f['nvidia_modeset']}, {f['nvidia_gbm']})")
+    check(f["dm"] == "gdm" and f["network"] == "networkmanager" and f["bluetooth"] == "yes", f"desktop: GDM, NetworkManager, Bluetooth ({f['dm']}, {f['network']})")
+    out = subprocess.run([os.path.join(SCRIPTS, "install-system"), "detect"], env=dict(os.environ, NOVA_DETECT_ROOT=desk),
+                         capture_output=True, text=True)
+    check(out.returncode == 0 and "nvidia" in out.stdout and "gdm" in out.stdout, "install-system detect tells the desktop in words, without root")
+
+    # A container: no GPU, older Ubuntu.
+    bare = os.path.join(tmp, "bare")
+    os_release(bare, "24.04")
+    f = detect(bare)
+    check(f["gpu"] == ["none"] and f["gpu_driver"] == "none" and f["version"] == "24.04", "bare: no GPU, Ubuntu 24.04")
+
+
+def dpkg(root, *packages):
+    write(os.path.join(root, "var/lib/dpkg/status"), "".join(f"Package: {p}\nStatus: install ok installed\nVersion: 1\n\n" for p in packages))
+
+
+def gpu(root, ubuntu_drivers):
+    """install-gpu --dry-run on `root`: its output and code."""
+    env = dict(os.environ, NOVA_DETECT_ROOT=root, NOVA_DETECT_ARCH="x86_64", NOVA_DETECT_KERNEL="7.0.0-43-generic", NOVA_UBUNTU_DRIVERS=ubuntu_drivers)
+    r = subprocess.run([os.path.join(SCRIPTS, "install-gpu"), "--dry-run"], env=env, capture_output=True, text=True)
+    return r.stdout + r.stderr, r.returncode
+
+
+def nvidia_ok(root, version="580.95.05"):
+    """A working NVIDIA driver as Ubuntu 26.04's packages leave it."""
+    os_release(root, "26.04")
+    card(root, 1, "0x10de", "nvidia", True)
+    write(os.path.join(root, "sys/module/nvidia_drm/parameters/modeset"), "Y\n")
+    write(os.path.join(root, "proc/driver/nvidia/version"), f"NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  {version}  Release Build\n")
+    write(os.path.join(root, "proc/driver/nvidia/params"), "ModifyDeviceFiles: 1\nPreserveVideoMemoryAllocations: 1\n")
+    write(os.path.join(root, "usr/share/egl/egl_external_platform.d/10_nvidia_wayland.json"), "{}\n")
+    write(os.path.join(root, "lib/systemd/system/nvidia-suspend.service"), "[Unit]\n")
+    for unit, by in (("nvidia-suspend", "systemd-suspend"), ("nvidia-resume", "systemd-suspend"), ("nvidia-hibernate", "systemd-hibernate")):
+        link(f"/lib/systemd/system/{unit}.service", os.path.join(root, f"etc/systemd/system/{by}.service.wants/{unit}.service"))
+    major = version.split(".")[0]
+    dpkg(root, f"nvidia-driver-{major}", "ubuntu-drivers-common")
+
+
+def gpus(tmp):
+    """install-gpu, the graphics card's step of the installer and of «Починить» (#1630)."""
+    ud = os.path.join(tmp, "ubuntu-drivers")
+    write(ud, "#!/bin/sh\n[ \"$1\" = list ] && printf 'nvidia-driver-535, (kernel modules)\\nnvidia-driver-580-server\\nnvidia-driver-580, (kernel modules)\\n'\n", 0o755)
+
+    fine = os.path.join(tmp, "gpu-fine")
+    nvidia_ok(fine)
+    f = detect(fine)
+    check((f["nvidia_version"], f["nvidia_egl_wayland"], f["nvidia_suspend"], f["nomodeset"]) == ("580.95.05", "yes", "yes", "no"),
+          f"machine-detect: NVIDIA 580 with EGL for Wayland and sleep ({f['nvidia_version']}, {f['nvidia_egl_wayland']}, {f['nvidia_suspend']})")
+    out, code = gpu(fine, ud)
+    ok = code == 0 and "would" not in out and out.strip().endswith("reboot=no")
+    check(ok, "install-gpu: a working NVIDIA driver is left as it is" + ("" if ok else ": " + out.strip()))
+
+    nouveau = os.path.join(tmp, "gpu-nouveau")
+    os_release(nouveau, "26.04")
+    card(nouveau, 1, "0x10de", "nouveau", True)
+    dpkg(nouveau, "ubuntu-drivers-common")
+    out, code = gpu(nouveau, ud)
+    check(f"would: {ud} install" in out and "nova-nvidia-drm.conf" in out and "libnvidia-egl-wayland1" in out and "reboot=yes" in out,
+          "install-gpu: nouveau gets NVIDIA's driver, modeset and its Wayland EGL")
+    check("nova-nvidia-sleep.conf" in out, "install-gpu: and video memory kept over sleep")
+
+    old = os.path.join(tmp, "gpu-old")
+    nvidia_ok(old, "535.183.01")
+    os.remove(os.path.join(old, "usr/share/egl/egl_external_platform.d/10_nvidia_wayland.json"))
+    os.remove(os.path.join(old, "etc/systemd/system/systemd-hibernate.service.wants/nvidia-hibernate.service"))
+    write(os.path.join(old, "proc/driver/nvidia/params"), "PreserveVideoMemoryAllocations: 0\n")
+    f = detect(old)
+    check((f["nvidia_egl_wayland"], f["nvidia_suspend"]) == ("no", "no"), "machine-detect: no Wayland EGL, sleep not set up")
+    out, code = gpu(old, ud)
+    check(f"would: {ud} install nvidia:580" in out, "install-gpu: 535 is older than 560.35.03, Ubuntu offers 580: updated")
+    check("apt-get install -y -q --no-install-recommends libnvidia-egl-wayland1" in out, "install-gpu: libnvidia-egl-wayland1 installed")
+    check("would: systemctl enable  nvidia-hibernate.service" in out or "systemctl enable nvidia-hibernate.service" in out.replace("  ", " "),
+          "install-gpu: the sleep unit that is off is enabled")
+
+    grub = os.path.join(tmp, "gpu-nomodeset")
+    os_release(grub, "26.04")
+    card(grub, 1, "0x1002", "simpledrm", True)
+    write(os.path.join(grub, "proc/cmdline"), "BOOT_IMAGE=/vmlinuz ro quiet splash nomodeset\n")
+    write(os.path.join(grub, "etc/default/grub"), 'GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX_DEFAULT="quiet splash nomodeset"\n')
+    dpkg(grub, "libgl1-mesa-dri", "libegl-mesa0")
+    f = detect(grub)
+    check(f["nomodeset"] == "yes", "machine-detect: nomodeset on the kernel's line")
+    out, code = gpu(grub, ud)
+    check("nomodeset out of" in out and "would: update-grub" in out and "reboot=yes" in out, "install-gpu: nomodeset out of GRUB")
+    check("--no-install-recommends libgbm1" in out, "install-gpu: Mesa's GBM on AMD")
+    check('"quiet splash nomodeset"' in open(os.path.join(grub, "etc/default/grub")).read(), "install-gpu --dry-run changes nothing")
+    r = subprocess.run([os.path.join(SCRIPTS, "install-gpu")], env=dict(os.environ, NOVA_DETECT_ROOT=grub), capture_output=True, text=True)
+    check(r.returncode == 2, "install-gpu refuses a made-up root without --dry-run")
+
+
+def pack(tmp, name, programs=None, extra=None, sums=None, release=None, symlink=False):
+    """An archive as scripts/pack-release makes it, spoilt as asked."""
+    top = os.path.join(tmp, name, f"novaos-{SHA}")
+    programs = programs or {"nova-comp": "#!/bin/sh\necho comp\n", "nova-hold": "#!/bin/sh\n", "nova-polkit-agent": "#!/bin/sh\n",
+                            "nova-ctl": "#!/bin/sh\necho ctl\n"}
+    for p, text in programs.items():
+        write(os.path.join(top, "target/release", p), text, 0o755)
+    for f in ("scripts/nova-session", "scripts/install-base", "scripts/nova-test-summary"):
+        write(os.path.join(top, f), "#!/bin/sh\n", 0o755)
+    write(os.path.join(top, "session/novaos.desktop"), "[Desktop Entry]\n")
+    write(os.path.join(top, "design/tokens.json"), "{}\n")
+    write(os.path.join(top, "packages"), "# libraries\nlibinput10\n")
+    write(os.path.join(top, "licenses/THIRD-PARTY-LICENSES.txt"), "Third-party software in NovaOS\n")
+    write(os.path.join(top, "RELEASE"), release or f"sha={SHA}\ndate=2026-10-31T00:00:00Z\nbranch=main\nsubject=Test release\nfrom=ci\nevil=1\n")
+    lines = sums if sums is not None else "".join(
+        f"{hashlib.sha256(text.encode()).hexdigest()}  target/release/{p}\n" for p, text in sorted(programs.items()))
+    write(os.path.join(top, "SHA256SUMS"), lines)
+    for path, text in (extra or {}).items():
+        write(os.path.join(top, path), text)
+    if symlink:
+        os.symlink("/etc/shadow", os.path.join(top, "target/release/shadow"))
+    archive = os.path.join(tmp, name + ".tar.gz")
+    with tarfile.open(archive, "w:gz") as t:
+        t.add(top, arcname=f"novaos-{SHA}")
+    return archive
+
+
+def install(dest, archive):
+    return subprocess.run([os.path.join(SCRIPTS, "install-base"), "--dry-run", dest, "--archive", archive], capture_output=True, text=True)
+
+
+def commands(tmp):
+    """nova-ctl on PATH (#1324): a link through `current`, gone with its program and on remove."""
+    dest = os.path.join(tmp, "cmds")
+    bin_dir = os.path.join(dest, "bin")
+    # Left by an older release that had nova-remote, and a file of someone else's.
+    link(os.path.join(dest, "current/target/release/nova-remote"), os.path.join(bin_dir, "nova-remote"))
+    write(os.path.join(bin_dir, "nova-other"), "#!/bin/sh\n", 0o755)
+    r = install(dest, pack(tmp, "cmds"))
+    check(r.returncode == 0, "install with nova-ctl" + ("" if r.returncode == 0 else ": " + r.stderr.strip()))
+    ctl = os.path.join(bin_dir, "nova-ctl")
+    check(os.path.islink(ctl) and os.readlink(ctl) == os.path.join(dest, "current/target/release/nova-ctl"),
+          "nova-ctl is a link in bin through current")
+    out = subprocess.run([ctl], capture_output=True, text=True).stdout if os.path.islink(ctl) else ""
+    check(out.strip() == "ctl", "the nova-ctl link runs the release's program")
+    runner = os.path.join(bin_dir, "nova-test-summary")
+    check(os.path.realpath(runner) == os.path.join(os.path.realpath(dest), "releases", SHA, "scripts/nova-test-summary") and os.access(runner, os.X_OK),
+          "the test summary runs from the installed release")
+    # A previous installer knows only the older names (#2757). The new release can reconcile its commands.
+    os.unlink(runner)
+    entry = [os.path.join(SCRIPTS, "install-base"), "--dry-run", dest]
+    stale = subprocess.run([*entry, "--check-commands"], capture_output=True, text=True)
+    check(stale.returncode == 1 and stale.stdout.strip() == "nova-test-summary" and not os.path.lexists(runner),
+          "checking stale commands names exactly the new missing link and makes no changes")
+    synced = subprocess.run([*entry, "--sync-commands"], capture_output=True, text=True)
+    check(synced.returncode == 0 and subprocess.run([*entry, "--check-commands"]).returncode == 0 and os.access(runner, os.X_OK),
+          "the active release reinstates its command on the first upgrade")
+    check(not os.path.lexists(os.path.join(bin_dir, "nova-remote")), "no link to a command the release lacks")
+    r = subprocess.run([os.path.join(SCRIPTS, "install-base"), "--dry-run", dest, "unlink"], capture_output=True, text=True)
+    check(r.returncode == 0 and not os.path.lexists(ctl) and not os.path.lexists(runner) and not os.path.lexists(os.path.join(bin_dir, "novaos")),
+          "install-base unlink takes the novaos and nova-ctl links away" + ("" if r.returncode == 0 else ": " + r.stderr.strip()))
+    check(os.path.isfile(os.path.join(bin_dir, "nova-other")), "install-base unlink leaves a file that is not its link")
+
+
+def archives(tmp):
+    dest = os.path.join(tmp, "base")
+    r = install(dest, pack(tmp, "good"))
+    current = os.path.join(dest, "current")
+    check(r.returncode == 0, "install-base --archive installs a packed release" + ("" if r.returncode == 0 else ": " + r.stderr.strip()))
+    check(os.path.realpath(current) == os.path.join(os.path.realpath(dest), "releases", SHA), "current points at releases/<sha>")
+    check(os.path.isfile(os.path.join(current, "target/release/nova-comp")) and os.path.isfile(os.path.join(current, "packages")),
+          "the programs and `packages` are there")
+    check(os.path.isfile(os.path.join(current, "licenses/THIRD-PARTY-LICENSES.txt")), "the licences go with the release")
+    release = open(os.path.join(current, "RELEASE")).read() if os.path.exists(current) else ""
+    check("from=good.tar.gz" in release and "subject=Test release" in release and "evil" not in release,
+          "RELEASE: known keys, where it came from")
+    check(os.path.realpath(os.path.join(dest, "bin/novaos")) == os.path.realpath(os.path.join(current, "scripts/nova-session")), "the novaos link")
+
+    bad = {
+        "a program unlike its sum": dict(sums=f"{'0' * 64}  target/release/nova-comp\n"),
+        "a program its sums do not name": dict(extra={"target/release/stray": "x"}),
+        "a link": dict(symlink=True),
+        "a path outside a release": dict(extra={"etc/passwd": "x"}),
+        "RELEASE of another commit": dict(release="sha=ffffffffffffffffffffffffffffffffffffffff\n"),
+        "no compositor": dict(programs={"nova-hold": "#!/bin/sh\n", "nova-polkit-agent": "#!/bin/sh\n"}),
+    }
+    for i, (what, spoil) in enumerate(bad.items()):
+        d = os.path.join(tmp, f"bad{i}")
+        r = install(d, pack(tmp, f"bad{i}", **spoil))
+        check(r.returncode != 0 and not os.path.exists(os.path.join(d, "current")), f"refused: {what}")
+
+
+def desktop_entry():
+    text = open(os.path.join(ROOT, "session/novaos.desktop")).read()
+    link_line = [l for l in open(os.path.join(SCRIPTS, "install-base")) if l.startswith("LINK=")][0]
+    novaos = link_line.split("=", 1)[1].strip()
+    check(f"Exec=env -u XDG_CURRENT_DESKTOP {novaos}" in text and "DesktopNames" not in text.split("[Desktop Entry]")[1],
+          "novaos.desktop starts the installed novaos without XDG_CURRENT_DESKTOP")
+
+
+def packages(tmp):
+    """scripts/deb-installed (#2110) against a real dpkg-query over a made-up dpkg database: a package of two
+    architectures (libgbm1 of amd64 and of i386, as Steam leaves it) is installed, one removed with its
+    configuration left is not; and no other script checks a package's Status itself."""
+    root = os.path.join(tmp, "packages")
+    entry = "Package: {p}\nStatus: {s}\nArchitecture: {a}\nMulti-Arch: same\nVersion: 1\n\n"
+    write(os.path.join(root, "var/lib/dpkg/status"), "".join((
+        entry.format(p="libgbm1", s="install ok installed", a="amd64"),
+        entry.format(p="libgbm1", s="install ok installed", a="i386"),
+        entry.format(p="greetd", s="install ok installed", a="amd64"),
+        entry.format(p="libold1", s="deinstall ok config-files", a="amd64"),
+    )))
+
+    def installed(*names):
+        r = subprocess.run([os.path.join(SCRIPTS, "deb-installed"), "--admindir", os.path.join(root, "var/lib/dpkg"), *names],
+                           capture_output=True, text=True)
+        return r.returncode
+
+    check(installed("libgbm1") == 0, "deb-installed: a package installed for amd64 and i386 is installed (#2110)")
+    check(installed("greetd", "libgbm1") == 0, "deb-installed: every name installed — yes")
+    check(installed("libold1") == 1, "deb-installed: removed with its configuration left — not installed")
+    check(installed("libgbm1", "nosuch") == 1, "deb-installed: a name dpkg does not know — not installed")
+    # One check for all: a script comparing dpkg-query's Status itself is how #2110 came back after #1414's fix.
+    own = []
+    for name in sorted(os.listdir(SCRIPTS)):
+        path = os.path.join(SCRIPTS, name)
+        if name == "deb-installed" or not os.path.isfile(path):
+            continue
+        try:
+            text = open(path).read()
+        except UnicodeDecodeError:
+            continue
+        own += [f"scripts/{name}:{n}" for n, line in enumerate(text.splitlines(), 1) if "dpkg-query" in line and "${" + "Status}" in line]
+    check(not own, "scripts check whether a package is installed only through scripts/deb-installed" + (": " + ", ".join(own) if own else ""))
+
+
+def removal(tmp):
+    """install-system remove (#2504) on a copy whose /usr, /var and /etc are a folder of the check's, every
+    install-* a stand-in that notes its call: the phone's authority, when installed, is taken away too —
+    its key and registry go with /var/lib/novaos, and its service would be left with nothing of its own."""
+    text = open(os.path.join(SCRIPTS, "install-system")).read()
+
+    def machine(name, phone):
+        top = os.path.join(tmp, "remove-" + name)
+        root, calls = os.path.join(top, "root"), os.path.join(top, "calls")
+        moved = re.sub(r'(["= (])/(usr|var|etc)/', lambda m: m.group(1) + root + "/" + m.group(2) + "/", text)
+        write(os.path.join(top, "src/scripts/install-system"), moved, 0o755)
+        for s in ("install-base", "install-root", "install-wifi", "install-bwrap", "install-greeter", "install-keyring", "install-disks",
+                  "install-power", "install-game-mode", "install-mcp", "install-novaos", "install-phone"):
+            write(os.path.join(top, "src/scripts", s), '#!/bin/sh\necho "%s $*" >>%s\n' % (s, calls), 0o755)
+        write(os.path.join(top, "src/scripts/machine-detect"), "#!/bin/sh\nprintf 'os=ubuntu\\nversion=26.04\\narch=x86_64\\n'\n", 0o755)
+        home = os.path.join(top, "home")
+        os.makedirs(home)
+        write(os.path.join(top, "bin/id"), '#!/bin/sh\ncase "$*" in -u) echo 0 ;; "-u me") echo 1000 ;; *) echo "uid=1000(me)" ;; esac\n', 0o755)
+        write(os.path.join(top, "bin/getent"), '#!/bin/sh\necho "me:x:1000:1000::%s:/bin/sh"\n' % home, 0o755)
+        for stub, code in (("pgrep", 1), ("runuser", 1), ("loginctl", 0)):
+            write(os.path.join(top, "bin", stub), "#!/bin/sh\nexit %d\n" % code, 0o755)
+        write(os.path.join(root, "usr/local/libexec/nova-rootd"), "")
+        write(os.path.join(root, "usr/lib/novaos/releases/x/RELEASE"), "")
+        write(os.path.join(root, "var/lib/novaos/install.env"), "user=me\n")
+        if phone:
+            write(os.path.join(root, "usr/local/libexec/nova-phone-authd"), "")
+            write(os.path.join(root, "var/lib/novaos/phone/root.key"), "key")
+        env = dict(os.environ, PATH=os.path.join(top, "bin") + ":" + os.environ["PATH"], SUDO_USER="me")
+        r = subprocess.run([os.path.join(top, "src/scripts/install-system"), "remove"], env=env, capture_output=True, text=True)
+        called = open(calls).read().splitlines() if os.path.exists(calls) else []
+        return r, called, os.path.exists(os.path.join(root, "var/lib/novaos"))
+
+    r, called, state = machine("phone", True)
+    check(r.returncode == 0 and "install-root remove" in called, "install-system remove runs on a made-up machine" + ("" if r.returncode == 0 else ": " + r.stderr[-300:]))
+    check(not state, "remove: /var/lib/novaos is gone, the phone's key and registry with it")
+    check("install-phone remove" in called, "remove: the phone's authority is taken away with its state (#2504): %s" % called)
+    r, called, _ = machine("plain", False)
+    check(r.returncode == 0 and not [c for c in called if c.startswith("install-phone")], "remove: no phone installed — its installer is not called: %s" % called)
+    check("ключ и реестр остались" not in r.stdout, "remove does not say the key stays")
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        machines(tmp)
+        gpus(tmp)
+        packages(tmp)
+        archives(tmp)
+        commands(tmp)
+        removal(tmp)
+    desktop_entry()
+    if failures:
+        print(f"check-install: {len(failures)} failed", file=sys.stderr)
+        sys.exit(1)
+    print("check-install: all passed")
+
+
+if __name__ == "__main__":
+    main()

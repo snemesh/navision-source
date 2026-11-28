@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Nothing of Settings went away: every control the baseline had is still
+somewhere, and every action and model field of nova-settings still is.
+
+On a headless NovaOS of its own (1920×1080, light; `--theme dark` for the
+dark one), with fake voice, system and agent services, both windows of
+settings — Settings and the Помощник's own — are walked through every
+section key, every tab and the known subpages (`scripts/settings_inventory.py`):
+- every page opens and shows controls (a page with none fails);
+- every control of the baseline (role and label from `nova-ctl hits`) is on
+  some page of either window now, or the moves file says where it went or
+  that the user decided it goes (`docs/test-plan/settings-v2-moves.json`);
+  «NovaOS» in a label is read as «Navision» (the user's decision 3);
+- every variant of an action enum and every field of a model struct in
+  `crates/nova-settings/src` of the baseline is in the sources now, or in
+  the moves file;
+- every switch of a page answers: a press turns it over, a second press
+  back (Wi‑Fi and Bluetooth go to the fake system service; «Полный доступ»
+  acts on the machine itself and is never pressed: NO_PRESS).
+
+    cargo build --release --workspace --bins
+    scripts/check-settings-inventory --record DIR [--theme dark]
+        # write DIR/inventory.json, DIR/inventory.md, DIR/source.json and the shots
+    scripts/check-settings-inventory [--against DIR] [--theme dark] [OUT_DIR]
+        # compare (DIR defaults to docs/test-baseline/settings-v2)
+
+--src SRC_DIR reads the data types from another checkout's
+crates/nova-settings/src (the baseline was built from main's, not this one).
+
+The binaries come from $CARGO_TARGET_DIR (else target/), NOVA_COMP and
+NOVA_CTL override them. Needs a GPU render node. Every desktop runs in a
+private XDG_RUNTIME_DIR and config home: the desktop on the monitor is never
+touched. Skips when nova-settings is not built.
+"""
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, ROOT, Checks, Desk, need, wait_for  # noqa: E402
+import settings_inventory as inv  # noqa: E402
+import settings_source  # noqa: E402
+
+BASE = os.path.join(ROOT, "docs", "test-baseline", "settings-v2")
+MOVES = os.path.join(ROOT, "docs", "test-plan", "settings-v2-moves.json")
+VOXD = os.path.join(RELEASE, "nova-voxd")
+# Switches never pressed: they act on the machine, not on the check's own
+# NovaOS. «Полный доступ к системе» runs `nova-sudo` for real (the flag in
+# /etc/novaos and the polkit rule) — pressed here once, 2026-11-15, it
+# turned the build server's full access off (#1645); a copy now refuses it
+# (scripts/check-full-access-copy), so it would not turn over. Everything else a
+# switch sets lives in the desk's own settings.json or goes to the fake
+# nova-sysd.
+NO_PRESS = ("FullAccess(",)
+
+
+# Fake agent CLIs: signed in as nobody real, at once (the real ones answer
+# with the user's own account, at their own pace); anything else they are
+# asked (models) they do not know, so Settings shows its defaults.
+CLAUDE_STATUS = '{"loggedIn":true,"authMethod":"claude.ai","email":"check@example.com","subscriptionType":"max"}'
+FAKES = (("claude", 'if [ "$1 $2" = "auth status" ]; then echo \'%s\'; exit 0; fi\nexit 1\n' % CLAUDE_STATUS),
+         ("codex", 'if [ "$1 $2" = "login status" ]; then echo "Logged in using ChatGPT" >&2; exit 0; fi\nexit 1\n'),
+         ("nova-voxd-fake", 'exec %s --fake "$@"\n' % VOXD),
+         # Аккаунты' rows of Telegram and the Claude window have their buttons
+         # only where tg and claude-desktop are installed: here they always are
+         # (tg not signed in, the window never started), not by the machine (#1898:
+         # the CI VM has neither, and «Настроить» and «Открыть» were missing).
+         ("tg", 'if [ "$1 $2" = "status --json" ]; then echo \'{"session":false}\'; exit 0; fi\nexit 1\n'),
+         ("claude-desktop", "exit 0\n"))
+
+
+def fake_bin(folder):
+    """The fakes of FAKES in `folder`/fake-bin, put first in PATH."""
+    bin_dir = os.path.join(folder, "fake-bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    for name, body in FAKES:
+        path = os.path.join(bin_dir, name)
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n" + body)
+        os.chmod(path, 0o755)
+    return bin_dir
+
+
+def desk(out, theme):
+    """A desk whose agents, voice and system are fakes, and whose HOME is
+    its own: the Помощник's «Агенты» lists the subscriptions under HOME,
+    and the user's own would make the inventory differ by machine."""
+    bin_dir = fake_bin(out)
+    home = os.path.join(out, "home")
+    os.makedirs(home, exist_ok=True)
+    return Desk("si%d" % os.getpid(), out, size=inv.SIZE, settings=dict(inv.LOOK, theme=theme),
+                env={"NOVA_VOXD": os.path.join(bin_dir, "nova-voxd-fake"), "NOVA_SYSD_FAKE": "", "HOME": home,
+                     "PATH": bin_dir + os.pathsep + os.environ.get("PATH", "")})
+
+
+# The Помощник's window tells its places under the Settings' app id, so
+# `nova-ctl hits` sees none of them (#1643): while every page of it shows
+# nothing, that is said, not failed; once one shows controls, all must.
+BLIND_ISSUE = "#1643"
+
+
+def blind(inventory):
+    pages = inventory["windows"].get("assistant", {}).get("pages", {})
+    if pages and all(not e["controls"] for e in pages.values()):
+        print("  known  the Помощник's window shows no controls to nova-ctl hits (%s): its pages are not checked" % BLIND_ISSUE)
+        return True
+    return False
+
+
+def switches_answer(d, checks, inventory):
+    """Every switch of Settings turns over and back."""
+    conn = inv.Conn(d)
+    for key, entry in inventory["windows"]["settings"]["pages"].items():
+        if "/" in key:
+            continue
+        toggles = [c for c in entry["controls"] if c.get("checked") is not None and not any(n in c["action"] for n in NO_PRESS)]
+        if not toggles:
+            continue
+        frame = inv.show(d, conn, "settings", "nova-settings", key)
+        for c in toggles:
+            # Found by what it reads: a switch of the system or of the
+            # Помощник names the state it goes to in its action
+            # (`System(Wifi(false))`), which a press turns over.
+            def state():
+                return next((h for h in inv.hits(d) if inv.inside(h, frame) and h.get("role") == c["role"] and h.get("label") == c["label"]), None)
+            # A switch below the window's edge is wheeled into view first.
+            inv.scroll(d, frame, -inv.SCROLL_STEP * (inv.SCROLL_LOOKS + 1))
+            h = inv.into_view(d, frame, lambda h: h.get("role") == c["role"] and h.get("label") == c["label"])
+            if not h:
+                checks.check(False, "%s: «%s» is there to press" % (key, c["label"]))
+                continue
+            was = h.get("checked")
+            inv.press(d, h)
+            turned = wait_for(lambda: (lambda x: x and x.get("checked") is not was)(state()))
+            inv.press(d, state() or h)
+            back = wait_for(lambda: (lambda x: x and x.get("checked") is was)(state()))
+            checks.check(bool(turned) and bool(back), "%s: «%s» turns over and back (%s)" % (key, c["label"], c["action"]))
+    conn.close()
+
+
+def queries(ui):
+    """Every row title the pages offer their search (`Section::items`)."""
+    return sorted({t for titles in settings_source.items(ui).values() for t in titles})
+
+
+def record(args, checks):
+    dest = os.path.abspath(args.record)
+    os.makedirs(dest, exist_ok=True)
+    # The shots are megabytes: kept out of git (--shots-to), beside the record otherwise.
+    shots = os.path.join(os.path.abspath(args.shots_to) if args.shots_to else dest, "shots-" + args.theme)
+    with desk(shots, args.theme) as d:
+        got = inv.crawl(d, shots, queries=queries(args.ui))
+    got["theme"] = args.theme
+    src = settings_source.read(args.src)
+    pages = sum(len(w["pages"]) for w in got["windows"].values())
+    checks.check(pages > 0, "%d pages walked" % pages)
+    if args.theme == "light":
+        with open(os.path.join(dest, "inventory.json"), "w") as f:
+            json.dump(got, f, ensure_ascii=False, indent=1)
+            f.write("\n")
+        with open(os.path.join(dest, "source.json"), "w") as f:
+            json.dump(src, f, ensure_ascii=False, indent=1)
+            f.write("\n")
+        with open(os.path.join(dest, "inventory.md"), "w") as f:
+            f.write(inv.markdown(got, src))
+    print("recorded to %s" % dest)
+
+
+def compare(args, checks):
+    base_dir = os.path.abspath(args.against)
+    with open(os.path.join(base_dir, "inventory.json")) as f:
+        base = json.load(f)
+    with open(os.path.join(base_dir, "source.json")) as f:
+        base_src = json.load(f)
+    moves = {}
+    if os.path.exists(MOVES):
+        with open(MOVES) as f:
+            moves = json.load(f)
+    out = args.out or tempfile.mkdtemp(prefix="settings-inventory-")
+    with desk(out, args.theme) as d:
+        asked = sorted(set(queries(args.ui)) | {q for w in base["windows"].values() for q in (w.get("search") or {})})
+        now = inv.crawl(d, out, queries=asked)
+        is_blind = blind(now)
+        for which, win in now["windows"].items():
+            for page, entry in win["pages"].items():
+                if "/" not in page:
+                    own = [c for c in entry["controls"] if not c["action"].startswith("SettingsNav(")]
+                    shows = bool(own) or page in moves.get("empty_pages", [])
+                    if which == "settings" or not is_blind:
+                        checks.check(shows, "%s/%s shows controls: %d" % (which, page, len(own)))
+        switches_answer(d, checks, now)
+    with open(os.path.join(out, "inventory.json"), "w") as f:
+        json.dump(now, f, ensure_ascii=False, indent=1)
+    new_rows = set(queries(args.ui)) - {q for w in base["windows"].values() for q in (w.get("search") or {})}
+    for q in sorted(new_rows):
+        checks.check(any((w.get("search") or {}).get(q) for w in now["windows"].values()), "a new row «%s»: the search finds it" % q)
+    problems, kept, moved = inv.compare(base, now, moves, base_src, settings_source.read(args.src))
+    for p in problems:
+        checks.check(False, p)
+    checks.check(not problems, "everything of the baseline is there: %d controls in place, %d moved or gone by decision" % (kept, moved))
+    checks.finish(out)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--record")
+    p.add_argument("--against", default=BASE)
+    p.add_argument("--shots-to", help="with --record: where the shots go (a folder outside git)")
+    p.add_argument("--src", default=settings_source.SRC, help="crates/nova-settings/src of the build under test")
+    p.add_argument("--ui", default=settings_source.UI, help="crates/nova-shell-ui/src/chrome/settings of the build under test")
+    p.add_argument("--theme", default="light", choices=("light", "dark"))
+    p.add_argument("out", nargs="?")
+    args = p.parse_args()
+    need(inv.APP, "nova-settings")
+    checks = Checks()
+    if args.record:
+        record(args, checks)
+        checks.finish(None)
+    else:
+        compare(args, checks)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+[package]
+name = "nova-gtk"
+description = "GTK 3 and GTK 4 stylesheets from the NovaOS design tokens"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-theme.workspace = true
+
+[lints]
+workspace = true

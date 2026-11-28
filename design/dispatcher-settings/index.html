@@ -1,0 +1,105 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: FSL-1.1-ALv2 -->
+<!-- Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com> -->
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>System Brain · Настройки Диспетчера — прототип</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#cbd0df;color:#202331;font:14px/1.5 system-ui,sans-serif;padding:28px}
+h1,h2,h3,p{margin:0}button,input,textarea,select{font:inherit;color:inherit}button,select{cursor:pointer}
+button{border:1px solid var(--line);background:var(--card);padding:8px 12px;border-radius:9px}button:hover{border-color:#8070ed}
+button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:3px solid #9f91fa;outline-offset:2px}
+header{max-width:1680px;margin:0 auto 22px;display:flex;gap:30px;align-items:center;justify-content:space-between}
+header h1{font-size:23px}header p{color:#50566b;margin-top:4px}.pill{padding:6px 12px;background:#ffffff8c;border-radius:20px;white-space:nowrap}
+.stage{max-width:1680px;margin:auto;display:grid;grid-template-columns:1fr 1fr;gap:24px;align-items:start}
+.window{--bg:#f5f5fa;--side:#eeedf5;--card:#fff;--ink:#252635;--muted:#727486;--line:#dedfe8;--soft:#f2efff;
+background:var(--bg);color:var(--ink);border:1px solid #ffffff85;border-radius:18px;box-shadow:0 16px 48px #26244420;overflow:hidden}
+.dark{--bg:#1e202b;--side:#191b25;--card:#292c38;--ink:#eeeef6;--muted:#a8acbd;--line:#3b3e50;--soft:#393151;border-color:#525463}
+.titlebar{height:46px;display:flex;align-items:center;padding:0 16px;gap:7px;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}
+.dot{height:10px;width:10px;background:#b5b3c2;border-radius:50%}.dot:first-child{background:#ed8d9e}.caption{margin-left:9px}
+.body{display:grid;grid-template-columns:144px minmax(0,1fr);min-height:830px}.sidebar{background:var(--side);padding:22px 10px;color:var(--muted)}
+.sidebar strong{font-size:12px;font-weight:600;padding:8px;display:block}.nav{padding:9px 10px;border-radius:9px;margin-top:3px}
+.nav.active{background:#7564e524;color:var(--ink);font-weight:600}.nav.sub{padding-left:20px;font-size:13px}.content{padding:25px 23px}
+h2{font-size:23px;letter-spacing:-.6px}.subtitle{color:var(--muted);margin:4px 0 21px;font-size:13px}.label{display:block;font-size:12px;color:var(--muted);margin:13px 0 5px}
+select,input,textarea{background:var(--card);border:1px solid var(--line);border-radius:9px;padding:9px 11px;max-width:100%;width:100%}
+textarea{resize:vertical;min-height:115px;line-height:1.6}.tabs{display:flex;border-bottom:1px solid var(--line);gap:15px;margin:20px 0 18px;overflow-x:auto}
+.tabs button{border:none;border-radius:0;background:none;padding:8px 0 11px;white-space:nowrap;font-size:12px;color:var(--muted)}
+.tabs button[aria-selected=true]{color:var(--ink);border-bottom:2px solid #8775f6;font-weight:600}.card{background:var(--card);border:1px solid var(--line);border-radius:13px;margin:12px 0;overflow:hidden}
+.row{padding:13px 14px;display:flex;gap:10px;align-items:center;justify-content:space-between}.row+.row{border-top:1px solid var(--line)}
+.row div{min-width:0}.row strong{font-size:13px;font-weight:600}.muted,small{color:var(--muted);font-size:12px}small{display:block;margin-top:3px}
+.tag{font-size:11px;border-radius:7px;padding:3px 7px;background:var(--soft);white-space:nowrap}.section-title{font-size:14px;margin:21px 0 5px}
+.note{color:var(--muted);font-size:12px;margin:8px 0}.editor{padding:12px 14px}.editor p{font-size:12px;color:var(--muted);margin-bottom:8px}
+.actions{display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap}.primary{background:#7460df;border-color:#7460df;color:white}
+.status{min-height:35px;color:var(--muted);font-size:12px;padding:10px 0}.footer{border-top:1px solid var(--line);padding-top:14px;margin-top:22px;font-size:11px;color:var(--muted)}
+a{color:#9583ef}.add{display:flex;gap:7px;padding:12px}.add input{min-width:0}.checkbox{display:flex;align-items:center;gap:8px;font-size:12px;margin:10px 0}.checkbox input{width:auto}
+.empty{padding:28px 15px;text-align:center;color:var(--muted)}.goal{cursor:pointer}.goal:hover{background:var(--soft)}
+.path{overflow-wrap:anywhere}.remove{padding:2px 7px;background:none;color:var(--muted)}.hidden{display:none}
+dialog{background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:16px;padding:24px;width:580px;max-width:90vw;max-height:85vh}
+dialog::backdrop{background:#11152e88}dialog textarea{min-height:250px;margin-top:12px}dialog h3{font-size:19px}pre{white-space:pre-wrap;font:12px/1.7 system-ui;max-height:380px;overflow:auto}
+@media(max-width:1250px){.stage{grid-template-columns:1fr;max-width:850px}.body{min-height:760px}header{max-width:850px}}
+@media(max-width:620px){body{padding:10px}.sidebar{display:none}.body{grid-template-columns:1fr}.content{padding:20px}.pill{display:none}}
+</style>
+<header><div><h1>Диспетчер в настройках System Brain</h1><p>Выберите проект и откройте вкладки. Светлая и тёмная темы равноправны.</p></div><span class="pill">Интерактивный макет · данные примера</span></header>
+<main class="stage"></main>
+<template id="window">
+<div class="titlebar"><i class="dot"></i><i class="dot"></i><i class="dot"></i><span class="caption">Настройки · System Brain</span></div>
+<div class="body"><aside class="sidebar"><strong>Настройки</strong><div class="nav">Оформление</div><div class="nav">Рабочий стол</div><div class="nav">Звук</div><div class="nav active">System Brain</div><div class="nav sub">Агенты</div><div class="nav sub">Роли</div><div class="nav sub active">Диспетчер</div><div class="nav sub">Поведение</div><div class="nav sub">Лимиты</div></aside>
+<section class="content"><h2>Диспетчер</h2><p class="subtitle">Как вести работу и принимать её результат</p>
+<label class="label">Применить к</label><select class="scope" aria-label="Область настроек"><option value="defaults">Всем проектам · по умолчанию</option><option value="nova" selected>Проекту NovaOS</option><option value="web">Проекту Сайт</option><option value="system">Системному Диспетчеру</option></select>
+<p class="note scope-note"></p><div class="tabs" role="tablist" aria-label="Настройки Диспетчера"><button role="tab" data-tab="rules" aria-selected="true">Правила</button><button role="tab" data-tab="skills" aria-selected="false">Навыки</button><button role="tab" data-tab="knowledge" aria-selected="false">База знаний</button><button role="tab" data-tab="ledger" aria-selected="false">Журнал</button></div>
+<div class="page" role="tabpanel"></div><div class="status" role="status" aria-live="polite"></div>
+<div class="footer">Это прототип. Изменения остаются только в этой странице и исчезнут при перезагрузке. Настройки NovaOS не меняются.</div>
+</section></div><dialog></dialog>
+</template>
+<script>
+const exampleRule='Принимать работу по записанной цели. Выбирать проверки по риску изменения. Находки вне цели учитывать отдельной работой.';
+const baseSkill='Менеджер ведёт журнал целей, сверяет результат с архитектурой проекта и выбирает проверки по риску. Задачу, которая только ждёт CI, не будит.';
+const states={defaults:{rule:exampleRule,project:'',roots:[],kb:[],auto:true},nova:{rule:'Сверять архитектуру с CLAUDE.md и ARCHITECTURE.md. Проверки интерфейса выполнять в изолированном стенде.',project:'Модули до 600 строк. Главная ветка обновляется поездом.',roots:['.claude/skills/'],kb:['CLAUDE.md','ARCHITECTURE.md','docs/'],auto:true},web:{rule:'',project:'',roots:[],kb:[],auto:true},system:{rule:'',project:'',roots:[],kb:[],auto:true}};
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+for(const dark of [false,true]){
+ const win=document.createElement('article');win.className='window'+(dark?' dark':'');win.setAttribute('aria-label',dark?'Тёмная тема':'Светлая тема');win.append(document.querySelector('#window').content.cloneNode(true));document.querySelector('.stage').append(win);
+ const page=win.querySelector('.page'),scope=win.querySelector('.scope'),status=win.querySelector('.status');let tab='rules';
+ const state=()=>states[scope.value],isProject=()=>['nova','web'].includes(scope.value);
+ function message(t){status.textContent=t}
+ function modal(title,content){const d=win.querySelector('dialog');d.innerHTML='<h3>'+esc(title)+'</h3>'+content+'<div class="actions"><button class="dismiss">Закрыть</button></div>';d.querySelector('.dismiss').onclick=()=>d.close();d.showModal();return d}
+ function row(title,sub,badge){return '<div class="row"><div><strong>'+esc(title)+'</strong><small>'+esc(sub)+'</small></div><span class="tag">'+esc(badge)+'</span></div>'}
+ function pathRows(items,type){return items.map((p,i)=>'<div class="row"><span class="path">'+esc(p)+'</span><button class="remove" data-type="'+type+'" data-i="'+i+'" aria-label="Убрать '+esc(p)+'">×</button></div>').join('')}
+ function render(){
+  message('');const s=state(),project=isProject();win.querySelector('.scope-note').textContent=project?'Настройки проекта дополняют общие правила. Общие инструкции получают все агенты проекта.':scope.value==='system'?'Ведёт работу вне проектов. У него свои правила и навыки.':'Общие правила для Диспетчеров проектов. Каждый проект может добавить свои.';
+  win.querySelectorAll('[data-tab]').forEach(b=>b.setAttribute('aria-selected',String(b.dataset.tab===tab)));
+  if(tab==='rules'){
+   page.innerHTML='<div class="card">'+row('Агент и доступ','Используются выбранные настройки роли и режим Диспетчера','Как в «Ролях»')+'<div class="row"><span class="muted">Модель, усилие и автономность</span><button class="role-link">Открыть выбор</button></div></div>'+
+    '<h3 class="section-title">Правила управления</h3><p class="note">Дополнительные инструкции только Диспетчеру. Встроенные правила сохраняются.</p>'+
+    (project?'<details><summary class="muted">Общие правила для проектов</summary><p class="note">'+esc(states.defaults.rule||'Не заданы')+'</p></details>':'')+
+    '<label class="label" for="rules-'+dark+'">'+(project?'Дополнение проекта':'Ваши инструкции')+'</label><textarea id="rules-'+dark+'" class="rules-input" placeholder="Что учитывать при постановке задач и приёмке результатов">'+esc(s.rule)+'</textarea>'+
+    '<div class="actions"><button class="primary save-rules">Сохранить</button><button class="prompt">Что получит Диспетчер</button></div>'+
+    '<div class="card">'+row('Встроенный навык «Менеджер»','Цели, приёмка, проверки и задачи в ожидании','NovaOS')+'<div class="row"><span class="muted">Основа управления задачами</span><button class="base-skill">Посмотреть</button></div></div>'+
+    (project?'<h3 class="section-title">Инструкции всем агентам проекта</h3><p class="note">То же поле, что на странице проекта в Помощнике.</p><textarea class="project-input" aria-label="Инструкции проекта">'+esc(s.project)+'</textarea><div class="actions"><button class="save-project">Сохранить инструкции проекта</button><button class="history">История изменений</button></div>':'')+
+    '<p class="note">Новые правила применяются при следующем запуске агента. Текущая работа продолжается.</p>';
+   page.querySelector('.save-rules').onclick=()=>{s.rule=page.querySelector('.rules-input').value;message('Сохранено в макете. В NovaOS эти правила пока не записаны.')};
+   page.querySelector('.role-link').onclick=()=>modal('Агент Диспетчера','<p class="note">В реализации этот переход откроет существующие настройки роли '+(project?'проекта':'System Brain')+'. Здесь модель и права не меняются.</p>');
+   page.querySelector('.prompt').onclick=()=>modal('Что получит Диспетчер','<p class="note">Пример порядка применения: основа NovaOS → общие правила → дополнение проекта. Доступ определяется настройками роли.</p><pre>'+esc('Встроенные правила\n'+baseSkill+'\n\n'+(project?'Общие правила\n'+states.defaults.rule+'\n\n':'')+'Ваши инструкции\n'+page.querySelector('.rules-input').value+(project?'\n\nИнструкции всем агентам\n'+page.querySelector('.project-input').value:''))+'</pre>');
+   page.querySelector('.base-skill').onclick=()=>modal('Менеджер · встроенный навык','<p class="note">Краткое содержание для макета. В реализации здесь будет полный установленный SKILL.md. Свои уточнения задаются в правилах управления и сохраняются при обновлениях.</p><p>'+esc(baseSkill)+'</p>');
+   if(project){page.querySelector('.save-project').onclick=()=>{s.project=page.querySelector('.project-input').value;message('Инструкции проекта сохранены только в макете.')};page.querySelector('.history').onclick=()=>modal('История инструкций','<p class="note">В реализации: автор, время, причина и сравнение изменений, включая правки Диспетчера. Данных истории в этом макете нет.</p>')}
+  }
+  if(tab==='skills'){
+   page.innerHTML='<p class="note">Навыки загружаются по необходимости. Диспетчер может создавать и улучшать навыки проекта.</p><div class="card">'+row('Менеджер','Встроенный навык NovaOS','Встроен')+(scope.value==='nova'?row('novaos-dev','Правила разработки и уроки проекта','Проект')+row('check-live','Проверка своей сборки на стенде','Проект'):'')+row('Навыки пользователя','Из настроенных папок пользователя','Наследуются')+'</div><h3 class="section-title">Дополнительные папки навыков</h3><p class="note">Подключаются '+(project?'к этому проекту':'к выбранной области')+'. Папки на диске остаются на месте.</p><div class="card">'+pathRows(s.roots,'roots')+'<div class="add"><input class="new-path" aria-label="Папка навыков" placeholder="Путь к папке навыков"><button class="add-path" data-type="roots">Добавить</button></div></div><div class="actions"><button class="new-skill">Создать навык</button><button class="compat">Проверить доступность</button></div><p class="note">В реализации список покажет, что действительно загрузилось на выбранном агенте, и объяснит ошибки подключения.</p>';
+   page.querySelector('.new-skill').onclick=()=>{const d=modal('Новый навык','<label class="label">Название</label><input class="skill-name" placeholder="review-project"><label class="label">Инструкции навыка</label><textarea class="skill-text" placeholder="Когда применять навык и как выполнять работу"></textarea><div class="actions"><button class="primary create-skill">Создать в макете</button></div>');d.querySelector('.create-skill').onclick=()=>{const name=d.querySelector('.skill-name').value.trim();if(!name){d.querySelector('.skill-name').focus();return}d.close();message('Навык «'+name+'» подготовлен в макете. Файл на диске не создан.')}};
+   page.querySelector('.compat').onclick=()=>modal('Доступность навыков','<p class="note">Проверка подключения здесь не выполняется. В текущем коде Claude не принимает дополнительные папки .agents/skills и ~/.codex/skills; это пробел реализации, который нужно устранить.</p>');
+  }
+  if(tab==='knowledge'){
+   page.innerHTML=project?'<p class="note">Правила, архитектура и уроки, с которыми Диспетчер сверяет цели и результаты работ.</p><label class="checkbox"><input class="auto-kb" type="checkbox" '+(s.auto?'checked':'')+'>Находить базу знаний в папке проекта</label><div class="card">'+(s.auto?row('Найдено в проекте',scope.value==='nova'?'CLAUDE.md · ARCHITECTURE.md · docs/ · навыки':'Список появится после чтения папки проекта','Автоматически'):pathRows(s.kb,'kb'))+(s.auto?'':'<div class="add"><input class="new-path" aria-label="Файл или папка базы знаний" placeholder="Файл или папка"><button class="add-path" data-type="kb">Добавить</button></div>')+'</div><p class="note">При ручном выборе список заменяет автоматический. Диспетчер может обновлять документы в рамках своих прав; изменения в репозитории проходят обычное ревью.</p>':'<div class="card empty">База знаний задаётся для конкретного проекта.<br>Выберите проект вверху.</div>';
+   if(project)page.querySelector('.auto-kb').onchange=e=>{s.auto=e.target.checked;render()};
+  }
+  if(tab==='ledger'){
+   page.innerHTML=project||scope.value==='system'?'<p class="note">Сохранённые цели, критерии готовности и решения Диспетчера. Здесь показан пример журнала.</p><div class="card">'+(scope.value==='system'?'<div class="empty">В примере нет работ вне проектов</div>':'<div class="row goal" role="button" tabindex="0"><div><strong>Устранить обрыв речи</strong><small>Цель: реплика звучит целиком</small><small>Готово, когда: сценарий на стенде проходит</small></div><span class="tag">В работе</span></div><div class="row goal" role="button" tabindex="0"><div><strong>Упорядочить очередь CI</strong><small>Цель принята по результату проверки</small></div><span class="tag">Достигнута</span></div>')+'</div><p class="note">Щелчок по работе открывает цель, историю решений и переход в чат. Принятую цель можно вернуть в работу с причиной.</p>':'<div class="card empty">У общих настроек нет своего журнала.<br>Выберите проект или системного Диспетчера.</div>';
+   page.querySelectorAll('.goal').forEach(el=>{const open=()=>{const d=modal(el.querySelector('strong').textContent,'<p class="note">Пример карточки работы</p><p>Цель и критерии сохраняются службой вместе с чатом и переживают смену модели.</p><h3 class="section-title">Решения</h3><p class="note">Диспетчер · сверил результат с целью</p><label class="label">Причина возврата в работу</label><input class="reason" placeholder="Что нужно доделать"><div class="actions"><button class="primary reopen">Вернуть в работу</button><button class="chat">Открыть чат</button></div>');d.querySelector('.reopen').onclick=()=>{if(!d.querySelector('.reason').value.trim()){d.querySelector('.reason').focus();return}d.close();message('Возврат показан в макете. Реальная работа не менялась.')};d.querySelector('.chat').onclick=()=>{d.close();message('В реализации откроется чат этой работы. Здесь показаны примеры.')}};el.onclick=open;el.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();open()}}});
+  }
+  page.querySelectorAll('.remove').forEach(b=>b.onclick=()=>{s[b.dataset.type].splice(Number(b.dataset.i),1);render();message('Убрано из списка макета. Файлы не удалены.')});
+  page.querySelectorAll('.add-path').forEach(b=>b.onclick=()=>{const input=page.querySelector('.new-path'),v=input.value.trim();if(v&&!s[b.dataset.type].includes(v)){s[b.dataset.type].push(v);render();message('Добавлено только в макет.')}});
+ }
+ scope.onchange=render;win.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{tab=b.dataset.tab;render()});render();
+}
+</script>
+</html>

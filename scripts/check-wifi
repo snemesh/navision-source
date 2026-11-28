@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check joining Wi‑Fi networks against a headless NovaOS: the top bar's
+Wi‑Fi popover searches while it is open; a secure network asks for its
+password in NovaOS's dialog, which waits for eight characters, shows the
+join under way in the network's row, comes back when the password was
+wrong and joins with the right one; an open network joins at once; closing
+the popover stops the search. «Настройки Wi‑Fi…» opens Settings → Wi‑Fi,
+which searches too: a saved network is forgotten there, and a hidden one
+joins by its name and password.
+
+The headless backend runs `nova-sysd --fake`: its search finds one more
+network («Кафе Север», WPA3), and the password 12345678 opens every secure
+network. The pointer and the keys go in through the headless test hooks
+(`nova-ctl pointer`, `nova-ctl keyboard`), as a person's would, and
+`nova-ctl screenshot` takes the frames.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-sysd --bins
+    scripts/check-wifi [OUT_DIR]
+
+Frames stay in OUT_DIR (a temporary directory by default). The binaries come
+from $CARGO_TARGET_DIR (else target/). Needs a GPU render node.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="wifi-")
+os.makedirs(OUT, exist_ok=True)
+CONF = tempfile.mkdtemp(prefix="wifi-conf-")
+
+# design/tokens.json: screenInset 12, topBarInset 8, topBarHeight 34; the
+# popover's rows (pop.rs): under its 10 px pad, 48 px head and 8 px gap, a
+# group with a 5 px pad of 48 px rows 2 px apart.
+# The left pill: the System Brain service, then Wi‑Fi, 30 px on.
+WIFI_ICON = (12 + 12 + 30 + 8, 8 + 17)
+POP_TOP = 8 + 34 + 8
+ROW_X = 12 + 160
+
+
+def row(i):
+    return (ROW_X, POP_TOP + 10 + 48 + 8 + 5 + i * 50 + 24)
+
+
+def link(rows):
+    """«Настройки Wi‑Fi…» under a group of `rows` networks."""
+    return (ROW_X, POP_TOP + 10 + 48 + 8 + 2 * 5 + rows * 48 + (rows - 1) * 2 + 8 + 24)
+
+
+# Settings → Wi‑Fi at 1600×1000 (frames 8-…): the switch between the lists,
+# «Забыть» on the second saved network, «Подключить…» of the hidden network
+# under four networks nearby.
+NEARBY_TAB, MINE_TAB = (696, 267), (808, 267)
+FORGET_SECOND = (1136, 379)
+HIDDEN_JOIN = (1115, 511)
+LETTERS = {"h": "35", "i": "23", "d": "32", "e": "18", "n": "49"}
+
+
+# evdev codes
+DIGITS = {str(d): 1 + d if d else 11 for d in range(10)}
+ENTER, ESC = "28", "1"
+
+failures = []
+
+
+def check(ok, what):
+    print(("ok   " if ok else "FAIL ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Run:
+    """A headless NovaOS of its own (the desktop on the monitor is never touched)."""
+
+    def __init__(self, extra=(), name="wificheck"):
+        self.socket = "wayland-%s-%d" % (name, os.getpid())
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY", "NOVA_SYSD_FAKE"):
+            env.pop(name, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(CONF, "config"), XDG_STATE_HOME=os.path.join(CONF, "state"))
+        self.log = open(os.path.join(OUT, "%s.log" % name), "w")
+        args = [COMP, "--backend", "headless", "--size", "1600x1000", *extra]
+        self.comp = subprocess.Popen(args, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket)
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        time.sleep(1.0)
+
+    def ctl(self, *argv):
+        p = subprocess.run([CTL, *argv], env=self.env, capture_output=True, timeout=30)
+        return p.returncode, (p.stdout + p.stderr).decode(errors="replace")
+
+    def wifi(self):
+        code, out = self.ctl("system", "--json")
+        if code != 0:
+            check(False, "nova-ctl system --json: %s" % out.strip())
+            return {}
+        return json.loads(out)["wifi"].get("value", {})
+
+    def until(self, what, test, seconds=6):
+        """Waits for Wi‑Fi to pass `test`; returns the last state."""
+        end = time.time() + seconds
+        while True:
+            w = self.wifi()
+            if test(w) or time.time() > end:
+                check(test(w), what)
+                return w
+            time.sleep(0.15)
+
+    def click(self, at):
+        self.ctl("pointer", str(at[0]), str(at[1]), "--click")
+
+    def keys(self, *codes):
+        self.ctl("keyboard", *[c for code in codes for c in ("+" + code, "-" + code)])
+
+    def type_digits(self, text):
+        self.keys(*[str(DIGITS[c]) for c in text])
+
+    def type_letters(self, text):
+        self.keys(*[LETTERS[c] for c in text])
+
+    def shot(self, name):
+        time.sleep(0.4)
+        path = os.path.join(OUT, name)
+        code, out = self.ctl("screenshot", path)
+        check(code == 0, "%s captured (%s)" % (name, out.strip() or "ok"))
+
+    def finish(self):
+        self.comp.kill()
+
+
+def joining(w):
+    return (w.get("joining") or {}).get("step", {}).get("step")
+
+
+def names(w):
+    return [n["ssid"] for n in w.get("networks", [])]
+
+
+def main():
+    for path in (COMP, CTL):
+        if not os.path.exists(path):
+            raise SystemExit("%s is not built: cargo build --release -p nova-comp -p nova-ctl -p nova-sysd --bins" % path)
+    run = Run()
+    try:
+        print("the popover searches while it is open")
+        run.click(WIFI_ICON)
+        w = run.until("the search found «Кафе Север»", lambda w: "Кафе Север" in names(w) and not w.get("scanning"))
+        check(w.get("can_join"), "NovaOS joins by itself")
+        check(names(w)[:3] == ["Дом‑5G", "Nova Studio", "Гость"], "the kit's networks first: %s" % names(w))
+        run.shot("1-popover.png")
+
+        print("a secure network asks for its password")
+        run.click(row(0))
+        run.shot("2-dialog.png")
+        run.type_digits("1234")
+        run.keys(ENTER)
+        time.sleep(0.5)
+        check(run.wifi().get("joining") is None, "four characters are not sent")
+        run.type_digits("8765")
+        run.keys(ENTER)
+        run.until("a wrong password: the join goes", lambda w: joining(w) in ("connecting", "wrong_password"), 3)
+        run.shot("3-connecting.png")
+        run.until("the network did not take it", lambda w: joining(w) == "wrong_password")
+        run.shot("4-wrong.png")
+
+        print("the right password joins")
+        run.type_digits("12345678")
+        run.keys(ENTER)
+        w = run.until("on Дом‑5G", lambda w: w.get("network") == "Дом‑5G" and w.get("joining") is None)
+        check(names(w)[0] == "Дом‑5G", "the joined network first: %s" % names(w))
+        run.shot("5-joined.png")
+
+        print("an open network joins at once")
+        run.click(row(names(w).index("Гость")))
+        run.until("on Гость, no dialog", lambda w: w.get("network") == "Гость")
+        run.shot("6-open.png")
+
+        print("Esc closes the popover and the search stops")
+        run.keys(ESC)
+        run.until("no search", lambda w: not w.get("scanning"))
+        code, out = run.ctl("system")
+        check("networks" in out and "*Гость" in out, "nova-ctl system lists the networks: %s" % out.splitlines()[:3])
+
+        print("«Настройки Wi‑Fi…» leads to Settings, which searches")
+        run.click(WIFI_ICON)
+        w = run.until("the popover searched", lambda w: not w.get("scanning"))
+        run.click(link(len(names(w))))
+        run.until("Settings → Wi‑Fi searches", lambda w: not w.get("scanning") and w.get("known"))
+        run.shot("7-settings.png")
+    finally:
+        run.finish()
+
+    run = Run(["--settings", "4"], "wifisettings")
+    try:
+        print("Settings → Wi‑Fi: forget a saved network")
+        run.until("the section searched", lambda w: "Кафе Север" in names(w) and not w.get("scanning"))
+        run.shot("8-section.png")
+        run.click(MINE_TAB)
+        run.shot("9-mine.png")  # it waits for the frame, so the click below hits the new list
+        run.click(FORGET_SECOND)
+        run.until("«Дача» is forgotten", lambda w: [k["ssid"] for k in w.get("known", [])] == ["Nova Studio"])
+
+        print("a hidden network joins by its name")
+        run.click(NEARBY_TAB)
+        time.sleep(0.4)  # the next click hits what the new frame shows
+        run.click(HIDDEN_JOIN)
+        time.sleep(0.4)
+        run.type_letters("hidden")
+        run.keys(ENTER)
+        run.type_digits("1234")
+        run.keys(ENTER)
+        time.sleep(0.5)
+        check(run.wifi().get("joining") is None, "Enter moved to the password, and four characters are not sent")
+        run.shot("10-hidden.png")
+        run.type_digits("5678")
+        run.keys(ENTER)
+        w = run.until("on the hidden network", lambda w: w.get("network") == "hidden" and w.get("joining") is None)
+        check(any(k["ssid"] == "hidden" and k["saved"] for k in w.get("known", [])), "it is saved")
+        run.shot("11-joined.png")
+    finally:
+        run.finish()
+    print("frames in %s" % OUT)
+    if failures:
+        print("%d failed" % len(failures))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

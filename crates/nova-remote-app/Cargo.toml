@@ -1,0 +1,56 @@
+[package]
+name = "nova-remote-app"
+description = "Remote Navision, the client app (macOS first): its window, input and the loop around nova-remote-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "remote-navision"
+path = "src/main.rs"
+
+[dependencies]
+nova-anim.workspace = true
+nova-shell-live.workspace = true
+nova-core.workspace = true
+nova-edit.workspace = true
+nova-paint.workspace = true
+nova-panic.workspace = true
+nova-paths.workspace = true
+nova-raster.workspace = true
+nova-remote-client = { path = "../nova-remote-client" }
+nova-remote-link = { path = "../nova-remote-link" }
+nova-remote-protocol = { path = "../nova-remote-protocol" }
+nova-remote-tiles = { path = "../nova-remote-tiles" }
+nova-render-wgpu = { path = "../nova-render-wgpu" }
+nova-theme.workspace = true
+pollster = "1"
+# The jitter buffer between the network and the sound callback: a lock-free
+# single-producer ring, no allocation on the audio thread (MIT/Apache-2.0).
+rtrb = "0.4"
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "metal", "vulkan", "dx12", "gles"] }
+winit = "0.30"
+# The model stream and big pictures unpacked (zstd with a history, `Packed`,
+# `Blob::Part`): the same build as nova-remote-tiles'.
+zstd = { version = "0.13", default-features = false }
+
+# Plays the server's sound through Core Audio (Apache-2.0); only on the Mac,
+# so Linux builds do not pull ALSA.
+[target.'cfg(target_os = "macos")'.dependencies]
+cpal = "0.18"
+# The region's H.264 decoded on the Mac's hardware (VideoToolbox, `h264.rs`).
+objc2-core-foundation = "0.3.2"
+objc2-core-media = "0.3.2"
+objc2-core-video = "0.3.2"
+objc2-video-toolbox = "0.3.2"
+
+# The tests write messages as the wire has them.
+[dev-dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true

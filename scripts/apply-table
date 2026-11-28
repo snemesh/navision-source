@@ -1,0 +1,79 @@
+# How a new release reaches the NovaOS that runs (scripts/apply-release).
+# One program of the release a line: its name in target/release, the way it
+# is applied, and for some ways a word more. A new program is one line here;
+# scripts/check-apply fails while one is missing.
+#
+#   restart   the compositor: only «Перезапустить NovaOS» runs the new one.
+#   login     holds the whole session (nova-hold): a restart of NovaOS keeps
+#             it, the next login on tty1 runs the new one.
+#   session   lives as long as the desktop (a child of the compositor, or
+#             loaded into what it starts): new with the next restart of
+#             NovaOS, which nothing else needs.
+#   idle      a service started when needed that stops by itself when idle:
+#             the next start takes the new one; a running one is left to
+#             finish (what it is doing is not visible from outside).
+#   agents    nova-agentd and what it starts for each agent: restarted when
+#             no agent runs under it, else left for `scripts/nova-agentd restart`.
+#   terminal  nova-keeper, nova-foot: an open terminal keeps its programs, a new
+#             terminal (scripts/nova-term, through `current`) takes the new one.
+#   app       an app (the word: its name): open windows keep the old program
+#             until closed, the next start is the new one.
+#   call      runs once per call: the next call is the new one.
+#   separate  installed apart from the release, as root (the word: its
+#             installer in scripts/): the release's copy is not what runs;
+#             promote brings an installed copy to the release
+#             (scripts/refresh-root-services), a running one stops when idle.
+#             A last word `retire`: it does not stop when idle while someone
+#             follows it, so the refresh asks it to make way (its installer's
+#             `--make-way`) and it does once nothing is in progress in it.
+#   respawn   PROGRAM:MODE, a program run with `--MODE` that the compositor
+#             starts and that holds nothing of its own (the words: what it
+#             is): an old one is ended and the compositor starts the new one
+#             at once (`nova-ctl spawn`). It also ends with the compositor.
+
+nova-comp           restart
+nova-hold           login
+libnova_gtk3_module.so session
+nova-trayd          session
+nova-mediad         session
+nova-polkit-agent   session
+nova-voxd           idle
+nova-sysd           idle
+nova-portal         idle
+nova-keyring-prompter idle
+nova-remoted        idle
+nova-auth           call
+nova-recd           call
+nova-report         call
+nova-agentd         agents
+# Explicit isolated test bridge only; no service or production listener.
+nova-phoned         call
+nova-mcp            agents
+nova-system         agents
+nova-dispatch       agents
+nova-subtasks       agents
+nova-host           agents
+nova-sudo           agents
+nova-keeper         terminal
+nova-foot           terminal
+nova-files          app Файлы
+nova-editor         app Редактор
+nova-brain          app Помощник
+nova-shot           app Разметка
+nova-view           app Просмотр
+nova-disks          app Диски
+nova-monitor        app Мониторинг
+nova-monitor:widgets respawn виджеты «Мониторинга»
+nova-settings       app Настройки
+nova-programs       app Программы
+nova-ctl            call
+nova-eval           call
+nova-keyring        call
+nova-open           call
+nova-vet            call
+nova-launch-tee     call
+nova-remote         call
+remote-navision     call
+nova-rootd          separate install-root
+nova-wifid          separate install-wifi
+nova-phone-authd    separate install-phone retire

@@ -1,0 +1,13 @@
+# NovaOS as a session of another display manager (GDM, SDDM, LightDM): it
+# shows in their session menu (the gear under the password field in GDM).
+# Installed as /usr/share/wayland-sessions/novaos.desktop by
+# scripts/install-system when the machine has a display manager of its own;
+# without one NovaOS's own login screen is installed (scripts/install-greeter).
+# nova-session refuses to start where XDG_CURRENT_DESKTOP already says
+# NovaOS, so the manager is not told the desktop's name here (DesktopNames).
+[Desktop Entry]
+Name=NovaOS
+Comment=NovaOS desktop
+Exec=env -u XDG_CURRENT_DESKTOP /usr/local/bin/novaos
+TryExec=/usr/local/bin/novaos
+Type=Application

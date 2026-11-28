@@ -1,0 +1,29 @@
+#%PAM-1.0
+# A NovaOS session started from the login screen: greetd runs this stack as
+# root for the user picked there (/etc/greetd/novaos.toml, service =
+# "novaos"; docs/adr/0003-login-window.md). The lines of /etc/pam.d/login,
+# as GDM's gdm-password and cosmic-greeter's stack have them, with the
+# keyring's lines of docs/adr/0002-keyring-login.md: auth keeps the
+# password, session (after pam_systemd set XDG_RUNTIME_DIR) opens the
+# keyring with it. Installed by scripts/install-greeter.
+auth     optional   pam_faildelay.so  delay=3000000
+auth     requisite  pam_nologin.so
+@include common-auth
+auth     optional   pam_group.so
+auth     optional   pam_gnome_keyring.so
+@include common-account
+session [success=ok ignore=ignore module_unknown=ignore default=bad] pam_selinux.so close
+session  required   pam_loginuid.so
+session [success=ok ignore=ignore module_unknown=ignore default=bad] pam_selinux.so open
+session  optional   pam_keyinit.so force revoke
+session  required   pam_limits.so
+session  required   pam_env.so readenv=1
+session  required   pam_env.so readenv=1 envfile=/etc/default/locale
+@include common-session
+# The keyring's session lines as /etc/pam.d/login has them
+# (session/pam-nova-keyring): systemd's socket owns the daemon, so no
+# auto_start, and its control socket is put back first if a stray daemon
+# removed it (session/nova-keyring-socket, installed by install-keyring).
+session  optional   pam_exec.so quiet /usr/local/libexec/nova-keyring-socket
+session  optional   pam_gnome_keyring.so
+@include common-password

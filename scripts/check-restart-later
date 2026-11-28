@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check «Перезапустить, когда агенты закончат» against a headless NovaOS:
+a restart armed while an agent works waits for its turn, and the compositor
+exits with its restart code by itself the moment the turn ends; a pending
+restart can be called off; the power menu shows the waiting restart with
+the row that cancels it. Then an update's restart (`nova-ctl restart
+update`, #1431): with no agent at work it still waits for the user to be
+away, the power menu says so, and it comes by itself once nobody has
+touched the computer for the away time (shortened here), with nothing else
+waking the loop.
+
+Nothing here touches the user's own service or desktop: the compositor runs
+on a private XDG_RUNTIME_DIR with `fake_agentd` (crates/nova-brain-app/examples)
+as nova-agentd, and `--restart-exit 75` stands in for nova-session.
+
+    cargo build --release -p nova-comp -p nova-ctl
+    cargo build --release -p nova-brain-app --example fake_agentd
+    scripts/check-restart-later [OUT_DIR]
+
+PROFILE=debug takes the debug builds. Frames stay in OUT_DIR (a temporary
+directory by default). Needs a GPU render node.
+"""
+
+import json
+import re
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target"), os.environ.get("PROFILE", "release"))
+COMP = os.path.join(TARGET, "nova-comp")
+CTL = os.path.join(TARGET, "nova-ctl")
+FAKE = os.path.join(TARGET, "examples", "fake_agentd")
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="restart-later-")
+os.makedirs(OUT, exist_ok=True)
+RESTART = 75
+# The away time of an update's restart for this check (NOVA_UPDATE_AWAY_MS):
+# long enough to look at the waiting restart first, short for the check.
+AWAY_MS = 8000
+
+failures = []
+
+
+def plain(text):
+    """The log without the colours tracing puts on a terminal's lines."""
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+def check(ok, what):
+    print(("ok   " if ok else "FAIL ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Run:
+    """A headless NovaOS of its own, under a pretend nova-session, with a fake service."""
+
+    def __init__(self, name, extra_env=None):
+        # A short runtime folder: socket paths have 108 bytes at most.
+        self.rt = RT = tempfile.mkdtemp(prefix="x.", dir="/tmp")
+        self.conf = CONF = tempfile.mkdtemp(prefix="restart-later-conf-")
+        self.sock = SOCK = os.path.join(RT, "nova", "agent.sock")
+        self.name = name
+        os.makedirs(os.path.join(RT, "nova"), mode=0o700)
+        self.socket = "wayland-restart-%d" % os.getpid()
+        env = dict(os.environ)
+        for var in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY", "NOVA_AGENT_SOCKET", "NOVA_AGENTD"):
+            env.pop(var, None)
+        config = os.path.join(CONF, "config")
+        os.makedirs(os.path.join(config, "nova"))
+        with open(os.path.join(config, "nova", "settings.json"), "w") as f:
+            f.write('{"theme":"light"}')
+        env.update(XDG_RUNTIME_DIR=RT, NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=config, XDG_STATE_HOME=os.path.join(CONF, "state"))
+        env.update(extra_env or {})
+        self.fake_log = open(os.path.join(OUT, "%s-agentd.log" % self.name), "w")
+        # Slow pieces: the fake agent's turn lasts several seconds.
+        self.fake = subprocess.Popen([FAKE, SOCK, "--piece-ms", "700"], stdout=self.fake_log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+        until = time.time() + 5
+        while not os.path.exists(SOCK) and time.time() < until:
+            time.sleep(0.05)
+        self.log = open(os.path.join(OUT, "%s-comp.log" % self.name), "w")
+        self.started = time.time()
+        argv = [COMP, "--backend", "headless", "--size", "1600x1000", "--restart-exit", str(RESTART)]
+        self.comp = subprocess.Popen(argv, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RT, "nova", "comp-%s.sock" % self.socket)
+        until = time.time() + 20
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)  # between looks for the socket; the loop waits for it, up to 20 s
+
+    # Control calls answer at once; 60 s only cuts a compositor that hangs
+    # (a screenshot on a loaded machine takes a second or two), and
+    # TimeoutExpired then ends the check with the command it ran.
+    def ctl(self, *argv, timeout=60):
+        p = subprocess.run([CTL, *argv], env=self.env, capture_output=True, timeout=timeout)
+        return p.returncode, (p.stdout + p.stderr).decode(errors="replace").strip()
+
+    def status(self):
+        return self.ctl("restart", "status")[1]
+
+    def wait_for(self, words, limit):
+        until = time.time() + limit
+        while time.time() < until:
+            out = self.status()
+            if words in out:
+                return out
+            time.sleep(0.1)  # between looks; `limit` bounds the wait
+        return self.status()
+
+    def hits(self):
+        code, out = self.ctl("hits", "--json")
+        try:
+            return json.loads(out) if code == 0 else []
+        except ValueError:
+            return []
+
+    def hit(self, action):
+        return next((h for h in self.hits() if h.get("action") == action), None)
+
+    def shot(self, name):
+        path = os.path.join(OUT, name)
+        code, out = self.ctl("screenshot", path)
+        check(code == 0, "%s captured (%s)" % (name, out or "ok"))
+
+    def finish(self):
+        if self.comp.poll() is None:
+            self.comp.terminate()
+            try:
+                self.comp.wait(5)
+            except subprocess.TimeoutExpired:
+                self.comp.kill()
+        os.killpg(self.fake.pid, signal.SIGTERM)
+        shutil.rmtree(self.rt, ignore_errors=True)
+        shutil.rmtree(self.conf, ignore_errors=True)
+
+    def open_power(self):
+        power = self.hit("OpenPower")
+        check(power is not None, "the power button is on the bar")
+        if power:
+            self.ctl("pointer", str(int(power["x"] + power["w"] / 2)), str(int(power["y"] + power["h"] / 2)), "--click")
+            time.sleep(0.6)
+
+
+def main():
+    for binary in (COMP, CTL, FAKE):
+        if not os.path.exists(binary):
+            raise SystemExit("%s is missing: see the build lines at the top of %s" % (binary, __file__))
+    after_agents()
+    update()
+    print("frames and logs in %s" % OUT)
+    if failures:
+        print("%d failed" % len(failures))
+        sys.exit(1)
+
+
+def after_agents():
+    run = Run("later")
+    agent = None
+    try:
+        out = run.wait_for("Agents working: 0", 10)
+        check("No restart is pending" in out and "Agents working: 0" in out, "at rest: %s" % out)
+
+        # Armed and called off before anything works: no restart.
+        code, out = run.ctl("restart", "cancel")
+        check(code == 0 and "No restart is pending" in out, "nothing to cancel: %s" % out)
+
+        # An agent starts a turn.
+        agent = subprocess.Popen([CTL, "agent", "Расскажи, что ты умеешь"], env=dict(run.env, NOVA_AGENT_SOCKET=run.sock), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        out = run.wait_for("Agents working: 1", 10)
+        check("Agents working: 1" in out, "the compositor counts the working agent: %s" % out)
+
+        code, out = run.ctl("restart", "later")
+        check(code == 0 and "waits for 1 working agent" in out, "armed while it works: %s" % out)
+        code, out = run.ctl("restart", "cancel")
+        check(code == 0 and "No restart is pending" in out, "called off: %s" % out)
+        code, out = run.ctl("restart", "later")
+        check(code == 0 and "waits for 1 working agent" in out, "armed again: %s" % out)
+        armed_at = time.time()
+
+        # The power menu shows the waiting restart and its cancel row.
+        run.open_power()
+        cancel = run.hit("CancelRestart")
+        check(cancel is not None and "Перезапуск ждёт агентов (1)" in cancel.get("label", ""), "the menu offers to call it off: %s" % cancel)
+        run.shot("1-menu-waiting.png")
+        check(run.comp.poll() is None, "still running while the agent works")
+
+        # The turn ends: the compositor restarts by itself.
+        try:
+            agent.wait(60)
+        except subprocess.TimeoutExpired:
+            pass
+        ended = time.time()
+        try:
+            code = run.comp.wait(15)
+        except subprocess.TimeoutExpired:
+            code = None
+        gone = time.time()
+        check(code == RESTART, "exited with the restart code %d once the turn ended: %s" % (RESTART, code))
+        check(ended - armed_at > 1.0, "it waited %.1f s for the turn" % (ended - armed_at))
+        check(gone - ended < 5.0, "and restarted %.1f s after it" % (gone - ended))
+        run.log.flush()
+        log = plain(open(run.log.name).read())
+        check("restart pending" in log and "AfterAgents" in log and "restarting NovaOS" in log, "the log tells the story")
+    finally:
+        if agent and agent.poll() is None:
+            agent.kill()
+        run.finish()
+
+
+def update():
+    run = Run("update", {"NOVA_UPDATE_AWAY_MS": str(AWAY_MS)})
+    try:
+        out = run.wait_for("Agents working: 0", 10)
+        check("No restart is pending" in out, "at rest: %s" % out)
+        code, out = run.ctl("restart", "update")
+        check(code == 0 and "An update's restart waits for the user to be away" in out, "an update's restart waits for the user though no agent works: %s" % out)
+        run.open_power()
+        cancel = run.hit("CancelRestart")
+        check(cancel is not None and "Обновление ждёт перезапуска" in cancel.get("label", ""), "the menu says an update waits: %s" % cancel)
+        run.shot("2-menu-update.png")
+        # Nobody touches the computer: it comes by itself at the away time.
+        try:
+            code = run.comp.wait(AWAY_MS / 1000 + 15)
+        except subprocess.TimeoutExpired:
+            code = None
+        gone = time.time() - run.started
+        check(code == RESTART, "exited with the restart code %d once the user was away: %s" % (RESTART, code))
+        check(gone >= AWAY_MS / 1000, "not before the away time: %.1f s after the start" % gone)
+        run.log.flush()
+        log = plain(open(run.log.name).read())
+        check("kind=Update" in log and "restarting NovaOS" in log, "the log tells the story")
+    finally:
+        run.finish()
+
+
+if __name__ == "__main__":
+    main()

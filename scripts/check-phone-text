@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Isolated agentd + fake ACP + test-only loopback phone bridge.
+--keep leaves the synthetic fixture running until this process receives a signal.
+No user state, models, credentials, services, approvals, or desktop are used.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import headless_wait
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = Path(__file__).resolve().parent.parent
+# Test-only deadline: fake CLI and local socket answer immediately; this catches
+# hangs, including under build load. On failure finally terminates our children.
+STEP = 60
+
+
+class Link:
+    def __init__(self, path=None, port=None):
+        self.socket = socket.socket(socket.AF_INET if port else socket.AF_UNIX)
+        self.socket.settimeout(STEP)
+        self.socket.connect(("127.0.0.1", port) if port else str(path))
+        self.file = self.socket.makefile("rw")
+
+    def ask(self, message):
+        self.file.write(json.dumps(message) + "\n")
+        self.file.flush()
+        return self.next()
+
+    def next(self):
+        line = self.file.readline()
+        if not line:
+            raise RuntimeError("service closed the test connection")
+        return json.loads(line)
+
+    def close(self):
+        self.socket.shutdown(socket.SHUT_RDWR)
+        self.file.close()
+        self.socket.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin", type=Path, help="folder of nova-agentd and nova-phoned to check (default: built here, target/debug)")
+    parser.add_argument("--keep", action="store_true")
+    parser.add_argument("--serve", action="store_true", help="serve a fresh fixture without running destructive test restarts")
+    parser.add_argument("out", nargs="?", metavar="OUT_DIR", help="the folder scripts/check-ci gives each check; nothing is kept in it")
+    args = parser.parse_args()
+    if args.bin is None:
+        # The runner builds only the release (headless.yml): the binaries this check starts are built here, as check-phone-relay builds its own.
+        subprocess.run(["cargo", "build", "-q", "-p", "nova-agentd", "-p", "nova-phoned"], cwd=ROOT, check=True)
+        args.bin = ROOT / "target/debug"
+    def stop(_signum, _frame):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop)
+    run = Path(tempfile.mkdtemp(prefix="phone-text-"))
+    children = []
+    logs = []
+    try:
+        home, config, state, work = (run / p for p in ("home", "config", "state", "work"))
+        for p in (home, config / "nova", state, work, run / "bin", run / "runtime"):
+            p.mkdir(parents=True, exist_ok=True)
+        run.chmod(0o700)
+        # No real CLI can be discovered, even by background account/naming probes.
+        (run / "bin/python3").symlink_to(sys.executable)
+        # In a folder of the check's home, as check-agentd-decisions keeps it: in the agents' cage (nova_cage) the
+        # home's own files are read-only (#845), and so is /tmp when the home lies in it — the fake agent died at
+        # opening its log wherever the machine has no «Полный доступ» (the CI runner, #1897).
+        (home / "log").mkdir()
+        fake_log = home / "log/fake.jsonl"
+        fake_log.touch()
+        fake = ROOT / "scripts/fake-acp-agent"
+        agents = {"github": "off", "agents": [{"id": "fake-acp", "label": "Synthetic ACP",
+                  "command": sys.executable, "args": [str(fake)], "env": {"FAKE_ACP_LOG": str(fake_log)}}]}
+        (config / "nova/agents.json").write_text(json.dumps(agents))
+        env = {"HOME": str(home), "PATH": str(run / "bin"), "XDG_CONFIG_HOME": str(config),
+               "XDG_STATE_HOME": str(state), "XDG_RUNTIME_DIR": str(run / "runtime"),
+               "LANG": "C.UTF-8", "NOVA_AGENT_SOCKET": str(run / "agent.sock")}
+        # Read fake ACP's documented echo path before execution: this script only
+        # sends ordinary text, never its tool/command/task test triggers.
+        assert 'answer = "echo: " + words' in fake.read_text()
+        registry = run / "registry.json"
+        registry.write_text("[]")
+        phone_socket = run / "phone.sock"
+        agent_log = open(run / "agentd.log", "w")
+        logs.append(agent_log)
+        command = [str(args.bin.resolve() / "nova-agentd"), "--socket", env["NOVA_AGENT_SOCKET"],
+                   "--state", str(state / "agents"), "--test-phone-socket", str(phone_socket),
+                   "--test-phone-registry", str(registry)]
+        first_phone_start = True
+        def launch_agent():
+            nonlocal first_phone_start
+            startup = command + (["--test-phone-init", "yes"] if first_phone_start else [])
+            first_phone_start = False
+            process = subprocess.Popen(startup, env=env, cwd=work, stdout=agent_log, stderr=agent_log, start_new_session=True)
+            children.append(process)
+            def ready():
+                if not phone_socket.exists():
+                    return False
+                try:
+                    test = Link(path=phone_socket)
+                    test.close()
+                    return True
+                except OSError:
+                    return False
+            headless_wait.until(ready, "isolated phone socket is listening", waiting_on=(process,))
+            return process
+        service = launch_agent()
+        local = Link(path=env["NOVA_AGENT_SOCKET"])
+        roles = {"dispatcher": {"provider": "fake-acp"}, "tasks": {"provider": "fake-acp"}}
+        def project(name):
+            folder = work / name
+            folder.mkdir()
+            answer = local.ask({"op": "save_project", "project": {"id": "", "name": name,
+                               "folders": [str(folder)], "roles": roles}})
+            return answer["project"]["id"]
+        pa, second, pb = project("A"), project("B"), project("Forbidden")
+        sessions = local.ask({"op": "list"})["sessions"]
+        sid = next(s["id"] for s in sessions if s.get("project") == pa and s.get("role") == "dispatcher")
+        other = next(s["id"] for s in sessions if s.get("project") == pb and s.get("role") == "dispatcher")
+        # Synthetic question cards only, in this runtime, on the fake ACP CLI.
+        expected = {}
+        for project_id, label in [(pa, "A"), (second, "B"), (pb, "Forbidden")]:
+            task = local.ask({"op": "create", "provider": "fake-acp", "cwd": str(work / label),
+                              "autonomy": "ask", "role": "chat"})["id"]
+            watcher = Link(path=env["NOVA_AGENT_SOCKET"])
+            assert watcher.ask({"op": "attach", "id": task, "after": 0})["kind"] == "attached"
+            assert local.ask({"op": "say", "id": task, "text": "phone fixture question " + label})["kind"] == "ok"
+            while True:
+                event = watcher.next()
+                if event.get("entry", {}).get("item", {}).get("event", {}).get("type") == "approval":
+                    break
+            watcher.close()
+            title = "Синтетическая задача " + label
+            assert local.ask({"op": "rename", "id": task, "title": title})["kind"] == "ok"
+            decision = next(d for d in local.ask({"op": "decisions"})["decisions"] if d["id"] == task)
+            expected[project_id] = {"task": task, "title": title, "prompt": decision["text"]}
+        device, capability = "simulator-test-device", "synthetic-loopback-only-capability"
+        record = [{"device_id": device, "capability": capability, "allow_say": True, "projects": [pa, second]}]
+        def save_registry():
+            temporary = registry.with_suffix(".tmp")
+            temporary.write_text(json.dumps(record))
+            temporary.replace(registry)
+        save_registry()
+        proxy_log = open(run / "phoned.log", "w")
+        logs.append(proxy_log)
+        proxy = subprocess.Popen([str(args.bin.resolve() / "nova-phoned"), "--test-loopback", "0",
+                                  "--isolated-agent-socket", str(phone_socket)], env=env, cwd=work,
+                                 stdout=subprocess.PIPE, stderr=proxy_log, text=True, start_new_session=True)
+        children.append(proxy)
+        if not select.select([proxy.stdout], [], [], STEP)[0]:
+            raise RuntimeError("loopback bridge did not announce its port")
+        address = proxy.stdout.readline().strip()
+        port = int(address.rsplit(":", 1)[1])
+        fixture = {"host": "127.0.0.1", "port": port, "device_id": device, "capability": capability,
+                   "project": pa, "session": sid, "other_project": pb, "other_session": other,
+                   "runtime": str(run), "endpoint": "127.0.0.1:" + str(port), "device": device,
+                   "message": "simulator text " + run.name, "expected_response": "echo: simulator text " + run.name,
+                   "synthetic_device": True, "second_project": second}
+        fixture.update(task_title=expected[pa]["title"], question_prompt=expected[pa]["prompt"],
+                       task=expected[pa]["task"], second_task_title=expected[second]["title"],
+                       second_question_prompt=expected[second]["prompt"], second_task=expected[second]["task"])
+        (run / "fixture.json").write_text(json.dumps(fixture, indent=2))
+        print("Fixture ready: " + str(run / "fixture.json"), flush=True)
+        def connect():
+            link = Link(port=port)
+            assert link.ask({"request_id": "h", "op": "hello", "protocol": 1})["kind"] == "welcome"
+            assert link.ask({"request_id": "a", "op": "auth", "device_id": device, "capability": capability})["kind"] == "authenticated"
+            return link
+        if args.serve:
+            print("Serving synthetic fixture until SIGTERM: " + str(run / "fixture.json"), flush=True)
+            signal.pause()
+        unauthorized = Link(port=port)
+        assert unauthorized.ask({"request_id": "before", "op": "overview"})["code"] == "protocol"
+        assert unauthorized.ask({"request_id": "h", "op": "hello", "protocol": 1})["kind"] == "welcome"
+        assert unauthorized.ask({"request_id": "missing", "op": "overview"})["code"] == "unauthorized"
+        assert unauthorized.ask({"request_id": "bad", "op": "auth", "device_id": device, "capability": "wrong"})["code"] == "unauthorized"
+        unauthorized.close()
+        link = connect()
+        def request(op, **values):
+            return link.ask(dict(request_id="req-" + op, op=op, **values))
+        overview = request("overview")
+        assert {p["id"] for p in overview["projects"]} == {pa, second}, overview
+        for op in ("tasks", "questions"):
+            assert request(op, project=pb)["code"] == "forbidden"
+        for project_id in (pa, second):
+            tasks = request("tasks", project=project_id)
+            questions = request("questions", project=project_id)
+            assert tasks["request_id"] == "req-tasks" and questions["request_id"] == "req-questions"
+            assert [t["id"] for t in tasks["tasks"]] == [expected[project_id]["task"]], tasks
+            assert tasks["tasks"][0]["status"] == "waiting", tasks
+            assert [q["task"] for q in questions["questions"]] == [expected[project_id]["task"]], questions
+            question = questions["questions"][0]
+            assert question["prompt"] == expected[project_id]["prompt"]
+            assert question["options"] is None and question["revision"] is None
+        assert request("entries", project=pb, session=other, after=0)["code"] == "forbidden"
+        assert request("say", project=pa, session=other, text="forbidden", client_msg_id="bad")["code"] == "forbidden"
+        watch = connect()
+        watching = watch.ask({"request_id": "watch", "op": "watch", "project": pa, "session": sid, "after": 0})
+        assert watching["kind"] == "watching", watching
+        def say(key, text="phone isolated text"):
+            return request("say", project=pa, session=sid, text=text, client_msg_id=key)
+        assert say("once")["kind"] == "accepted"
+        entries = {}
+        while True:
+            event = watch.next()
+            assert event["request_id"] == "watch", event
+            entry = event["entry"]
+            entries[entry["seq"]] = entry
+            answered_target = any(e.get("text", "").endswith("echo: phone isolated text") for e in entries.values())
+            if entry["type"] == "turn_finished" and answered_target:
+                break
+        assert any(e.get("text", "").endswith("echo: phone isolated text") for e in entries.values()), entries
+        watch.close()
+        assert say("once")["kind"] == "accepted"
+        assert say("once", "changed")["code"] == "conflict"
+        replay = request("entries", project=pa, session=sid, after=0)
+        assert sum(e["type"] == "user" and e.get("text") == "phone isolated text" for e in replay["entries"]) == 1
+        # Initial Watch replays an already existing journal and is canceled by EOF.
+        replay_watch = connect()
+        assert replay_watch.ask({"request_id": "replay", "op": "watch", "project": pa, "session": sid, "after": 0})["kind"] == "watching"
+        assert replay_watch.next()["kind"] == "entry"
+        replay_watch.close()
+        for op in ("answer", "reply", "blob_get", "upload_begin", "create", "interrupt"):
+            assert request(op, project=pa, session=sid, approval="stale", proof="invalid")["code"] == "unsupported"
+        idle_watch = connect()
+        assert idle_watch.ask({"request_id": "idle-revoke", "op": "watch", "project": pa,
+                               "session": sid, "after": replay["last_seq"]})["kind"] == "watching"
+        record[0]["revoked"] = True
+        save_registry()
+        assert request("overview")["code"] == "unauthorized"
+        # No filesystem watcher exists in this test door: revocation by itself
+        # does NOT proactively close an idle Watch. Check without a timed sleep.
+        idle_watch.socket.setblocking(False)
+        try:
+            result = idle_watch.socket.recv(1, socket.MSG_PEEK)
+            raise AssertionError("idle Watch unexpectedly produced data/EOF: " + repr(result))
+        except BlockingIOError:
+            pass
+        idle_watch.socket.settimeout(STEP)
+        # The next journal event is rejected, rather than leaked to the revoked device.
+        assert local.ask({"op": "say", "id": sid, "text": "revoked watch event"})["kind"] == "ok"
+        denied = idle_watch.next()
+        assert denied["kind"] == "error" and denied["code"] == "unauthorized", denied
+        idle_watch.close()
+        record[0]["revoked"] = False
+        save_registry()
+        # Busy fake CLI: the same delivery id occupies exactly one durable queue item.
+        queued_session = local.ask({"op": "create", "provider": "fake-acp", "cwd": str(work / "A"),
+                                    "autonomy": "ask", "role": "chat"})["id"]
+        queue_watch = connect()
+        assert queue_watch.ask({"request_id": "queue-watch", "op": "watch", "project": pa,
+                                "session": queued_session, "after": 0})["kind"] == "watching"
+        assert request("say", project=pa, session=queued_session, text="sleep", client_msg_id="busy")["kind"] == "accepted"
+        while queue_watch.next()["entry"]["type"] != "turn_started":
+            pass
+        def concurrent_duplicate(_index):
+            sender = connect()
+            try:
+                return sender.ask({"request_id": "parallel", "op": "say", "project": pa,
+                                   "session": queued_session, "text": "queued duplicate", "client_msg_id": "queued-once"})
+            finally:
+                sender.close()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            answers = list(pool.map(concurrent_duplicate, range(4)))
+        assert all(a["kind"] == "accepted" for a in answers), answers
+        queued_info = next(s for s in local.ask({"op": "list"})["sessions"] if s["id"] == queued_session)
+        assert [q["text"] for q in queued_info["queued"]] == ["queued duplicate"], queued_info
+        assert local.ask({"op": "interrupt", "id": queued_session})["kind"] == "ok"
+        while queue_watch.next()["entry"]["type"] != "turn_finished":
+            pass
+        queue_watch.close()
+        # Lost acknowledgement: close after transmission; later repeat must not run twice.
+        lost = connect()
+        lost.file.write(json.dumps({"request_id": "lost", "op": "say", "project": pa, "session": sid,
+                                    "text": "lost ack", "client_msg_id": "lost-ack"}) + "\n")
+        lost.file.flush()
+        lost.close()
+        assert say("lost-ack", "lost ack")["kind"] == "accepted"
+        # Restart only our isolated service. Receipts in the same journal survive it.
+        link.close()
+        local.close()
+        os.killpg(service.pid, signal.SIGTERM)
+        service.wait(timeout=STEP)
+        phone_socket.unlink(missing_ok=True)
+        service = launch_agent()
+        link = connect()
+        assert say("once")["kind"] == "accepted"
+        # Inject a crash-boundary intent ONLY while isolated agentd is stopped.
+        link.close()
+        os.killpg(service.pid, signal.SIGTERM)
+        service.wait(timeout=STEP)
+        with open(state / "agents" / (str(sid) + ".jsonl"), "a") as journal:
+            journal.write(json.dumps({"phone_delivery": {"device": device, "project": pa, "session": sid,
+                          "client_msg_id": "ambiguous", "text": "never run", "accepted": False}}) + "\n")
+            journal.write(json.dumps({"phone_delivery": {"device": device, "project": pa, "session": sid,
+                          "client_msg_id": "legacy-accepted", "text": "never run legacy", "accepted": True}}) + "\n")
+        phone_socket.unlink(missing_ok=True)
+        service = launch_agent()
+        link = connect()
+        assert say("ambiguous", "never run")["code"] == "uncertain"
+        assert say("legacy-accepted", "never run legacy")["code"] == "uncertain"
+        local = Link(path=env["NOVA_AGENT_SOCKET"])
+        import phone_owner_checks
+        phone_owner_checks.check(Link, registry, phone_socket, record, pa, sid, STEP)
+        phone_owner_checks.scope_and_reduction(Link, registry, phone_socket, record, pa, second, sid,
+                                               local, str(work / "A"), STEP)
+        assert request("tasks", project=pa)["kind"] == "tasks"  # Separate registration unaffected.
+        methods = [json.loads(line) for line in fake_log.read_text().splitlines()]
+        prompts = [str(m) for m in methods if m.get("method") == "session/prompt"]
+        assert sum("phone isolated text" in p for p in prompts) == 1, prompts
+        assert sum("lost ack" in p for p in prompts) == 1, prompts
+        assert not any("never run" in p or "must not run" in p or "forbidden" in p for p in prompts), prompts
+        print("PASS: same session fake CLI answer, live/replay Watch, scope, revoke, unsupported approvals/files, dedup/lost ack/restart/uncertain", flush=True)
+        print("Fixture: " + str(run / "fixture.json"), flush=True)
+        if args.keep:
+            print("Synthetic loopback service retained; stop this check with SIGTERM to clean up.", flush=True)
+            signal.pause()
+        link.close()
+        local.close()
+        return 0
+    finally:
+        for process in reversed(children):
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=STEP)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+        for log in logs:
+            log.close()
+        print("Evidence: " + str(run), flush=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

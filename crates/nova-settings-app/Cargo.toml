@@ -1,0 +1,41 @@
+[package]
+name = "nova-settings-app"
+description = "NovaOS's Settings window (nova-settings): its own Wayland client drawing the compositor's Settings models over the control socket"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nova-settings"
+path = "src/main.rs"
+
+[dependencies]
+nova-log.workspace = true
+nova-panic.workspace = true
+nova-anim.workspace = true
+nova-app = { path = "../nova-app" }
+nova-edit.workspace = true
+nova-ipc.workspace = true
+nova-paint.workspace = true
+nova-settings.workspace = true
+nova-brain = { path = "../nova-brain" }
+# Settings → Телефон (src/phone): the projects from nova-agentd, the access file and the phone authority's client, the QR.
+nova-agent = { path = "../nova-agent" }
+nova-phone = { path = "../nova-phone", features = ["contract"] }
+nova-phone-access = { path = "../nova-phone-access" }
+nova-phone-feed = { path = "../nova-phone-feed" }
+qrcodegen = "1.8"
+# Settings → Телефон installs the phone service (src/phone/install.rs): `scripts/install-phone` of this release through nova-sudo.
+nova-launch.workspace = true
+nova-root = { path = "../nova-root" }
+nova-shell-ui.workspace = true
+nova-theme.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# The prints of its windows (`nova_app::prints`), for its tests only.
+nova-app = { path = "../nova-app", features = ["prints"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,99 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Make `novaos` a command: link scripts/nova-session into ~/.local/bin, which
+# Ubuntu's login shell puts on PATH. Then NovaOS starts from any text console
+# (Ctrl+Alt+F1…F6) with one word: novaos
+#
+# Once a release is installed (scripts/promote, docs/ROOT.md stage 3), `novaos`
+# is /usr/local/bin/novaos, root's copy, and this checkout stays at hand as
+# `novaos-dev` — a build from the working folder, with a «dev» badge.
+#
+#   install-novaos                  install the command
+#   install-novaos --autostart      also start NovaOS on every login at tty1
+#   install-novaos --no-autostart   stop starting it at login
+#
+# Autostart is a marked block in the login profile. Only tty1 starts the
+# desktop, the installed release when there is one, else this checkout; the
+# other consoles stay text, so a broken build can always be fixed from
+# Ctrl+Alt+F2. Leaving NovaOS returns to the tty1 shell. Run without
+# arguments, it brings a block written by an older copy of it up to date.
+set -eu
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+BIN_DIR="$HOME/.local/bin"
+BEGIN='# >>> NovaOS autostart (scripts/install-novaos) >>>'
+END='# <<< NovaOS autostart <<<'
+
+autostart=
+case "${1:-}" in
+    '') ;;
+    --autostart) autostart=on ;;
+    --no-autostart) autostart=off ;;
+    *) sed -n '12,14p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+
+# Where scripts/install-base puts the release's `novaos` (NOVA_INSTALLED: checks).
+INSTALLED="${NOVA_INSTALLED:-/usr/local/bin/novaos}"
+mkdir -p "$BIN_DIR"
+ln -sfn "$ROOT/scripts/nova-session" "$BIN_DIR/novaos-dev"
+echo "novaos-dev -> $ROOT/scripts/nova-session"
+if [ -x "$INSTALLED" ]; then
+    # ~/.local/bin comes first in PATH: a link of ours there would hide the release.
+    if [ -L "$BIN_DIR/novaos" ]; then
+        case "$(readlink "$BIN_DIR/novaos")" in
+            */scripts/nova-session) rm -f "$BIN_DIR/novaos" ;;
+        esac
+    fi
+    echo "novaos -> $INSTALLED (the installed release)"
+else
+    ln -sfn "$ROOT/scripts/nova-session" "$BIN_DIR/novaos"
+    echo "novaos -> $ROOT/scripts/nova-session"
+fi
+case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *) echo "Log in again so the shell finds $BIN_DIR, or run: export PATH=\"$BIN_DIR:\$PATH\"" ;;
+esac
+if [ ! -x "$INSTALLED" ] && [ ! -x "$ROOT/target/release/nova-comp" ]; then
+    echo "Build it first: cd $ROOT && cargo build --release"
+fi
+
+# bash reads only the first of these at login.
+profile="$HOME/.profile"
+for f in "$HOME/.bash_profile" "$HOME/.bash_login"; do
+    if [ -e "$f" ]; then profile="$f"; break; fi
+done
+# An autostart block written before: bring it up to date.
+if [ -z "$autostart" ] && [ -e "$profile" ] && grep -qxF "$BEGIN" "$profile"; then
+    autostart=on
+fi
+[ -n "$autostart" ] || exit 0
+if [ -e "$profile" ]; then
+    # Drop an earlier block, so running this again leaves exactly one.
+    tmp="$profile.novaos.$$"
+    sed "\\|^$BEGIN\$|,\\|^$END\$|d" "$profile" >"$tmp"
+    cat "$tmp" >"$profile"
+    rm -f "$tmp"
+fi
+if [ "$autostart" = off ]; then
+    echo "Autostart is off ($profile)"
+    exit 0
+fi
+# Start on a line of its own even if the file lacks a final newline.
+if [ -s "$profile" ] && [ -n "$(tail -c 1 "$profile")" ]; then
+    echo >>"$profile"
+fi
+cat >>"$profile" <<EOF
+$BEGIN
+# Logging in on tty1 starts the NovaOS desktop — the installed release, root's
+# (scripts/promote), when there is one, else the checkout; other consoles stay text.
+if [ "\$(tty 2>/dev/null)" = /dev/tty1 ] && [ -z "\${XDG_CURRENT_DESKTOP:-}" ]; then
+    if [ -x "$INSTALLED" ]; then
+        "$INSTALLED"
+    elif [ -x "\$HOME/.local/bin/novaos" ]; then
+        "\$HOME/.local/bin/novaos"
+    fi
+fi
+$END
+EOF
+echo "Autostart is on: logging in on tty1 starts NovaOS ($profile)"

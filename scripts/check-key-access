@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""How key presses count (Settings → Клавиатура → «Залипание и повторы»)
+and key repeat (Клавиатура → «Повтор клавиш»), as a real client hears them.
+
+The client is the Settings app itself: its field «Проверить» shows what it
+typed from the keys it got over Wayland, repeats included (`nova-app`
+repeats a held key as the compositor's repeat info says). Keys come from
+the headless backend's virtual keyboard (`nova-ctl keyboard`), the path of
+a keyboard device, so they pass the compositor's filter
+(`nova-comp/src/keyboard/access`) as a real keyboard's would:
+
+- off: Shift tapped, then «a», types «a» — the keys go as they are;
+- sticky keys: Shift tapped, then «a», types «A», and the next «a» is «a»;
+  five Shifts in a row switch sticky keys off (settings.json says so);
+- slow keys: a tap types nothing, a key held past the delay types (and
+  repeats if held on, as any key);
+- bounce keys: «a» pressed again 20 ms after it went up types once;
+- repeat: «a» held 1.2 s repeats many times more at «Быстро» than at
+  «Медленно», and the speed is kept in settings.json.
+
+Without the filter every one of these but the first fails.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-settings-app --bins
+    scripts/check-key-access [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/), NOVA_COMP and
+NOVA_CTL override them. Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1).
+The desktop runs in a private XDG_RUNTIME_DIR and config home: the desktop
+on the monitor is never touched.
+"""
+
+import json
+import os
+import socket
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, UI_WAIT, Checks, Desk, need, wait_for  # noqa: E402
+
+APP = os.path.join(RELEASE, "nova-settings")
+SIZE = (1920, 1440)
+# NOVA_KEY_ACCESS_THEME=dark: the same in the dark theme (its frames).
+SETTINGS = {"theme": os.environ.get("NOVA_KEY_ACCESS_THEME", "light"), "dust": False, "motion": False}
+CTRL = 29
+SHIFT, A = 42, 30
+# Slow keys' delay is 300 ms by default: a tap (20 ms) is far under it, a
+# hold of 0.45 s past it.
+SLOW_HOLD = 0.45
+# Held for repeats: 1.2 s is 50 repeats at the fastest and 2 at the slowest.
+REPEAT_HOLD = 1.2
+
+
+class Conn:
+    def __init__(self, d):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(UI_WAIT)
+        self.sock.connect(os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket))
+        self.file = self.sock.makefile("rb")
+
+    def ask(self, req):
+        self.sock.sendall(json.dumps(req).encode() + b"\n")
+        return json.loads(self.file.readline() or b"null")
+
+    def act(self, action):
+        return self.ask({"op": "settings_action", "action": action}).get("kind") == "ok"
+
+    def model(self, section):
+        return self.ask({"op": "settings_model", "section": section}).get("model", {}).get("model", {})
+
+
+def hits(d, what=""):
+    try:
+        return json.loads(d.ctl("hits", "--json", what).stdout) or []
+    except json.JSONDecodeError:
+        return []
+
+
+def saved(d):
+    try:
+        with open(os.path.join(d.config, "nova", "settings.json")) as f:
+            return json.load(f).get("keys", {})
+    except (OSError, ValueError):
+        return {}
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="key-access-")
+    need(APP, "nova-settings")
+    checks = Checks()
+    with Desk("ka", out, size=SIZE, settings=dict(SETTINGS)) as d:
+        c = Conn(d)
+        checks.check(c.ask({"op": "open_settings", "section": "keyboard"}).get("kind") == "ok", "Settings → Клавиатура opens")
+        text = lambda: c.model("keyboard").get("try_field", {}).get("text", "")
+
+        slow = [False]
+
+        def fresh(what):
+            """«Проверить» empty and with the keys; with slow keys on, Enter
+            is held past their delay, as a person would have to."""
+            field = wait_for(lambda: next(iter(hits(d, "TryFocus")), None))
+            if not checks.check(field is not None, "%s: «Проверить» is on the page" % what):
+                return False
+            d.click(field["x"] + field["w"] / 2, field["y"] + field["h"] / 2)
+            if slow[0]:
+                d.ctl("keyboard", "+28")
+                time.sleep(SLOW_HOLD)
+                d.ctl("keyboard", "-28")
+            else:
+                d.ctl("keyboard", "28")  # Enter empties it
+            d.settle()
+            return checks.check(wait_for(lambda: text() == "" and c.model("keyboard").get("try_field", {}).get("focused"), limit=10) is not None,
+                                "%s: «Проверить» is empty and has the keys: %r" % (what, text()))
+
+        def typed(what, want, *steps):
+            if not fresh(what):
+                return
+            for s in steps:
+                if isinstance(s, float):
+                    time.sleep(s)
+                else:
+                    d.ctl("keyboard", *s.split())
+            d.settle()
+            got = wait_for(lambda: (lambda t: t if len(t) >= len(want) else None)(text()), limit=5) or text()
+            d.settle()
+            got = text()
+            checks.check(got == want, "%s: typed %r (want %r)" % (what, got, want))
+
+        typed("all off", "aa", "%d" % SHIFT, "%d" % A, "%d" % A)
+
+        checks.check(c.act({"Toggle": "StickyKeys"}), "sticky keys switch on")
+        typed("sticky keys", "Aa", "%d" % SHIFT, "%d" % A, "%d" % A)
+        d.shot("keyboard-page")
+        # Ctrl latched, Shift locked: the capsule at the top right shows both.
+        d.ctl("keyboard", "%d" % CTRL, "%d" % SHIFT, "%d" % SHIFT)
+        d.settle()
+        d.shot("sticky-stuck")
+        # Ctrl again locks it, a third time lets it go; Shift a third time too.
+        d.ctl("keyboard", "%d" % CTRL, "%d" % CTRL, "%d" % SHIFT)
+        d.settle()
+        # Five Shifts: the switch goes off, and keys go as they are again.
+        if fresh("five Shifts"):
+            d.ctl("keyboard", *(["%d" % SHIFT] * 5))
+            d.settle()
+            checks.check(wait_for(lambda: c.model("key_access").get("sticky") is False, limit=5) is not None, "five Shifts switch sticky keys off")
+            checks.check(saved(d).get("sticky") is False, "…and settings.json says so: %r" % saved(d))
+        typed("sticky keys off again", "aa", "%d" % SHIFT, "%d" % A, "%d" % A)
+
+        checks.check(c.act({"Toggle": "SlowKeys"}), "slow keys switch on")
+        slow[0] = True
+        typed("slow keys: a tap", "", "%d" % A)
+        # Held past the delay it counts — and, held on (the release comes
+        # through a second nova-ctl), repeats as any held key: «a» at least once.
+        if fresh("slow keys: a hold"):
+            d.ctl("keyboard", "+%d" % A)
+            time.sleep(SLOW_HOLD)
+            d.ctl("keyboard", "-%d" % A)
+            d.settle()
+            got = text()
+            checks.check(got and set(got) == {"a"}, "slow keys: a hold types: %r" % got)
+        checks.check(c.act({"Toggle": "SlowKeys"}), "slow keys switch off")
+        slow[0] = False
+
+        checks.check(c.act({"Toggle": "BounceKeys"}), "bounce keys switch on")
+        typed("bounce keys: a quick second press", "a", "%d %d" % (A, A))
+        typed("bounce keys: past the interval", "aa", "%d" % A, 0.5, "%d" % A)
+        checks.check(c.act({"Toggle": "BounceKeys"}), "bounce keys switch off")
+
+        counts = {}
+        for name, place in (("fast", 1.0), ("slow", 0.0)):
+            c.act({"Set": [{"Key": "RepeatRate"}, place]})
+            c.act({"Let": {"Key": "RepeatRate"}})
+            if fresh("repeat %s" % name):
+                d.ctl("keyboard", "+%d" % A)
+                time.sleep(REPEAT_HOLD)
+                d.ctl("keyboard", "-%d" % A)
+                d.settle()
+                counts[name] = len(text())
+        checks.check(counts.get("fast", 0) >= 4 * max(counts.get("slow", 1), 1), "a held key repeats faster at «Быстро»: %r" % counts)
+        checks.check(saved(d).get("repeat_rate") == 2, "the speed is kept: %r" % saved(d))
+        d.shot("repeat")
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

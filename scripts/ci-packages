@@ -1,0 +1,95 @@
+# What scripts/ci-container installs in its Ubuntu 26.04: one package a line.
+# The build: compilers and the libraries the workspace links.
+build-essential
+clang
+libclang-dev
+pkg-config
+git
+curl
+ca-certificates
+sudo
+libudev-dev
+libinput-dev
+libseat-dev
+# NovaOS's bubblewrap where the system's is too old (scripts/build-bwrap).
+libcap-dev
+# libseat.pc asks for libsystemd.pc; 24.04 and 26.04 bring it along, 22.04 does not.
+libsystemd-dev
+libgbm-dev
+libxkbcommon-dev
+libwayland-dev
+libavcodec-dev
+libavformat-dev
+libavfilter-dev
+libavutil-dev
+libswscale-dev
+libswresample-dev
+libavdevice-dev
+libva-dev
+# The assembler of openh264's fast parts (the H.264 of a video region,
+# nova-remoted's video::h264): about three times faster with it.
+nasm
+# NovaOS's foot (scripts/build-foot): fcft 3.3 is in 26.04.
+meson
+ninja-build
+libfcft-dev
+libpixman-1-dev
+wayland-protocols
+libutf8proc-dev
+libfontconfig-dev
+libtllist-dev
+# The session: a bus, the agents' sandbox, fonts, Mesa's software EGL (llvmpipe).
+python3
+dbus
+dbus-daemon
+dbus-bin
+bubblewrap
+fontconfig
+fonts-dejavu-core
+# The session's own fonts (scripts/session-packages): the shell, Settings and
+# the apps draw in Inter, JetBrains Mono, IBM Plex, PT and Noto Color Emoji. Without them every line
+# fell back to DejaVu, wider: a banner cut its words (check-gpu-notice) and the
+# font choices of Settings were missing (check-settings-inventory), #1898.
+fonts-inter
+fonts-jetbrains-mono
+fonts-ibm-plex
+fonts-paratype
+fonts-noto-color-emoji
+libegl1
+libegl-mesa0
+libgles2
+libgl1-mesa-dri
+# Vulkan on the CPU (lavapipe) for wgpu: Remote Navision's client
+# (check-remote-app) draws with it. Without it wgpu falls back to its GL
+# backend on llvmpipe, where the apps' windows come out half drawn (T63).
+mesa-vulkan-drivers
+# What the scenarios start: X11 apps (Xwayland, xterm, xmessage), GTK 3 and
+# its Python bindings and tools, AT-SPI (check-a11y), zenity (GTK 4),
+# PipeWire (check-aec), greetd (check-greetd), tmux (check-keeper),
+# secret-tool (the voice and agent keys), gcr (the keyring prompt),
+# tesseract with Russian and English (nova-mcp's read_text: check-brain-clipboard).
+xwayland
+xterm
+x11-utils
+foot
+python3-gi
+gir1.2-gtk-3.0
+libgtk-3-bin
+# gio reads and checks the GTK bookmark version before Files saves it.
+libglib2.0-bin
+at-spi2-core
+zenity
+pipewire
+pipewire-bin
+wireplumber
+greetd
+tmux
+libsecret-tools
+libgcr-ui-3-1
+tesseract-ocr
+tesseract-ocr-rus
+tesseract-ocr-eng
+# A private loopback sshd and its keys (check-agentd-remote-settings: agents on
+# another computer over SSH).
+openssh-client
+openssh-server

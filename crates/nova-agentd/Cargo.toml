@@ -1,0 +1,80 @@
+[package]
+name = "nova-agentd"
+description = "System Brain's agent service: keeps Claude Code and Codex sessions running and journaled apart from the NovaOS windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# The production owner side of the phone contract (src/phone/owner), linked into the daemon by default. It starts
+# only when the user switched phone access on (~/.config/nova/phone.json) and the root authority is installed
+# (scripts/install-phone, with the user's consent): docs/phone/b2-production-plan.md R3–R5.
+default = ["phone-owner"]
+phone-owner = ["nova-phone/contract", "dep:nova-keep", "dep:rustls", "dep:rcgen", "dep:ring", "dep:zbus", "dep:nova-phone-feed", "dep:nova-phone-access", "dep:nova-private-dir", "dep:qrcodegen", "dep:nova-voice"]
+
+[dependencies]
+# Integrity of the isolated local authority store, not a production wire codec.
+sha2 = "0.10"
+nova-phone = { path = "../nova-phone" }
+# The owner's end of the relay's door (SCM_RIGHTS, the one implementation in the tree): only with `phone-owner`.
+nova-keep = { path = "../nova-keep", optional = true }
+# The owner's TLS 1.3 end and its keys (src/phone/owner/tls.rs, keys.rs): only with `phone-owner`.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"], optional = true }
+rcgen = { version = "=0.13.2", default-features = false, features = ["ring", "crypto"], optional = true }
+ring = { version = "0.17.14", optional = true }
+# The root authority on the system bus (src/phone/owner/bus.rs): only with `phone-owner`.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"], optional = true }
+nova-phone-access = { path = "../nova-phone-access", optional = true }
+nova-phone-feed = { path = "../nova-phone-feed", optional = true }
+# The owner's key directory (src/phone/owner/keys.rs): only with `phone-owner`.
+nova-private-dir = { path = "../nova-private-dir", optional = true }
+# The phone's voice: sound from and to the client through nova-voxd (src/phone/owner/run/talk): only with `phone-owner`.
+nova-voice = { path = "../nova-voice", optional = true }
+# The pairing QR printed by `nova-agentd phone-pair` (src/phone/owner/cli.rs): only with `phone-owner`.
+qrcodegen = { version = "1.8", optional = true }
+# The user's wall clock for repeating tasks (`hub/repeat.rs`).
+jiff = { workspace = true }
+nova-time = { workspace = true }
+nova-panic.workspace = true
+nova-agent = { path = "../nova-agent" }
+nova-keyring = { path = "../nova-keyring" }
+nova-cage = { path = "../nova-cage" }
+nova-child = { path = "../nova-child" }
+nova-host = { path = "../nova-host" }
+# A tool's big picture is made smaller before it is kept (`shots`).
+nova-image.workspace = true
+# The user's light or dark and the glass under a window, for the phone's opaque pictures (`phone/serve/opaque`).
+nova-theme.workspace = true
+nova-ipc = { path = "../nova-ipc" }
+nova-root = { path = "../nova-root" }
+nova-paths.workspace = true
+# Which spans of an agent's words are links to files, as the Помощник window shows them (`phone/serve/links`).
+nova-markdown.workspace = true
+nova-watch.workspace = true
+# What is installed past «Настроить» is checked as it would be there (`installs`).
+nova-vet.workspace = true
+nova-words.workspace = true
+libc = "0.2"
+regex = "1"
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+nova-keep = { path = "../nova-keep" }
+# The owner's modules are compiled for the tests without the feature too (src/phone/owner): their adapters' crates.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+nova-phone-feed = { path = "../nova-phone-feed" }
+nova-phone-access = { path = "../nova-phone-access" }
+nova-private-dir = { path = "../nova-private-dir", features = ["faults"] }
+qrcodegen = "1.8"
+nova-voice = { path = "../nova-voice" }
+# Signed D1 gateway tests only: no normal daemon listener/factory/export.
+nova-phone = { path = "../nova-phone", features = ["contract"] }
+ring = "0.17.14"
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "=0.13.2", default-features = false, features = ["ring", "crypto"] }
+
+[lints]
+workspace = true

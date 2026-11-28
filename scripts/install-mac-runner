@@ -1,0 +1,211 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Set up the GitHub Actions runner on the user's Mac (docs/CI-MAC.md), the
+# one .github/workflows/remote.yml builds Remote Navision's client on, from
+# the build server over ssh. The Mac is the user's own machine: everything lives in
+# one folder of their home (~/novaos-ci), nothing needs sudo, and their shell,
+# their ~/.rustup and ~/.cargo stay untouched.
+#
+#   scripts/install-mac-runner            Rust, the runner, its launchd agent
+#   scripts/install-mac-runner --status   what is there, and the runner on GitHub
+#   scripts/install-mac-runner --remove   stop, unregister, delete ~/novaos-ci
+#
+# NOVA_MAC_HOST is the Mac (user@address; else the line of
+# ~/.config/nova/mac-host, the build server's key), NOVA_RUNNER_REPO the
+# repo (set NOVA_RUNNER_REPO explicitly). The Mac's address and login live on the
+# build server, not here: this script ships in every release
+# (scripts/check-public). Run again to move
+# to a new toolchain (RUST_TOOLCHAIN of ci.yml) or a new runner: what is
+# there already stays. The registration token comes from `gh` (an admin of
+# the repo) and reaches the Mac on ssh's stdin, never a command line.
+set -eu
+cd "$(dirname "$0")/.."
+
+HOST="${NOVA_MAC_HOST:-$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/nova/mac-host" 2>/dev/null || true)}"
+REPO="${NOVA_RUNNER_REPO:?Set the repository that owns your runner}"
+NAME=mac-runner
+LABEL=novaos-mac
+
+die() { printf 'install-mac-runner: %s\n' "$*" >&2; exit 1; }
+
+# --- On the Mac (this file, copied there) ------------------------------------
+if [ "${1:-}" = --on-mac ]; then
+    shift
+    BASE="$HOME/novaos-ci"
+    RUNNER="$BASE/runner"
+    AGENT=com.novaos.ci-runner
+    PLIST="$HOME/Library/LaunchAgents/$AGENT.plist"
+    export RUSTUP_HOME="$BASE/rustup" CARGO_HOME="$BASE/cargo"
+    case "$1" in
+    status)
+        echo "== $BASE"; du -sh "$BASE"/* 2>/dev/null || echo "нет"
+        [ -x "$CARGO_HOME/bin/rustup" ] && "$CARGO_HOME/bin/rustup" toolchain list
+        echo "== launchd"; launchctl print "gui/$(id -u)/$AGENT" 2>/dev/null | grep -E '^\s*(state|pid|last exit code) ' || echo "агент не загружен"
+        exit 0 ;;
+    remove)
+        launchctl bootout "gui/$(id -u)/$AGENT" 2>/dev/null || true
+        rm -f "$PLIST"
+        if [ -f "$RUNNER/.runner" ]; then
+            read -r t
+            (cd "$RUNNER" && ACTIONS_RUNNER_INPUT_TOKEN=$t ./config.sh remove --unattended)
+        fi
+        rm -rf "$BASE"
+        echo "Mac-раннер снят, $BASE удалён."
+        exit 0 ;;
+    # The token first: nothing after this reads ssh's stdin by mistake.
+    install) toolchain=$2 tarball=$3 ghzip=$4; read -r t || t= ;;
+    *) die "не знаю $1" ;;
+    esac
+
+    mkdir -p "$BASE/target" "$BASE/cache" "$BASE/logs" "$RUNNER"
+
+    # Rust: rustup-init of rust-lang.org, checked by its sha256, into ~/novaos-ci only.
+    if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
+        url=https://static.rust-lang.org/rustup/dist/aarch64-apple-darwin/rustup-init
+        tmp=$(mktemp -d)
+        curl -fsSL --retry 4 -o "$tmp/rustup-init" "$url"
+        want=$(curl -fsSL --retry 4 "$url.sha256" | cut -d' ' -f1)
+        got=$(shasum -a 256 "$tmp/rustup-init" | cut -d' ' -f1)
+        [ "$want" = "$got" ] || die "rustup-init: не тот хэш ($got, ждали $want)"
+        chmod +x "$tmp/rustup-init"
+        "$tmp/rustup-init" -y --no-modify-path --profile minimal --default-toolchain none </dev/null
+        rm -rf "$tmp"
+    fi
+    "$CARGO_HOME/bin/rustup" toolchain install "$toolchain" --profile minimal -c clippy
+    "$CARGO_HOME/bin/rustup" default "$toolchain"
+
+    # gh, for the release job (remote.yml publishes the dmg from the Mac):
+    # GitHub CLI's own build, in ~/novaos-ci/bin, its config in ~/novaos-ci.
+    if [ -f "$BASE/$ghzip" ]; then
+        rm -rf "$BASE/gh"
+        mkdir -p "$BASE/gh" "$BASE/bin"
+        unzip -q -o "$BASE/$ghzip" -d "$BASE/gh"
+        rm -f "$BASE/$ghzip"
+        ln -sf "$(ls -d "$BASE"/gh/gh_*/bin/gh | head -n1)" "$BASE/bin/gh"
+    fi
+
+    # The runner: unpacked once; a newer one updates itself.
+    if [ ! -x "$RUNNER/config.sh" ]; then
+        tar -xzf "$BASE/$tarball" -C "$RUNNER"
+    fi
+    rm -f "$BASE/$tarball"
+    if [ ! -f "$RUNNER/.runner" ]; then
+        [ -n "$t" ] || die "нет токена регистрации"
+        (cd "$RUNNER" && ACTIONS_RUNNER_INPUT_TOKEN=$t ./config.sh --unattended \
+            --url "https://github.com/$REPO" --name "$NAME" --labels "$LABEL" \
+            --work "$BASE/work" --replace)
+    fi
+    # Its jobs' world, after the registration, whose env.sh writes both files
+    # from this shell's (the runner reads .env and .path at start): Rust of
+    # ~/novaos-ci, the build kept in ~/novaos-ci/target from job to job
+    # (outside the checkout, which the checkout cleans), the fonts of the dmg
+    # kept, and builds on 8 of the 10 cores.
+    cat >"$RUNNER/.env" <<EOF
+RUSTUP_HOME=$RUSTUP_HOME
+CARGO_HOME=$CARGO_HOME
+CARGO_TARGET_DIR=$BASE/target
+FONT_CACHE=$BASE/cache/fonts
+CARGO_BUILD_JOBS=8
+NOVA_MAC_RUNNER=$BASE
+GH_CONFIG_DIR=$BASE/gh-config
+LANG=en_US.UTF-8
+EOF
+    printf '%s\n' "$CARGO_HOME/bin:$BASE/bin:/usr/bin:/bin:/usr/sbin:/sbin" >"$RUNNER/.path"
+
+    # runsvc.sh, as the runner's own svc.sh puts it: restarts the runner after its updates.
+    cp "$RUNNER/bin/runsvc.sh" "$RUNNER/runsvc.sh"
+    chmod +x "$RUNNER/runsvc.sh"
+
+    # The launchd agent of the user: starts at login and again if it ends.
+    # A guest on the user's Mac: QoS «utility» (the scheduler lets anything
+    # the user does go first, P-cores stay usable when they are idle), nice
+    # 10, and disk I/O at utility priority. Not taskpolicy -b: on the M1 Max
+    # that is the two E-cores only, and a build takes many times longer.
+    mkdir -p "$(dirname "$PLIST")"
+    cat >"$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- NovaOS's GitHub Actions runner (scripts/install-mac-runner, docs/CI-MAC.md). -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$AGENT</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/sbin/taskpolicy</string><string>-c</string><string>utility</string>
+    <string>-d</string><string>utility</string>
+    <string>$RUNNER/runsvc.sh</string>
+  </array>
+  <key>WorkingDirectory</key><string>$RUNNER</string>
+  <key>EnvironmentVariables</key>
+  <dict><key>ACTIONS_RUNNER_SVC</key><string>1</string></dict>
+  <key>Nice</key><integer>10</integer>
+  <key>LowPriorityIO</key><true/>
+  <key>ProcessType</key><string>Standard</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string>$BASE/logs/runner.log</string>
+  <key>StandardErrorPath</key><string>$BASE/logs/runner.log</string>
+</dict>
+</plist>
+EOF
+    # bootout returns before the old agent is gone, and bootstrap then fails
+    # (5: I/O error): wait for it, as long as the runner takes to stop.
+    if launchctl bootout "gui/$(id -u)/$AGENT" 2>/dev/null; then
+        while launchctl print "gui/$(id -u)/$AGENT" >/dev/null 2>&1; do sleep 1; done
+    fi
+    launchctl bootstrap "gui/$(id -u)" "$PLIST"
+    echo "Mac-раннер $NAME работает: $BASE"
+    exit 0
+fi
+
+# --- On the build server ------------------------------------------------------
+[ -n "$HOST" ] || die "какой Mac: NOVA_MAC_HOST=user@адрес или эта строка в ~/.config/nova/mac-host"
+command -v gh >/dev/null || die "нет gh"
+gh auth status >/dev/null 2>&1 || die "gh не вошёл: gh auth login"
+token() {
+    gh api -X POST "repos/$REPO/actions/runners/$1-token" --jq .token \
+        || die "GitHub не дал токен ($1): нужен admin в $REPO"
+}
+mac() { ssh -o BatchMode=yes "$HOST" "$@"; }
+mac true || die "нет ssh к $HOST"
+mac 'mkdir -p ~/novaos-ci'
+scp -q "$0" "$HOST:novaos-ci/install-mac-runner"
+
+case "${1:-}" in
+--status)
+    mac 'sh ~/novaos-ci/install-mac-runner --on-mac status'
+    echo "== GitHub"
+    gh api "repos/$REPO/actions/runners" --jq ".runners[] | select(.name == \"$NAME\") | \"\(.name) \(.status) busy=\(.busy) \([.labels[].name] | join(\",\"))\""
+    exit 0 ;;
+--remove)
+    token remove | mac 'sh ~/novaos-ci/install-mac-runner --on-mac remove'
+    exit 0 ;;
+"") ;;
+*) sed -n '10,12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+
+toolchain=$(sed -n 's/^  RUST_TOOLCHAIN: "\(.*\)"/\1/p' ci/reference/workflows/ci.yml)
+[ -n "$toolchain" ] || die "не нашёл RUST_TOOLCHAIN в ci.yml"
+version=$(gh api repos/actions/runner/releases/latest --jq .tag_name) || die "не узнал версию runner"
+version=${version#v}
+tarball="actions-runner-osx-arm64-$version.tar.gz"
+if ! mac 'test -x ~/novaos-ci/runner/config.sh'; then
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    echo "Скачиваю runner $version…"
+    gh release download "v$version" --repo actions/runner --pattern "$tarball" --dir "$tmp"
+    scp -q "$tmp/$tarball" "$HOST:novaos-ci/$tarball"
+fi
+gh_version=$(gh api repos/cli/cli/releases/latest --jq .tag_name) || die "не узнал версию gh"
+ghzip="gh_${gh_version#v}_macOS_arm64.zip"
+if ! mac "test -x ~/novaos-ci/gh/${ghzip%.zip}/bin/gh"; then
+    tmp=${tmp:-$(mktemp -d)}
+    trap 'rm -rf "$tmp"' EXIT
+    gh release download "$gh_version" --repo cli/cli --pattern "$ghzip" --dir "$tmp"
+    scp -q "$tmp/$ghzip" "$HOST:novaos-ci/$ghzip"
+fi
+# A token only when the runner is not registered yet: it lives an hour.
+if mac 'test -f ~/novaos-ci/runner/.runner'; then echo; else token registration; fi \
+    | mac "sh ~/novaos-ci/install-mac-runner --on-mac install '$toolchain' '$tarball' '$ghzip'"

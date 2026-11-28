@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check speech recognition behind its trait (the STT rework,
+../stt-adapters-3cc6ef): an engine other than Soniox hears a dictation, the
+dictionary (docs/VOICE.md, «Словарь») rewrites what it heard just as it
+does Soniox's, and Settings → Голосовой ввод offers the choice of engine.
+
+The second engine here is a scripted one, so nothing is recorded or sent:
+the check expects nova-voxd to honour `NOVA_STT_SCRIPT=<file>` — its
+recognition then "hears" the file's lines one phrase each, with no
+microphone, network or key, through the same dictation path (pauses,
+dictionary, `final`). The rework's own fake engine (`stt/fake.rs`) is for
+unit tests only; until the binary names NOVA_STT_SCRIPT this check SKIPs
+(exit 77) and says which NOVA_STT_* names it did find.
+
+How: nova-voxd is started alone on pipes, as the compositor starts it
+(nova_voice::wire), with a private config home holding dictionary.json
+(«Novision» heard as «на Vision») and a private runtime folder and no
+session bus (neither the user's PipeWire nor the keyring is reached); a
+session is started and stopped and its `final` text read. Then a headless
+NovaOS opens Settings at Голосовой ввод (`--settings`, the section found by
+its dictation-key button) and `nova-ctl hits` must show the engine choice.
+
+    cargo build --release --workspace --bins --examples
+    scripts/check-stt-adapter [OUT_DIR]
+"""
+
+import json
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, UI_WAIT, Checks, Desk, need, skip, wait_for  # noqa: E402
+
+VOXD = os.environ.get("NOVA_VOXD") or os.path.join(RELEASE, "nova-voxd")
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="stt-adapter-")
+os.makedirs(OUT, exist_ok=True)
+SCRIPT_VAR = b"NOVA_STT_SCRIPT"
+# Settings → Голосовой ввод by its index in SETTINGS_SECTIONS on main; the
+# settings rework may move it, so the page is checked by what it shows.
+VOICE_SECTION = 9
+SECTIONS = 16
+HEARD = "Мы называем это на Vision"
+WANT = "Мы называем это Novision"
+# The service greets and acks at once ("an overdue ack means the service
+# hangs"); under load (90+) a start may take seconds.
+ACK_WAIT = 20.0
+# A scripted phrase is "heard" at once; the dictation still waits for the
+# pause it is set to (PAUSE_MS) before the phrase is final. Generous for load.
+TEXT_WAIT = 30.0
+PAUSE_MS = 800
+ENGINE_HIT = re.compile(r"stt|engine|recogn", re.I)
+
+
+class Voxd:
+    """nova-voxd on pipes, JSON lines both ways."""
+
+    def __init__(self, env):
+        self.log = open(os.path.join(OUT, "nova-voxd.log"), "w")
+        self.p = subprocess.Popen([VOXD], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
+        self.buf = b""
+
+    def send(self, req):
+        self.p.stdin.write(json.dumps(req).encode() + b"\n")
+        self.p.stdin.flush()
+
+    def next(self, until):
+        while b"\n" not in self.buf:
+            left = until - time.time()
+            if left <= 0 or not select.select([self.p.stdout], [], [], left)[0]:
+                return None
+            chunk = os.read(self.p.stdout.fileno(), 65536)
+            if not chunk:
+                return None
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(line)
+
+    def until(self, pred, limit):
+        """Messages until one `pred` likes (returned with all seen), or the limit."""
+        seen, until = [], time.time() + limit
+        while True:
+            msg = self.next(until)
+            if msg is None:
+                return None, seen
+            seen.append(msg)
+            if pred(msg):
+                return msg, seen
+
+    def close(self):
+        self.p.stdin.close()  # the service ends with its stdin
+        try:
+            self.p.wait(timeout=10)  # it stops its session and exits; a hang is killed
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+        self.log.close()
+
+
+def event(msg, name):
+    e = msg.get("event") if msg.get("kind") == "event" else None
+    return e.get(name) if isinstance(e, dict) else (e == name or None)
+
+
+def dictation(c, home):
+    print("an engine other than Soniox hears, the dictionary rewrites")
+    config = os.path.join(home, "config")
+    os.makedirs(os.path.join(config, "nova"))
+    with open(os.path.join(config, "nova", "dictionary.json"), "w") as f:
+        json.dump({"words": [{"word": "Novision", "heard": ["на Vision", "нова вижн"]}]}, f, ensure_ascii=False)
+    script = os.path.join(home, "heard.txt")
+    with open(script, "w") as f:
+        f.write(HEARD + "\n")
+    rt = os.path.join(home, "rt")  # nova-voxd makes no sockets: any length will do
+    os.makedirs(rt, mode=0o700)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("NOVA_", "DBUS_", "PIPEWIRE", "SONIOX", "OPENAI", "XAI"))}
+    env.update(HOME=home, XDG_CONFIG_HOME=config, XDG_RUNTIME_DIR=rt, DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent",
+               NOVA_STT_SCRIPT=script)
+    v = Voxd(env)
+    try:
+        hello, _ = v.until(lambda m: m.get("kind") == "hello", ACK_WAIT)
+        c.check(hello is not None, "nova-voxd greets: %s" % hello)
+        v.send({"op": "start", "id": 1, "options": {"pause_after_ms": PAUSE_MS, "keepalive_ms": 10000, "quiet_peak": 600, "utterances": True}})
+        ack, _ = v.until(lambda m: m.get("kind") == "ack" and m.get("id") == 1, ACK_WAIT)
+        c.check(ack is not None, "the session is acked")
+        heard, seen = v.until(lambda m: event(m, "utterance") or event(m, "hypothesis") or event(m, "error"), TEXT_WAIT)
+        c.check(heard is not None and not event(heard, "error"), "the scripted engine is heard: %s" % (heard,))
+        v.send({"op": "stop", "id": 1})
+        final, more = v.until(lambda m: event(m, "final") is not None or event(m, "error"), TEXT_WAIT)
+        text = event(final, "final") if final else None
+        with open(os.path.join(OUT, "voxd-messages.json"), "w") as f:
+            json.dump(seen + more, f, ensure_ascii=False, indent=1)
+        c.check(text is not None, "a final text comes: %s" % (final,))
+        c.check(bool(text) and "Novision" in text and "на Vision" not in text,
+                "the dictionary rewrote it: «%s» (want «%s»)" % (text, WANT))
+        c.check(v.p.poll() is None, "the service lives")
+    finally:
+        v.close()
+
+
+def voice_page(desk):
+    """The presses of the page shown, when it is Голосовой ввод."""
+    actions = [h["action"] for h in desk.ctl_json("hits") or []]
+    return actions if any("CaptureVoiceTrigger" in a for a in actions) else None
+
+
+def settings(c, home):
+    print("Settings → Голосовой ввод offers the engine")
+    # The page asks the voice service about keys: a fake one, so the
+    # keyring and the providers stay out of it.
+    fake = os.path.join(home, "nova-voxd-fake")
+    with open(fake, "w") as f:
+        f.write("#!/bin/sh\nexec %s --fake \"$@\"\n" % VOXD)
+    os.chmod(fake, 0o755)
+    section = None
+    for n in [VOICE_SECTION] + [i for i in range(SECTIONS) if i != VOICE_SECTION]:
+        with Desk("stt%d" % n, os.path.join(OUT, "settings-%d" % n), args=("--settings", str(n)), env={"NOVA_VOXD": fake}) as d:
+            # Other sections only need to be told apart from it: a third of the wait.
+            page = wait_for(lambda: voice_page(d), UI_WAIT if n == VOICE_SECTION else UI_WAIT / 3, d.alive)
+            if not page:
+                continue
+            section = n
+            d.settle()
+            d.shot("voice-input")
+            engines = [a for a in page if ENGINE_HIT.search(a)]
+            print("  Голосовой ввод is --settings %d; its presses: %s" % (n, ", ".join(sorted(set(page)))))
+            c.check(len(engines) >= 2, "the engine is chosen there: %s" % engines)
+            break
+    c.check(section is not None, "a Settings section with the dictation key (Голосовой ввод) opens")
+
+
+def main():
+    need(VOXD, "nova-voxd")
+    data = open(VOXD, "rb").read()
+    if SCRIPT_VAR not in data:
+        found = sorted(set(m.decode() for m in re.findall(rb"NOVA_STT_[A-Z_]+", data)))
+        skip("nova-voxd has no scripted recognition engine (%s); NOVA_STT_* names in it: %s"
+             % (SCRIPT_VAR.decode(), ", ".join(found) or "none"))
+    c = Checks()
+    home = tempfile.mkdtemp(prefix="stt-adapter-home-")
+    try:
+        dictation(c, home)
+        settings(c, home)
+    finally:
+        shutil.rmtree(home, True)
+    c.finish(OUT)
+
+
+if __name__ == "__main__":
+    main()

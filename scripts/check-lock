@@ -1,0 +1,281 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Check NovaOS's own lock screen (crates/nova-comp/src/lock/own.rs,
+# docs/adr/0003-login-window.md) on a headless NovaOS:
+#   - `nova-ctl lock` locks; the desktop is refused to the socket meanwhile;
+#   - a wrong password says so and keeps it locked, the right one opens it
+#     (a stand-in nova-auth next to a copy of the compositor: no real
+#     password in a script);
+#   - a crash while locked comes back locked on the same screen, which the
+#     password opens;
+#   - the real nova-auth (PAM) turns a wrong password down;
+#   - logind's Lock locks it, its Unlock opens it, and logind hears the
+#     LockedHint back (a stand-in logind on a private bus: fake_logind);
+#   - `nova-comp --greeter` (the login screen) hands the password to greetd
+#     (a stand-in speaking greetd-ipc(7)) and, once it passes, has greetd
+#     start the session and exits.
+# Frames of the screen go to $NOVA_CHECK_OUT (else a temporary folder that
+# is removed), to look at.
+#
+#   cargo build --release -p nova-comp -p nova-ctl -p nova-auth --bins
+#   cargo build --release -p nova-auth --example fake_logind
+#   scripts/check-lock
+#
+# Needs a GPU render node.
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
+COMP="${NOVA_COMP:-$TARGET/release/nova-comp}"
+CTL="${NOVA_CTL:-$TARGET/release/nova-ctl}"
+AUTH="${NOVA_AUTH:-$TARGET/release/nova-auth}"
+LOGIND="$TARGET/release/examples/fake_logind"
+for b in "$COMP" "$CTL" "$AUTH" "$LOGIND"; do
+    [ -x "$b" ] || { echo "not built: $b (cargo build --release -p nova-comp -p nova-ctl -p nova-auth --bins && cargo build --release -p nova-auth --example fake_logind)" >&2; exit 1; }
+done
+
+T=$(mktemp -d -p "$XDG_RUNTIME_DIR" lock-XXXX)
+OUT="${NOVA_CHECK_OUT:-$T/frames}"
+mkdir -p "$OUT" "$T/stand-in" "$T/real" "$T/config/nova"
+pid=
+cleanup() {
+    [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+    rm -rf "$T"
+}
+trap cleanup EXIT
+
+# The compositor finds nova-auth next to itself: one copy with a stand-in
+# that takes «right», one with the real program.
+cp "$COMP" "$T/stand-in/nova-comp"
+cat >"$T/stand-in/nova-auth" <<'EOF'
+#!/bin/sh
+read -r p || true
+if [ "$p" = right ]; then echo ok; else echo "say Пароль не подошёл (заглушка)"; echo denied; fi
+EOF
+chmod +x "$T/stand-in/nova-auth"
+cp "$COMP" "$AUTH" "$T/real/"
+
+export XDG_RUNTIME_DIR="$T" XDG_CONFIG_HOME="$T/config" XDG_STATE_HOME="$T/state" NOVA_WAYLAND_SOCKET=wayland-lock
+export NOVA_COMP_SOCKET="$T/nova/comp-wayland-lock.sock"
+unset WAYLAND_DISPLAY
+
+failed=0
+ok() { echo "  ok    $1"; }
+bad() { echo "  FAIL  $1${2:+: $2}"; failed=$((failed + 1)); }
+
+start() {
+    "$1/nova-comp" ${COMP_ARGS:-} --backend headless --size 1280x800 --tokens "$ROOT/design/tokens.json" >>"$T/comp.log" 2>&1 &
+    pid=$!
+    n=0
+    until "$CTL" version >/dev/null 2>&1; do
+        n=$((n + 1))
+        if [ "$n" -gt 100 ] || ! kill -0 "$pid" 2>/dev/null; then
+            echo "nova-comp did not start; its log:" >&2
+            cat "$T/comp.log" >&2
+            exit 1
+        fi
+        sleep 0.1
+    done
+}
+stop() {
+    kill "${1:--TERM}" "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    pid=
+}
+# Evdev codes: «right», «wrong», Enter.
+right="19 23 34 35 20"
+wrong="17 19 24 49 34"
+enter=28
+# The log as text: a line appears once the check answered (PAM waits ~3 s after a wrong password).
+logged() {
+    n=0
+    until sed 's/\x1b\[[0-9;]*m//g' "$T/comp.log" | grep -c "$1" | grep -qx "${2:-1}"; do
+        n=$((n + 1))
+        [ "$n" -le 100 ] || return 1
+        sleep 0.1
+    done
+}
+locked() { ! "$CTL" windows >/dev/null 2>&1; }
+
+start "$T/stand-in"
+if out=$("$CTL" lock 2>&1); then ok "nova-ctl lock locks"; else bad "nova-ctl lock locks" "$out"; fi
+locked && ok "the desktop is refused to the socket while locked" || bad "the desktop is refused while locked"
+"$CTL" screenshot "$OUT/locked.png" >/dev/null 2>&1 && ok "a frame of the lock screen: $OUT/locked.png" || bad "a frame of the lock screen"
+# shellcheck disable=SC2086
+"$CTL" keyboard $wrong $enter >/dev/null
+logged "password was wrong" && ok "a wrong password is turned down" || bad "a wrong password is turned down"
+"$CTL" screenshot "$OUT/wrong.png" >/dev/null 2>&1 || true
+locked && ok "and the screen stays locked" || bad "and the screen stays locked"
+# shellcheck disable=SC2086
+"$CTL" keyboard $right $enter >/dev/null
+logged "session unlocked by password" && ok "the right password opens it" || bad "the right password opens it"
+"$CTL" windows >/dev/null 2>&1 && ok "and the desktop answers again" || bad "and the desktop answers again"
+
+"$CTL" lock >/dev/null
+stop -9
+[ -e "$T/nova/comp-wayland-lock.locked" ] && ok "a crash while locked leaves the mark" || bad "a crash while locked leaves the mark"
+start "$T/stand-in"
+locked && ok "the next NovaOS comes up locked" || bad "the next NovaOS comes up locked"
+"$CTL" screenshot "$OUT/after-crash.png" >/dev/null 2>&1 || true
+# shellcheck disable=SC2086
+"$CTL" keyboard $right $enter >/dev/null
+logged "session unlocked by password" 2 && ok "and its own screen opens with the password" || bad "and its own screen opens with the password"
+[ ! -e "$T/nova/comp-wayland-lock.locked" ] && ok "the unlock removes the mark" || bad "the unlock removes the mark"
+stop
+
+start "$T/real"
+"$CTL" lock >/dev/null
+# shellcheck disable=SC2086
+"$CTL" keyboard $wrong $enter >/dev/null
+logged "password was wrong" 2 && ok "PAM (the real nova-auth) turns a wrong password down" || bad "PAM turns a wrong password down"
+locked && ok "and the screen stays locked" || bad "and the screen stays locked"
+stop
+
+# The field as macOS shows it: Alt+Shift switches the layout right there
+# (the badge says RU), Caps Lock shows its sign, a character wakes the
+# screen and is typed.
+start "$T/stand-in"
+"$CTL" lock >/dev/null
+"$CTL" keyboard +56 +42 -42 -56 58 30 >/dev/null
+sleep 0.3
+"$CTL" screenshot "$OUT/layout-caps.png" >/dev/null 2>&1 && ok "a frame of the field in RU with Caps Lock: $OUT/layout-caps.png" || bad "a frame of the field in RU with Caps Lock"
+"$CTL" keyboard 1 1 >/dev/null
+sleep 0.3
+"$CTL" screenshot "$OUT/rest-again.png" >/dev/null 2>&1 || true
+stop
+
+# logind: a private bus standing for the system one, a stand-in logind on it.
+if command -v dbus-daemon >/dev/null 2>&1; then
+    dbus-daemon --session --nofork --print-address >"$T/bus.address" 2>/dev/null &
+    bus=$!
+    n=0
+    until [ -s "$T/bus.address" ] || [ "$n" -gt 50 ]; do n=$((n + 1)); sleep 0.1; done
+    export DBUS_SYSTEM_BUS_ADDRESS="$(head -1 "$T/bus.address")"
+    mkfifo "$T/logind.in"
+    "$LOGIND" <"$T/logind.in" >"$T/logind.out" 2>&1 &
+    logind=$!
+    exec 3>"$T/logind.in"
+    n=0
+    until grep -q ready "$T/logind.out" 2>/dev/null || [ "$n" -gt 50 ]; do n=$((n + 1)); sleep 0.1; done
+    # The real nova-auth's run above ended locked: this one starts unlocked.
+    rm -f "$T/nova/comp-wayland-lock.locked"
+    COMP_ARGS=--logind start "$T/stand-in"
+    hinted() {
+        n=0
+        until [ "$(grep -c "^hint $1\$" "$T/logind.out")" -ge "$2" ] || [ "$n" -gt 100 ]; do n=$((n + 1)); sleep 0.1; done
+        [ "$(grep -c "^hint $1\$" "$T/logind.out")" -ge "$2" ]
+    }
+    # The compositor connects on a thread: Lock is sent once it is there.
+    n=0
+    until grep -q "^hint false$" "$T/logind.out" || [ "$n" -gt 100 ]; do n=$((n + 1)); sleep 0.1; done
+    grep -q "^hint false$" "$T/logind.out" && ok "once connected, logind hears the screen is open" || bad "once connected, logind hears the screen is open" "$(cat "$T/logind.out")"
+    echo lock >&3
+    logged "logind asks to lock the session" && ok "logind's Lock locks the session" || bad "logind's Lock locks the session"
+    locked && ok "and the desktop is hidden" || bad "and the desktop is hidden"
+    hinted true 1 && ok "logind hears LockedHint true" || bad "logind hears LockedHint true" "$(cat "$T/logind.out")"
+    echo unlock >&3
+    logged "logind asks to unlock the session" && ok "logind's Unlock opens NovaOS's own lock" || bad "logind's Unlock opens NovaOS's own lock"
+    hinted false 2 && ok "logind hears LockedHint false" || bad "logind hears LockedHint false" "$(cat "$T/logind.out")"
+    "$CTL" windows >/dev/null 2>&1 && ok "and the desktop answers again" || bad "and the desktop answers again"
+    # The lock before sleep: logind waits for the locked screen, then for
+    # nothing; after the wake it waits again (said N times so far).
+    said() {
+        n=0
+        until [ "$(grep -c "^$1\$" "$T/logind.out")" -ge "$2" ] || [ "$n" -gt 100 ]; do n=$((n + 1)); sleep 0.1; done
+        [ "$(grep -c "^$1\$" "$T/logind.out")" -ge "$2" ]
+    }
+    said "inhibit sleep delay" 1 && ok "the sleep waits for NovaOS from the start" || bad "the sleep waits for NovaOS from the start" "$(cat "$T/logind.out")"
+    grep -q "^released$" "$T/logind.out" && bad "the sleep waits until it is asked for" "$(cat "$T/logind.out")" || ok "the sleep waits until it is asked for"
+    echo sleep >&3
+    logged "the machine is going to sleep: locking the session first" && ok "going to sleep locks the session" || bad "going to sleep locks the session"
+    locked && ok "and the desktop is hidden before the sleep" || bad "and the desktop is hidden before the sleep"
+    said released 1 && ok "the sleep goes on once the locked screen is shown" || bad "the sleep goes on once the locked screen is shown" "$(cat "$T/logind.out")"
+    hinted true 2 && ok "logind hears LockedHint true" || bad "logind hears LockedHint true" "$(cat "$T/logind.out")"
+    echo wake >&3
+    said "inhibit sleep delay" 2 && ok "after the wake the next sleep waits again" || bad "after the wake the next sleep waits again" "$(cat "$T/logind.out")"
+    "$CTL" windows >/dev/null 2>&1 && bad "the machine wakes locked" || ok "the machine wakes locked"
+    echo sleep >&3
+    logged "the machine is going to sleep: locked already" && ok "asleep again while locked: nothing to lock" || bad "asleep again while locked: nothing to lock"
+    said released 2 && ok "and the sleep does not wait" || bad "and the sleep does not wait" "$(cat "$T/logind.out")"
+    echo wake >&3
+    echo unlock >&3
+    hinted false 3 && ok "unlocked after the wake" || bad "unlocked after the wake" "$(cat "$T/logind.out")"
+    stop
+    exec 3>&-
+    kill "$logind" "$bus" 2>/dev/null || true
+    unset DBUS_SYSTEM_BUS_ADDRESS
+else
+    echo "  skip  logind (no dbus-daemon)"
+fi
+
+# A stand-in greetd: takes «right» for any user, writes what it was asked to start.
+cat >"$T/greetd.py" <<'EOF'
+import json, socket, struct, sys
+path, started = sys.argv[1], sys.argv[2]
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(path)
+srv.listen(1)
+open(path + ".ready", "w").close()
+conn, _ = srv.accept()
+def recv(n):
+    b = b""
+    while len(b) < n:
+        c = conn.recv(n - len(b))
+        if not c:
+            sys.exit(0)
+        b += c
+    return b
+def send(obj):
+    body = json.dumps(obj).encode()
+    conn.sendall(struct.pack("=I", len(body)) + body)
+while True:
+    req = json.loads(recv(struct.unpack("=I", recv(4))[0]))
+    t = req["type"]
+    if t == "create_session":
+        send({"type": "auth_message", "auth_message_type": "secret", "auth_message": "Password: "})
+    elif t == "post_auth_message_response":
+        if req.get("response") == "right":
+            send({"type": "success"})
+        else:
+            send({"type": "error", "error_type": "auth_error", "description": "pam_authenticate: AUTH_ERR"})
+    elif t == "start_session":
+        with open(started, "w") as f:
+            f.write(" ".join(req["cmd"]) + "\n" + " ".join(req["env"]) + "\n")
+        send({"type": "success"})
+    else:
+        send({"type": "success"})
+EOF
+python3 -I "$T/greetd.py" "$T/greetd.sock" "$T/started" &
+greetd=$!
+n=0
+until [ -e "$T/greetd.sock.ready" ] || [ "$n" -gt 50 ]; do n=$((n + 1)); sleep 0.1; done
+GREETD_SOCK="$T/greetd.sock" "$T/stand-in/nova-comp" --greeter --session /usr/local/bin/novaos --backend headless --size 1280x800 --tokens "$ROOT/design/tokens.json" >>"$T/comp.log" 2>&1 &
+pid=$!
+n=0
+until "$CTL" version >/dev/null 2>&1 || [ "$n" -gt 100 ]; do n=$((n + 1)); sleep 0.1; done
+locked && ok "the login screen shows nothing of a desktop" || bad "the login screen shows nothing of a desktop"
+"$CTL" screenshot "$OUT/greeter.png" >/dev/null 2>&1 && ok "a frame of the login screen: $OUT/greeter.png" || bad "a frame of the login screen"
+# shellcheck disable=SC2086
+"$CTL" keyboard $wrong $enter >/dev/null
+logged "password was wrong" 3 && ok "greetd turns a wrong password down" || bad "greetd turns a wrong password down"
+# shellcheck disable=SC2086
+"$CTL" keyboard $right $enter >/dev/null
+n=0
+while kill -0 "$pid" 2>/dev/null && [ "$n" -le 100 ]; do n=$((n + 1)); sleep 0.1; done
+if kill -0 "$pid" 2>/dev/null; then
+    bad "the right password ends the login screen"
+else
+    wait "$pid" && ok "the right password ends the login screen" || bad "the login screen ends cleanly"
+    pid=
+fi
+grep -qx "env -u XDG_CURRENT_DESKTOP /usr/local/bin/novaos" "$T/started" 2>/dev/null && ok "greetd is asked to start NovaOS" || bad "greetd is asked to start NovaOS" "$(cat "$T/started" 2>/dev/null)"
+grep -qx "NOVA_LOGIN=greeter XDG_CURRENT_DESKTOP=NovaOS" "$T/started" 2>/dev/null && ok "with what keeps ~/.profile from starting it twice" || bad "with NOVA_LOGIN and XDG_CURRENT_DESKTOP"
+kill "$greetd" 2>/dev/null || true
+
+if [ "$failed" -gt 0 ]; then
+    echo "check-lock: $failed failed; log: $T/comp.log"
+    trap - EXIT
+    exit 1
+fi
+echo "check-lock: all passed"

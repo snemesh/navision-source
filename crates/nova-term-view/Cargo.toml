@@ -1,0 +1,15 @@
+[package]
+name = "nova-term-view"
+description = "A terminal an app draws itself: a screen model behind a trait (alacritty_terminal as its adapter), keys as bytes, and a nova-keeper session read on a thread of its own"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alacritty_terminal = { version = "0.26", default-features = false }
+libc = "0.2"
+nova-keep = { path = "../nova-keep" }
+tracing.workspace = true
+
+[lints]
+workspace = true

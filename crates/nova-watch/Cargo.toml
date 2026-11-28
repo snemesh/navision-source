@@ -1,0 +1,13 @@
+[package]
+name = "nova-watch"
+description = "NovaOS file watching: folders and files followed by kernel events (inotify), through deletion, renames and mounts, with no polling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = "0.2"
+tracing.workspace = true
+
+[lints]
+workspace = true

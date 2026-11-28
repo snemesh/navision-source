@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Checks of the candidate phone contract (trust layer, application documents, decisions) and independent OpenSSL
+verification of every retained vector. The file keeps its historical name; nothing here is a released wire.
+--serve runs the A4 owner fixture on 127.0.0.1 (private HOME/state, fake agent, public test keys) and probes it
+from a separate client process; --keep then serves until this runner gets a signal. NOT production / NOT canonical.
+Without --keep the probe also pulls the fixture's revoke lever during a live Watch (terminal for the run); with
+--keep it leaves the device live for the client's own tests.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+import subprocess
+import shutil
+import signal
+import tempfile
+import headless_wait
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def integer(raw):
+    value = raw.lstrip(b'\0') or b'\0'
+    if value[0] & 128:
+        value = b'\0' + value
+    return b'\x02' + bytes([len(value)]) + value
+
+
+def build_test(command, name, evidence):
+    built = subprocess.run(command + ['--no-run', '--message-format=json'], cwd=ROOT, capture_output=True, text=True)
+    artifact = None
+    log = built.stderr
+    for line in built.stdout.splitlines():
+        item = json.loads(line)
+        if item.get('reason') == 'compiler-message':
+            log += item['message'].get('rendered', '')
+        if item.get('reason') == 'compiler-artifact' and item.get('executable') and item['target']['name'] == name:
+            artifact = Path(item['executable'])
+    (evidence / (name + '-build.log')).write_text(log.rstrip() + '\n')
+    assert built.returncode == 0 and artifact, name
+    return artifact
+
+
+def private_env(root):
+    for name in ['home', 'runtime', 'config', 'state', 'tmp', 'work']:
+        (root / name).mkdir(parents=True, exist_ok=True, mode=0o700)
+    return dict(HOME=str(root / 'home'), PATH=os.defpath, LANG='C.UTF-8', TMPDIR=str(root / 'tmp'),
+                XDG_RUNTIME_DIR=str(root / 'runtime'), XDG_CONFIG_HOME=str(root / 'config'), XDG_STATE_HOME=str(root / 'state'))
+
+
+def source():
+    head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    dirty = subprocess.run(['git', 'status', '--porcelain', '--untracked-files=no'], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    return head + ('-dirty' if dirty else '')
+
+
+def serve(args, evidence):
+    backend = build_test(['cargo', 'test', '-j', '4', '-p', 'nova-agentd', '--bin', 'nova-agentd'], 'nova-agentd', evidence)
+    run = Path(tempfile.mkdtemp(prefix='phone-d1-serve-')); run.chmod(0o700)
+    fixture_root = run / 'fixture'; fixture_root.mkdir(mode=0o700)
+    env = private_env(run / 'owner'); env.update(NOVA_D1_SERVE_ROOT=str(fixture_root), NOVA_D1_SERVE_SOURCE=source(),
+                                                 NOVA_D1_SERVE_PORT=str(args.port))
+    log = open(evidence / 'serve.log', 'w')
+    owner = subprocess.Popen([str(backend), '--ignored', '--exact', 'phone::d1_fixture::serve::serve_fixture', '--nocapture'],
+                             cwd=run / 'owner/work', env=env, stdin=subprocess.PIPE, stdout=log, stderr=log, start_new_session=True)
+    def stop(*_):
+        raise SystemExit(0)  # `finally` closes the fixture's stdin and reaps it (no wait inside the handler).
+    signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGINT, stop)
+    try:
+        headless_wait.until(lambda: (fixture_root / 'fixture.json').exists(), 'the fixture wrote fixture.json', waiting_on=(owner,))
+        fixture = json.loads((fixture_root / 'fixture.json').read_text())
+        (evidence / 'fixture.json').write_text(json.dumps(fixture, indent=2) + '\n')
+        probe_env = private_env(run / 'probe'); probe_env['NOVA_D1_SERVE_ROOT'] = str(fixture_root)
+        probe_env['NOVA_D1_PROBE_REVOKE'] = 'no' if args.keep else 'yes'
+        probe = subprocess.run([str(backend), '--ignored', '--exact', 'phone::d1_fixture::serve::serve_probe', '--nocapture'],
+                               cwd=run / 'probe/work', env=probe_env, capture_output=True, text=True)
+        (evidence / 'probe.log').write_text((probe.stdout + probe.stderr).rstrip() + '\n')
+        assert probe.returncode == 0, probe.stdout + probe.stderr
+        manifest = {'production': False, 'canonical_release': False, 'source': env['NOVA_D1_SERVE_SOURCE'],
+                    'binary_sha256': hashlib.sha256(backend.read_bytes()).hexdigest(), 'endpoint': fixture['endpoint'],
+                    'revision': fixture['revision'], 'control': fixture['control']['port'], 'revoke_probed': not args.keep,
+                    'fixture': str(fixture_root / 'fixture.json'), 'probe': 'passed', 'state': 'removed when the runner exits'}
+        (evidence / 'serve-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+        print(json.dumps(manifest), flush=True)
+        if args.keep:
+            print('serving until SIGTERM/SIGINT; fixture: ' + manifest['fixture'], flush=True)
+            owner.wait()
+    finally:
+        if not owner.stdin.closed:
+            owner.stdin.close()
+        owner.wait(); log.close()
+        shutil.rmtree(run, ignore_errors=True)  # Disposable owner state; the evidence copy stays.
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--evidence', type=Path, help='where the logs and the manifest go (default: OUT_DIR, else target/check-phone-d1)')
+    parser.add_argument('out', nargs='?', type=Path, metavar='OUT_DIR', help='as --evidence: the folder scripts/check-ci gives each check')
+    parser.add_argument('--backend', action='store_true', help='also run actual signed TLS/Hub/ledger and subprocess crash recovery checks')
+    parser.add_argument('--serve', action='store_true', help='A4: run the loopback owner fixture and probe it from another process')
+    parser.add_argument('--keep', action='store_true', help='with --serve: keep serving until a signal')
+    parser.add_argument('--port', type=int, default=0, help='with --serve: loopback port (0 = any free)')
+    args = parser.parse_args()
+    evidence = (args.evidence or args.out or ROOT / 'target/check-phone-d1').resolve(); evidence.mkdir(parents=True, exist_ok=True)
+    if args.serve:
+        return serve(args, evidence)
+    command = ['cargo', 'test', '-j', '4', '-p', 'nova-phone', '--features', 'contract', '--test', 'd1_artifact']
+    artifact = build_test(command, 'd1_artifact', evidence)
+    private = Path(tempfile.mkdtemp(prefix='phone-d1-'))
+    env = private_env(private)
+    result = subprocess.run([str(artifact), '--test-threads=4'], cwd=private / 'work', env=env, capture_output=True, text=True)
+    (evidence / 'artifact-tests.log').write_text((result.stdout + result.stderr).rstrip() + '\n')
+    assert result.returncode == 0
+    client_bin = build_test(['cargo', 'test', '-j', '4', '-p', 'nova-phone', '--features', 'contract', '--test', 'd1_client'], 'd1_client',
+                            evidence)
+    result = subprocess.run([str(client_bin), '--test-threads=4'], cwd=private / 'work', env=env, capture_output=True, text=True)
+    (evidence / 'client-tests.log').write_text((result.stdout + result.stderr).rstrip() + '\n')
+    assert result.returncode == 0
+    client_summary = re.search(r'test result: ok. (\d+) passed', result.stdout)
+    backend_results = None
+    if args.backend:
+        backend = build_test(['cargo', 'test', '-j', '4', '-p', 'nova-agentd', '--bin', 'nova-agentd'], 'nova-agentd', evidence)
+        result = subprocess.run([str(backend), 'phone::d1_fixture::', '--test-threads=4'], cwd=private / 'work', env=env,
+                                capture_output=True, text=True)
+        (evidence / 'backend-tests.log').write_text((result.stdout + result.stderr).rstrip() + '\n')
+        assert result.returncode == 0
+        summary = re.search(r'test result: ok. (\d+) passed; 0 failed; (\d+) ignored', result.stdout)
+        assert summary
+        backend_results = dict(tests_passed=int(summary[1]), helpers_ignored_in_primary=int(summary[2]), actual_process_crashes=0, recoveries=0,
+                               binary_sha256=hashlib.sha256(backend.read_bytes()).hexdigest())
+        for stage in ['intent', 'hub']:
+            root = private / ('crash-' + stage)
+            child_env = private_env(root)
+            child_env.update(NOVA_D1_CRASH_ROOT=str(root / 'owner-state'), NOVA_D1_CRASH_STAGE=stage)
+            for helper, code in [('process_crash_helper', 86), ('process_recovery_helper', 0)]:
+                result = subprocess.run([str(backend), '--ignored', '--exact', 'phone::d1_fixture::tests::' + helper, '--nocapture'],
+                                        cwd=root / 'work', env=child_env, capture_output=True, text=True)
+                (evidence / (stage + '-' + helper + '.log')).write_text((result.stdout + result.stderr).rstrip() + '\n')
+                assert result.returncode == code, (stage, helper)
+            backend_results['actual_process_crashes'] += 1
+            backend_results['recoveries'] += 1
+    # Candidate trust layer (declaration, pairing, key roles): its own tests and the same independent OpenSSL pass.
+    trust_bin = build_test(['cargo', 'test', '-j', '4', '-p', 'nova-phone', '--features', 'contract', '--test', 'trust'], 'trust', evidence)
+    result = subprocess.run([str(trust_bin), '--test-threads=4'], cwd=private / 'work', env=env, capture_output=True, text=True)
+    (evidence / 'trust-tests.log').write_text((result.stdout + result.stderr).rstrip() + '\n')
+    assert result.returncode == 0
+    trust_file = ROOT / 'crates/nova-phone/tests/trust/vectors.json'
+    trust = json.loads(trust_file.read_text())
+    for value in trust['positive']:
+        value['case'] = value['name']  # positives also get the «one changed byte» pass below
+    data = json.loads((ROOT / 'crates/nova-phone/tests/d1_artifact/vectors.json').read_text())
+    media = json.loads((ROOT / 'crates/nova-phone/tests/d1_artifact/media_vectors.json').read_text())
+    targets = json.loads((ROOT / 'crates/nova-phone/tests/d1_artifact/targets_vectors.json').read_text())
+    decisions_file = ROOT / 'crates/nova-phone/tests/d1_artifact/decision_vectors.json'
+    decisions = json.loads(decisions_file.read_text())
+    checks = 0
+    with tempfile.TemporaryDirectory(prefix='d1-public-vectors-') as temporary:
+        directory = Path(temporary)
+        for value in (data['positive'] + data['negative'] + media['positive'] + media['negative']
+                      + targets['positive'] + targets['negative'] + trust['positive'] + trust['negative']
+                      + decisions['positive'] + decisions['negative']):
+            frame = bytes.fromhex(value['frame']); n = value.get('preimage_len', len(frame) - 64)
+            public = bytes.fromhex(value['public']); signature = frame[n:]
+            prefix = '302a300506032b6570032100' if value['algorithm'] == 1 else '3059301306072a8648ce3d020106082a8648ce3d030107034200'
+            (directory / 'public').write_bytes(bytes.fromhex(prefix) + public)
+            if value['algorithm'] == 2 and value.get('signature_encoding') != 'DER':
+                fields = integer(signature[:32]) + integer(signature[32:]); signature = b'\x30' + bytes([len(fields)]) + fields
+            (directory / 'sig').write_bytes(signature)
+            for changed in [False, True] if 'case' in value else [False]:
+                message = bytearray(frame[:n])
+                if changed:
+                    message[-1] ^= 1
+                (directory / 'message').write_bytes(message)
+                if value['algorithm'] == 1:
+                    command = ['pkeyutl', '-verify', '-pubin', '-inkey', 'public', '-keyform', 'DER', '-rawin', '-in', 'message', '-sigfile', 'sig']
+                else:
+                    command = ['dgst', '-sha256', '-keyform', 'DER', '-verify', 'public', '-signature', 'sig', 'message']
+                verified = subprocess.run(['openssl', *command], cwd=directory, capture_output=True,
+                                          env={'PATH': os.defpath, 'HOME': str(directory), 'OPENSSL_CONF': '/dev/null'}).returncode == 0
+                assert verified == (value.get('crypto_valid', True) and not changed), value.get('name', value.get('case'))
+                checks += 1
+    manifest = {'canonical_release': False, 'candidate': True, 'openssl_checks': checks,
+                'positive': len(data['positive']), 'negative': len(data['negative']),
+                'media_positive': len(media['positive']), 'media_negative': len(media['negative']),
+                'media_vectors_sha256': hashlib.sha256((ROOT / 'crates/nova-phone/tests/d1_artifact/media_vectors.json').read_bytes()).hexdigest(),
+                'targets_positive': len(targets['positive']), 'targets_negative': len(targets['negative']),
+                'targets_vectors_sha256': hashlib.sha256((ROOT / 'crates/nova-phone/tests/d1_artifact/targets_vectors.json').read_bytes()).hexdigest(),
+                'trust_candidate': {'positive': len(trust['positive']), 'negative': len(trust['negative']),
+                                    'vectors_sha256': hashlib.sha256(trust_file.read_bytes()).hexdigest()},
+                'decisions': {'positive': len(decisions['positive']), 'negative': len(decisions['negative']),
+                              'vectors_sha256': hashlib.sha256(decisions_file.read_bytes()).hexdigest()},
+                'private_runtime': str(private), 'backend': backend_results,
+                'client_adapter_tests': int(client_summary[1]),
+                'vectors_sha256': hashlib.sha256((ROOT / 'crates/nova-phone/tests/d1_artifact/vectors.json').read_bytes()).hexdigest()}
+    (evidence / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    print(json.dumps(manifest))
+
+
+if __name__ == '__main__':
+    main()

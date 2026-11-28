@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Frames and numbers of the Помощник window on a headless NovaOS with
+`fake_agentd` — the «before» and «after» of its move to Claude Code's
+layout (`docs/TEST-PLAN.md`, «Помощник как Claude Code»; the baseline is
+`docs/test-baseline/brain/`, compared by `scripts/check-brain`).
+
+Scenes (fake_agentd's canned sessions): an empty new chat; a chat with a
+plan, diffs and an edit waiting for a permission (session 4); a dangerous
+permission (session 3, `rm -rf`); the Диспетчер with its tasks (session 6);
+session 4 in a window too narrow for the sidebar. Each in the light and the
+dark theme: a frame of the window (`<scene>-<theme>.png`).
+
+For each scene, in the light theme, the window's numbers:
+- `first_frame_ms`: spawn to its first committed buffer (WAYLAND_DEBUG);
+- `rss_kb`: VmRSS once it has settled;
+- idle over IDLE seconds with nothing happening: `idle_commits` (frames it
+  drew: must be 0), `idle_wakeups` (context switches of all its threads),
+  `idle_cpu_ticks`. The rule (CLAUDE.md §2): what wakes it when the user
+  does nothing? Nothing;
+- `relayout_ms`: the median, over RESIZES widths, of a configure (a new
+  size from the compositor) to the commit of the frame laid out and drawn
+  at it — the window's own frame time for a whole re-layout;
+- `relayout_p95_ms`.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/brain-look [--themes light,dark] [--scenes NAMES] OUT_DIR
+
+Writes OUT_DIR/look.json and the frames. Needs a GPU render node,
+dbus-run-session and gdbus (the window gets a session bus of its own, as
+in a session: without one its accessibility would idle differently).
+"""
+
+import json
+import os
+import statistics
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import (Desk, metric, own_session_bus, proc_cpu_ticks, proc_rss_kb,  # noqa: E402
+                           proc_wakeups, wait_for)
+
+# name: (nova-brain arguments, fake_agentd with the Диспетчер, window width)
+SCENES = {
+    "empty": (["--new"], False, 1500),
+    "plan-diff": (["--session", "4"], False, 1500),
+    "approval": (["--session", "3"], False, 1500),
+    "dispatcher": (["--session", "6"], True, 1500),
+    "narrow": (["--session", "4"], False, 560),
+}
+HEIGHT = 900
+# The idle window: long enough for a 1 Hz timer (a clock, a blink) to show
+# as wakeups, short enough for ten scenes. bench-scenes measures 5 s too.
+IDLE = 5.0
+# Widths the window is given one after another for `relayout_ms`: each a
+# whole new layout (sidebar, transcript width, panes' room).
+RESIZES = (1400, 1200, 1000, 820, 1300, 1100, 900, 1500)
+
+
+def relayout(b, d):
+    """configure → commit of each resize, ms."""
+    got = []
+    for w in RESIZES:
+        t0 = time.monotonic()
+        b.place(40, 50, w, HEIGHT)
+        conf = next((t for t in b.wire.configures if t >= t0), None)
+        if conf is None:
+            continue
+        # The commit of that size comes once the window has laid it out;
+        # `place` waited for the surface to have the width, so it is there.
+        commit = next((t for t in b.wire.commits if t >= conf), None)
+        if commit is not None:
+            got.append((commit - conf) * 1000)
+    return got
+
+
+def scene(name, theme, out, measure):
+    from brain_desk import Brain
+    args, dispatcher, width = SCENES[name]
+    res = {}
+    with Desk("lk%d" % os.getpid(), os.path.join(out, "%s-%s" % (name, theme)), size=(1600, 1000),
+              settings={"theme": theme, "dust": False}) as d:
+        b = Brain(d, dispatcher=dispatcher)
+        t0 = time.monotonic()
+        win = b.open(args, wire=measure)
+        if not win:
+            return {"error": "the window did not open"}
+        b.place(40, 50, width, HEIGHT)
+        d.settle()
+        # With the frame: the window body is glass the compositor draws under
+        # it, so without the frame the dark theme reads as light text on nothing.
+        d.shot(os.path.join("..", "%s-%s" % (name, theme)), "--window", win["id"], "--frame")
+        if not measure:
+            return res
+        pid = b.p.pid
+        wait_for(lambda: b.wire.first_commit, alive=lambda: b.p.poll() is None)
+        if b.wire.first_commit:
+            res["first_frame_ms"] = round((b.wire.first_commit - t0) * 1000, 1)
+        # Settled: the screen stopped changing; then nothing is done for IDLE s.
+        d.settle()
+        res["rss_kb"] = proc_rss_kb(pid)
+        w0, c0, i0 = proc_wakeups(pid), proc_cpu_ticks(pid), time.monotonic()
+        time.sleep(IDLE)  # the idle window itself: nothing may happen in it
+        i1 = time.monotonic()
+        res["idle_wakeups"] = proc_wakeups(pid) - w0
+        res["idle_cpu_ticks"] = proc_cpu_ticks(pid) - c0
+        res["idle_commits"] = b.wire.commits_between(i0, i1)
+        lat = relayout(b, d)
+        if lat:
+            lat.sort()
+            res["relayout_ms"] = round(statistics.median(lat), 1)
+            res["relayout_p95_ms"] = round(lat[min(len(lat) - 1, int(len(lat) * 0.95))], 1)
+            res["relayout_samples"] = len(lat)
+        res["alive"] = b.p.poll() is None
+        b.close()
+    return res
+
+
+def main():
+    own_session_bus()
+    args = sys.argv[1:]
+    themes, names = ["light", "dark"], list(SCENES)
+    while args and args[0].startswith("--"):
+        flag = args.pop(0)
+        if flag == "--themes":
+            themes = args.pop(0).split(",")
+        elif flag == "--scenes":
+            names = args.pop(0).split(",")
+        else:
+            raise SystemExit("unknown option %s\n%s" % (flag, __doc__))
+    if len(args) != 1:
+        raise SystemExit(__doc__)
+    out = os.path.abspath(args[0])
+    os.makedirs(out, exist_ok=True)
+    res = {"meta": {"date": time.strftime("%Y-%m-%d %H:%M"), "load": os.getloadavg(), "idle_s": IDLE, "resizes": RESIZES},
+           "scenes": {}}
+    for name in names:
+        for theme in themes:
+            print("  %s %s" % (name, theme), flush=True)
+            got = scene(name, theme, out, measure=(theme == themes[0]))
+            if got:
+                res["scenes"][name] = got
+                for k, v in got.items():
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        metric("brain_%s_%s" % (name.replace("-", "_"), k), v, "")
+            res.setdefault("frames", []).append("%s-%s.png" % (name, theme))
+    with open(os.path.join(out, "look.json"), "w") as f:
+        json.dump(res, f, indent=1, ensure_ascii=False)
+    bad = [n for n, r in res["scenes"].items() if r.get("error") or not r.get("alive", True)]
+    print("look: %s" % os.path.join(out, "look.json"))
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main()

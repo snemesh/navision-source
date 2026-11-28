@@ -1,0 +1,993 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Remote Navision's client draws the server's desktop as the server does
+(docs/REMOTE.md): a headless `nova-comp --backend remote` with a test window,
+`nova-remote attach` as SSH starts it, and the real client app
+(`remote-navision --shot`, no window, on any GPU adapter: lavapipe or
+llvmpipe on a runner) connected on loopback. The client's picture is held
+against the server's own screenshot of the same scene (`nova-ctl
+screenshot`):
+
+- the client connects, gets the scene and the window's pixels and draws;
+- the client draws the Dock itself, laid out from the server's model
+  (`scene::local`), not the server's prims;
+- the client draws the top bar, the windows' frames and the open power
+  menu itself, the windows posed on its own clock and their pixels placed
+  where it put them;
+- outside the window (its pixels scroll on their own, so the two pictures
+  catch different frames of it) the two pictures agree: the wallpaper, the
+  top bar, the Dock and the window frames the client laid out, text, glass
+  and shadows, within a few levels where the two GPUs round a blend
+  differently;
+- the same with the control centre open, and again with the command bar
+  open on a query (`nova-ctl`), each a client that connects to them open:
+  the client draws them itself from their models, and its picture is the
+  server's;
+- then NovaOS's ten apps, one at a time, the test window closed: Files,
+  Brain, Disks, Editor, Monitor, Shot, View, Settings, Programs and the
+  polkit dialog, each opened as `check-remote-app.d/fixtures.py` says
+  (its test polkit request, nova-disks's fake udisks, Brain with no
+  agent, files made for the rest). For each, a client with no window
+  that draws the apps itself (`remote_probe`, `reconnect draws`) gets
+  the app's window as its scene (`AppFrame`): the first frame whole, no
+  tiles after it (its opening commit may be pixels, as in
+  check-remote's `scene_window`); then the client's picture of it
+  (`--shot`) is the server's screenshot within LEVELS, the app's window
+  included;
+- which apps send frames with nothing done to them: after an app came to
+  rest, the frames it sends in QUIET_WATCH_S with no input (its own
+  motion the client cannot draw: a graph, a caret); and again with
+  «Меньше движения» off, the frames from its first to rest (motion
+  that goes as the server's frames, not the client's);
+- nothing panicked.
+
+Numbers (METRIC lines): the share of pixels off per picture; bytes per
+frame of Files's list scrolled by a row (`remote_files_scroll_bytes`, the
+arrow key down past the last visible row: each frame lays the list out
+anew at the new offset, as a scroll on the Mac makes it do), on the wire
+as the Mac gets them (Files's probe takes `Packed`, `--packed`: zstd with
+the stream's history), and unpacked (`remote_files_scroll_bytes_raw`).
+SCROLL_BYTES is only printed against, not a failure.
+
+Star dust is off: it twinkles, so two pictures taken apart differ there
+(the dust has its golden test in nova-render-wgpu, tests/golden.rs).
+
+    cargo build --release -p nova-comp -p nova-remoted -p nova-ctl -p nova-remote-app \
+        -p nova-files-app -p nova-brain-app -p nova-disks-app -p nova-editor-app -p nova-monitor-app \
+        -p nova-shot-app -p nova-view-app -p nova-settings-app -p nova-programs-app -p nova-polkit-agent \
+        --bins --example remote_window --example remote_probe
+    scripts/check-remote-app [OUT_DIR] [--motion | --motion-only]
+
+`--motion` (after the rest; `--motion-only`: it alone) catches each
+`Motion` (crates/nova-comp/src/frame/clock.rs, read from the source) midway
+on a fresh session slowed NOVA_SLOW_MOTION times on both sides
+(MOTION_SLOW, or NOVA_CHECK_SLOW): the client's picture against NovaOS's
+own of the same moment of the motion, on a monitor of NovaOS's own beside
+the client's screen (`motions`). The two sides start a motion a frame or
+so apart, so the client's picture is matched to the nearest of a run of
+NovaOS's around that moment (`best_frame`) and the gap between the two in
+the motion's time is printed (METRIC remote_motion_*_lag_ms). The
+client's moment falls between two of NovaOS's pictures, how far apart
+they are depends on how fast the runner draws them, so a pixel of the
+client between the best and its neighbour (within LEVELS) is not off; a
+client whose picture is between none of them has moved otherwise. The
+tickers and the layers past the scene the client moves itself with the
+shared code (the registry's `TICKER_MARKS` and `OVERLAY_MARKS`, `Own` of
+a `Shared` decision, read from the source) go the same way: a step where
+`nova-ctl` sets one going and NovaOS's screenshot shows it, else a line in
+UNCHECKED_MARKS (none has a step yet). What no `nova-ctl` sets going on a headless
+session (UNCHECKED, UNCHECKED_MARKS) and what only the server shows (the
+registry's `Server`) are printed as not checked. It is off by default and
+not in `scripts/check-ci` (QUICK runs the rest): NovaOS's pictures of
+each motion are taken over in as many runs as it takes to cover its moment
+with no gap wider than GAP_MS, minutes on a loaded runner. `--motion-only`
+runs every night in .github/workflows/headless.yml, a step of its own.
+
+OUT_DIR (a temporary directory by default) keeps the logs, both pictures
+and their difference (diff.png: white where they differ). The binaries come
+from $CARGO_TARGET_DIR (else target/).
+"""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_png import Png, write_png  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "check-remote-app.d"))
+import fixtures  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+REMOTE = os.path.join(TARGET, "release", "nova-remote")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+APP = os.path.join(TARGET, "release", "remote-navision")
+WINDOW = os.path.join(TARGET, "release", "examples", "remote_window")
+PROBE = os.path.join(TARGET, "release", "examples", "remote_probe")
+SKIP = 77
+# NovaOS starting on llvmpipe on a loaded runner takes a few seconds; the
+# client's picture needs the scene, the window's first frame and two
+# seconds of the stream settling (`shot.rs`), all on a software GPU.
+# Generous, so a slow runner is not a failure; a client that never draws
+# still ends the check.
+START_S = 60
+SHOT_S = 120
+SCREEN = (1280, 800)
+# The power button at the top bar's right end (inset 12, its own 24 px, 5 px of pill after it).
+POWER_AT = (1251, 25)
+WINDOW_SIZE = (640, 400)
+# How far a channel may be off: the two renderers blend in 8 bits on
+# different GPUs (GLES on llvmpipe, wgpu on lavapipe or llvmpipe), and
+# the golden test sees them at most a couple of levels apart.
+LEVELS = 8
+# The share of pixels outside the windows that may be further off: a
+# text's edge rasterized a step apart, the clock's minute changing
+# between the two pictures.
+OFF_SHARE = 0.005
+
+# A step of an app (a frame on a message): on loopback at once, on llvmpipe in a few frames.
+STEP_S = 15
+# An app has come to rest when no frame of it came for this long.
+QUIET_S = 0.5
+# How long an app at rest is watched for frames it sends with no input.
+QUIET_WATCH_S = 3.0
+# Files scrolled by the arrow key: presses one apart by more than a frame
+# (keys within one frame are one frame), and how many of the first only
+# move the selection down the rows in view (the window shows fewer).
+KEY_DOWN = 108
+SCROLL_KEYS = 70
+SCROLL_GAP_S = 0.08
+SCROLL_SKIP = 30
+# What a frame of Files's list scrolled by a row should take on the wire
+# (`.workflow/20261102-remote-anim/05-stage0-measure.md`, «Этап 7»).
+SCROLL_BYTES = 5 * 1024
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what, flush=True)
+    if not ok:
+        failures.append(what)
+    return ok
+
+
+def wait_for(cond, limit):
+    end = time.monotonic() + limit
+    while time.monotonic() < end:
+        got = cond()
+        if got:
+            return got
+        time.sleep(0.05)
+    return None
+
+
+def lines(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def processes_of(runtime, name):
+    """Pids of `name` whose XDG_RUNTIME_DIR is `runtime`."""
+    pids = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open("/proc/%s/comm" % pid) as f:
+                if f.read().strip() != name:
+                    continue
+            with open("/proc/%s/environ" % pid, "rb") as f:
+                if ("XDG_RUNTIME_DIR=%s" % runtime).encode() in f.read().split(b"\0"):
+                    pids.append(int(pid))
+        except OSError:
+            pass
+    return pids
+
+
+def compare(client, server, windows, diff_path):
+    """How many pixels outside `windows` differ by more than LEVELS, of
+    how many compared; a picture of where, written to `diff_path`."""
+    a, b = Png(client), Png(server)
+    if (a.w, a.h) != (b.w, b.h):
+        return None
+    ra, rb = a.rows(), b.rows()
+    masked = bytearray(a.w * a.h)
+    for x, y, w, h in windows:
+        for yy in range(max(0, int(y)), min(a.h, int(y + h + 1))):
+            masked[yy * a.w + max(0, int(x)):yy * a.w + min(a.w, int(x + w + 1))] = b"\x01" * (min(a.w, int(x + w + 1)) - max(0, int(x)))
+    off = compared = 0
+    picture = bytearray(a.w * a.h * 4)
+    for i in range(a.w * a.h):
+        if masked[i]:
+            picture[i * 4:i * 4 + 4] = b"\x40\x40\x80\xff"
+            continue
+        compared += 1
+        pa, pb = ra[i * a.bpp:i * a.bpp + 3], rb[i * b.bpp:i * b.bpp + 3]
+        bad = max(abs(pa[0] - pb[0]), abs(pa[1] - pb[1]), abs(pa[2] - pb[2])) > LEVELS
+        off += bad
+        picture[i * 4:i * 4 + 4] = b"\xff\xff\xff\xff" if bad else b"\x00\x00\x00\xff"
+    write_png(diff_path, a.w, a.h, bytes(picture))
+    return off, compared
+
+
+def probe_lines(path, kind):
+    """The probe's lines of `kind` since its last welcome, split in words."""
+    log = lines(path)
+    back = max((i for i, l in enumerate(log) if l.startswith("welcome ")), default=0)
+    return [l.split() for l in log[back:] if l.startswith(kind + " ")]
+
+
+def came_to_rest(got):
+    """Wait until `got()` stops growing; whether it did within STEP_S."""
+    def quiet():
+        before = len(got())
+        time.sleep(QUIET_S)
+        return len(got()) == before
+    return wait_for(quiet, STEP_S) is not None
+
+
+def apps(env, out, files, procs, picture):
+    """NovaOS's ten apps, one at a time, each to a probe that draws the apps
+    itself and then (with `picture`) to the client's `--shot`. The frames
+    each sent with nothing done to it, by name: (from its first frame to
+    rest, at rest in QUIET_WATCH_S)."""
+    moving = {}
+    pass_ = "" if picture else "-motion"
+    for name, binary, args, extra in fixtures.APPS:
+        what = "%s%s" % (name, " («Меньше движения» off)" if not picture else "")
+        probe_log = os.path.join(out, "probe-%s%s.log" % (name, pass_))
+        attach = subprocess.run([REMOTE, "attach"], env=env, capture_output=True, text=True, timeout=START_S)
+        if not check(attach.returncode == 0, "%s: nova-remote attach: %r" % (what, attach.stderr.strip())):
+            continue
+        # Files's probe takes `Packed`, as the Mac does: its scroll is measured on the wire as the Mac gets it.
+        packed = ["--packed"] if name == "files" else []
+        probe = subprocess.Popen([PROBE, "--attach", attach.stdout.strip(), "--screen", "%dx%d@1" % SCREEN] + packed, env=env,
+                                 stdin=subprocess.PIPE, stdout=open(probe_log, "w"), stderr=subprocess.STDOUT, text=True)
+        procs.append(probe)
+
+        def say(command):
+            probe.stdin.write(command + "\n")
+            probe.stdin.flush()
+
+        def welcomes():
+            return len([l for l in lines(probe_log) if l.startswith("welcome ")])
+
+        if not check(wait_for(lambda: welcomes() >= 1, START_S), "%s: the probe is welcomed" % what):
+            continue
+        # It comes back as a client that draws the apps itself.
+        say("reconnect draws")
+        if not check(wait_for(lambda: welcomes() >= 2, START_S), "%s: the probe comes back drawing the apps itself" % what):
+            continue
+        app_log = os.path.join(out, "app-%s%s.log" % (name, pass_))
+        app = subprocess.Popen(fixtures.argv(os.path.join(TARGET, "release"), binary, args, files), env=dict(env, **extra),
+                               stdout=open(app_log, "w"), stderr=subprocess.STDOUT)
+        procs.append(app)
+        try:
+            scenes = lambda: probe_lines(probe_log, "scene")  # noqa: E731
+            if not check(wait_for(scenes, START_S), "%s: the app's window comes as its scene (AppFrame)" % what):
+                continue
+            rested = came_to_rest(scenes)
+            opening = len(scenes())
+            before = len(scenes())
+            time.sleep(QUIET_WATCH_S)
+            moving[name] = (opening, len(scenes()) - before)
+            if name == "files" and picture:
+                scroll_files(say, scenes)
+            ids = sorted({l[1] for l in scenes()})
+            for wid in ids:
+                own = [l for l in scenes() if l[1] == wid]
+                check(own[0][4] == "whole", "%s: the first frame of window %s is whole (%s)" % (what, wid, " ".join(own[0])))
+            # Its opening commit can go as pixels (before the app hears
+            # `wanted`); from its first AppFrame on, nothing but its scene.
+            log = [l.split() for l in lines(probe_log) if l.startswith(("scene ", "update ", "welcome "))]
+            back = max(i for i, l in enumerate(log) if l[0] == "welcome")
+            log = log[back + 1:]
+            for wid in sorted({l[1] for l in log if l[0] == "update"} | set(ids)):
+                mine = [l for l in log if l[1] == wid]
+                at = next((i for i, l in enumerate(mine) if l[0] == "scene"), None)
+                if not check(at is not None, "%s: window %s comes as its scene, not as tiles (%d frames)" % (what, wid, len(mine))):
+                    continue
+                check([l[2] for l in mine[:at]] in ([], ["1"]), "%s: before its scene at most its opening commit as pixels (serials %s)"
+                      % (what, [l[2] for l in mine[:at]]))
+                late = [l for l in mine[at:] if l[0] == "update"]
+                check(not late, "%s: no tiles of window %s come after its first AppFrame (%d updates)" % (what, wid, len(late)))
+            print("  %s: %d frames from its first to rest%s, %d at rest in %.0f s"
+                  % (what, opening, "" if rested else " (no rest within %d s)" % STEP_S, moving[name][1], QUIET_WATCH_S), flush=True)
+            say("quit")
+            probe.wait(timeout=STEP_S)
+            if picture:
+                mine = [w["id"] for w in json.loads(subprocess.run([CTL, "windows", "--json"], env=env, capture_output=True,
+                                                                   text=True, timeout=START_S).stdout or "[]") if w.get("pid") == app.pid]
+                if check(mine, "%s: the app's window is among the server's windows" % what):
+                    picture("-" + name, app=True, focus=mine[0])
+        finally:
+            for proc in (probe, app):
+                if proc.poll() is None:
+                    proc.send_signal(signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+    return moving
+
+
+def scroll_files(say, scenes):
+    """Files's list scrolled by a row a frame: the arrow key down, past the
+    rows in view; the bytes of its frames on the wire (packed, as the Mac
+    gets them) and unpacked."""
+    before = len(scenes())
+    for _ in range(SCROLL_KEYS):
+        say("key %d" % KEY_DOWN)
+        time.sleep(SCROLL_GAP_S)
+    came_to_rest(scenes)
+    got = scenes()[before:]
+    frames = got[SCROLL_SKIP:]
+    if not check(len(frames) >= 10, "files: the list scrolls frame by frame by the arrow key (%d frames, %d past the first %d)"
+                 % (len(got), len(frames), SCROLL_SKIP)):
+        return
+    kinds = "/".join(sorted({l[4] for l in frames}))
+    sizes = sorted(int(l[5]) for l in frames)
+    raws = sorted(int(l[6]) for l in frames)
+    mean = sum(sizes) // len(sizes)
+    print("METRIC remote_files_scroll_bytes=%d bytes per frame of Files's list scrolled by a row on the wire, zstd (%d frames, median %d, max %d, %s)"
+          % (mean, len(sizes), sizes[len(sizes) // 2], sizes[-1], kinds), flush=True)
+    print("METRIC remote_files_scroll_bytes_raw=%d bytes per frame of it unpacked (median %d, max %d)"
+          % (sum(raws) // len(raws), raws[len(raws) // 2], raws[-1]), flush=True)
+    print("  files: %d bytes per frame on the wire %s %d (%s)"
+          % (mean, "within" if mean <= SCROLL_BYTES else "over", SCROLL_BYTES, "«Этап 7»: printed, not a failure"), flush=True)
+    print("  files: bytes per frame, the first %d (the selection moving down the rows in view): %s"
+          % (SCROLL_SKIP, [int(l[5]) for l in got[:SCROLL_SKIP]]), flush=True)
+
+# The motions no `nova-ctl` sets going on a headless session, and why:
+# printed as not checked.
+UNCHECKED = {
+    "Launch": "значок Дока прыгает, пока программа запускается: нужна программа, которая запускается дольше снимка",
+    "Toast": "тост приходит от службы (снимок экрана, буфер обмена): nova-ctl его не вызывает",
+    "Hud": "индикатор громкости и яркости: на headless-сеансе нет службы звука и яркости",
+    "Notice": "баннер Помощника: нужен агент nova-agentd",
+    "Dialog": "диалог растёт поверх родителя: нужна программа с диалогом (dialog_client) на экране клиента",
+    "Segment": "плашка сегмента: нажатие на сегмент в центре управления, его место nova-ctl hits не даёт",
+    "Spark": "свет вокруг окна Помощника, пока агент работает: нужен агент",
+    "TabDrop": "вкладка терминала: нужен nova-term",
+}
+
+# The same for the registry's tickers and layers past the scene that the
+# client moves itself (`Mark::Own` of a `Shared` decision), by their names
+# in TICKER_MARKS and OVERLAY_MARKS.
+UNCHECKED_MARKS = {
+    "voice": "шар диктовки: нужна служба диктовки и микрофон",
+    "lock": "экран блокировки: снять блокировку headless-сеанса нечем, остальные шаги остались бы под замком",
+    "ambient": "волны обоев идут по часам сеанса, а не от команды: снимки NovaOS и клиента берутся в разное время, общего момента нет",
+    "agents": "кольцо агентов в Доке крутится, пока агент работает: нужен агент nova-agentd",
+    "agent": "гало вокруг указателя, пока им водит агент: рисуется с указателем и в снимок экрана (nova-ctl screenshot) не попадает",
+    "halo": "гало вокруг указателя, пока им водит агент: рисуется с указателем и в снимок экрана (nova-ctl screenshot) не попадает",
+    "shot": "оверлей снимка (nova-ctl shot area) в снимок экрана NovaOS (nova-ctl screenshot) не попадает: сверять не с чем",
+    "shot overlay": "оверлей снимка (nova-ctl shot area) в снимок экрана NovaOS (nova-ctl screenshot) не попадает: сверять не с чем",
+}
+
+
+# The motions caught midway (`--motion`): NovaOS's motions slowed this many
+# times on both sides (NOVA_SLOW_MOTION, `nova_anim::clock`; NOVA_CHECK_SLOW
+# sets it by hand), so that a motion of a few hundred milliseconds lasts
+# seconds and the two pictures taken of it a few frames apart are close.
+MOTION_SLOW = 8
+# How far into a motion (its own time, before the slowdown) the pictures are
+# taken when its line says nothing: past its first frames, before its end.
+MID_MS = 120
+# How long after a motion the session is let come to rest (wall time, on
+# top of `nova-ctl settle`).
+REST_S = 1.0
+# NovaOS's own pictures of a motion: one after another (a screenshot takes
+# about a frame) from this long before the moment the client's is taken to
+# this long after, in the motion's own time; the client's is held against
+# the one it is. Far wider than the frames by which the two sides start a
+# motion apart (the model on loopback, a frame of each): a client whose
+# picture is none of them, or the first or the last, has moved otherwise.
+SERIES_MS = 40
+# How far apart NovaOS's pictures of a motion may be at most, in the
+# motion's own time: the client's picture is held against the two it falls
+# between. A screenshot takes a frame or more, and on a loaded runner
+# (llvmpipe beside 48 busy CPUs) a few of them span the whole run of
+# SERIES_MS, so the motion is set going again and pictured again, until
+# the pictures of all the runs together cover the run with no gap wider
+# than this (`dense`). A fast machine needs one run; a slow one more, not a
+# wider tolerance.
+GAP_MS = 8
+# The most runs of one motion for NovaOS's pictures: a screenshot taken
+# at a random moment of the frame fills a gap of GAP_MS within a few runs
+# even where a screenshot takes all of SERIES_MS. Not a limit on a slow
+# machine's time (each run waits for its motion and its rest); when the
+# runs end with a gap still open, the check says how wide it is.
+RUNS = 12
+
+
+def dense(taken, mid):
+    """The widest gap, in ms of the motion's time, between NovaOS's
+    pictures `taken` ((png, ms) each) over the run from SERIES_MS before
+    `mid` to SERIES_MS after it, its ends included."""
+    times = sorted([mid - SERIES_MS, mid + SERIES_MS] + [ms for _, ms in taken if abs(ms - mid) <= SERIES_MS])
+    return max(b - a for a, b in zip(times, times[1:]))
+
+
+def source_motions():
+    """The variants of `Motion` (crates/nova-comp/src/frame/clock.rs) and
+    those the registry shows on the server only (`Server(...)`, the owner's
+    decision), read from the source: a new motion is not skipped here."""
+    clock = lines(os.path.join(ROOT, "crates", "nova-comp", "src", "frame", "clock.rs"))
+    start = clock.index("pub enum Motion {")
+    end = clock.index("}", start)
+    names = [l.strip().rstrip(",") for l in clock[start + 1:end] if l.startswith("    ") and l.strip()[:1].isupper()]
+    registry = lines(os.path.join(ROOT, "crates", "nova-comp", "src", "backend", "remote", "registry.rs"))
+    server = {l.split("Motion::")[1].split()[0] for l in registry if "Motion::" in l and "=> Server(" in l}
+    return names, server
+
+
+def source_marks():
+    """The tickers and layers past the scene (the registry's TICKER_MARKS
+    and OVERLAY_MARKS) whose own decision (`Mark::Own`) is the client's
+    shared code, read from the source: their names and flags (`Draws`), a
+    flag None where the decision could not be read (a check fails then).
+    A decision named by a module's `ON_CLIENT` is read from that module."""
+    src = os.path.join(ROOT, "crates", "nova-comp", "src")
+    registry = lines(os.path.join(src, "backend", "remote", "registry.rs"))
+
+    def flag(decision):
+        if "OnClient::Shared" in decision:
+            return decision.split('flag: "')[1].split('"')[0], True
+        if "OnClient::" in decision:
+            return None, False
+        path = decision.strip().removeprefix("crate::").removesuffix("::ON_CLIENT").split("::")
+        for file in (os.path.join(src, *path) + ".rs", os.path.join(src, *path, "mod.rs")):
+            const = [l for l in lines(file) if "const ON_CLIENT" in l]
+            if const:
+                return flag(const[0].split("=", 1)[1])
+        return None, True
+
+    marks = {}
+    inside = False
+    for l in registry:
+        if l.startswith(("pub(crate) static TICKER_MARKS", "pub(crate) static OVERLAY_MARKS")):
+            inside = True
+        elif inside and l.startswith("];"):
+            inside = False
+        elif inside and "Mark::Own(" in l:
+            name = l.split('"')[1]
+            got, shared = flag(l.split("Mark::Own(", 1)[1].rsplit(")", 2)[0])
+            if shared:
+                marks[name] = got
+    return marks
+
+
+def mask_of(w, h, windows):
+    """Which of `w`×`h` pixels lie in `windows` (x, y, w, h each)."""
+    masked = bytearray(w * h)
+    for x, y, ww, hh in windows:
+        x0, x1 = max(0, int(x)), min(w, int(x + ww + 1))
+        for yy in range(max(0, int(y)), min(h, int(y + hh + 1))):
+            masked[yy * w + x0:yy * w + x1] = b"\x01" * max(0, x1 - x0)
+    return masked
+
+
+def off_pixels(a, b, masked, step=1, picture=None, also=None):
+    """How many pixels of every `step`-th row and column, outside
+    `masked`, differ by more than LEVELS between Pngs `a` and `b` (rows
+    equal as bytes are passed over whole); with `picture`, it is painted
+    white where they differ. With `also`, a second picture of `b`'s
+    motion (its neighbour in the run of NovaOS's): a pixel of `a` that
+    lies between the two, each channel within LEVELS of the span of
+    `b`'s and `also`'s, is where the motion was at a moment between the
+    two pictures and is not off."""
+    ra, rb = a.rows(), b.rows()
+    rc = also.rows() if also is not None else None
+    off = 0
+    for y in range(0, a.h, step):
+        sa, sb = y * a.w * a.bpp, y * b.w * b.bpp
+        if a.bpp == b.bpp and ra[sa:sa + a.w * a.bpp] == rb[sb:sb + b.w * b.bpp]:
+            continue
+        for x in range(0, a.w, step):
+            i = y * a.w + x
+            if masked[i]:
+                continue
+            pa, pb = ra[i * a.bpp:i * a.bpp + 3], rb[i * b.bpp:i * b.bpp + 3]
+            if max(abs(pa[0] - pb[0]), abs(pa[1] - pb[1]), abs(pa[2] - pb[2])) <= LEVELS:
+                continue
+            if rc is not None:
+                pc = rc[i * also.bpp:i * also.bpp + 3]
+                if all(min(pb[c], pc[c]) - LEVELS <= pa[c] <= max(pb[c], pc[c]) + LEVELS for c in range(3)):
+                    continue
+            off += 1
+            if picture is not None:
+                picture[i * 4:i * 4 + 4] = b"\xff\xff\xff\xff"
+    return off
+
+
+def best_frame(client, series, windows, diff_path, near, exclude=()):
+    """Which of NovaOS's pictures `series` ((png, time) each, in the
+    motion's order) the client's picture is (fewest pixels off, ranked on
+    every fourth pixel of every fourth row), and how many of its pixels
+    are off from it, of how many compared, the windows' pixels
+    (`windows`, where the client put them) left out: the test window draws
+    a new frame of its own whenever it is resized; the rectangles
+    `exclude` are left out of the count too, not of the ranking. The
+    client pictures a moment between two of NovaOS's: a pixel between the
+    best and a picture taken within `near` of it (its time) is not off
+    ([`off_pixels`]'s `also`; the one of them that leaves fewest off), so
+    the count does not grow with the gap between NovaOS's pictures, and a
+    picture's time, known to within the screenshot it took, need not
+    order them exactly. A picture of where, white where off, grey where
+    left out. None when the sizes differ."""
+    a = Png(client)
+    pngs = [Png(p) for p, _ in series]
+    if any((p.w, p.h) != (a.w, a.h) for p in pngs):
+        return None
+    masked = mask_of(a.w, a.h, windows)
+    best = min(range(len(pngs)), key=lambda k: off_pixels(a, pngs[k], masked, step=4))
+    masked = mask_of(a.w, a.h, list(windows) + list(exclude))
+    at = series[best][1]
+    sides = [k for k, (_, t) in enumerate(series) if k != best and abs(t - at) <= near]
+    side = min(sides, key=lambda k: off_pixels(a, pngs[best], masked, step=4, also=pngs[k])) if sides else None
+    picture = bytearray(b"\x00\x00\x00\xff" * (a.w * a.h))
+    for i in range(a.w * a.h):
+        if masked[i]:
+            picture[i * 4:i * 4 + 4] = b"\x40\x40\x40\xff"
+    off = off_pixels(a, pngs[best], masked, picture=picture, also=pngs[side] if side is not None else None)
+    write_png(diff_path, a.w, a.h, bytes(picture))
+    return best, off, a.w * a.h - sum(masked)
+
+
+def motions(out):
+    """Each `Motion` set going on a slowed session and caught midway, the
+    client's picture held against NovaOS's own. The server does not move
+    on a client's screen what the client moves itself (it poses it at
+    rest there; a monitor plugged in beside it, `nova-ctl output-add`,
+    does not show the shell's own parts moving either), so NovaOS's own
+    motion is pictured first, on its monitor with no client: screenshots
+    one after another from SERIES_MS before the moment to SERIES_MS
+    after. Then a client (`remote-navision --shots`, held open) connects,
+    its screen takes that monitor's place, each motion is set going the
+    same way and the client pictures it at the moment, in the motion's
+    own time. The client is right when its picture is one of NovaOS's
+    within LEVELS ([`best_frame`]), not the first or the last of them; how
+    far apart in the motion's time the two are is printed. The top bar's
+    clock may have changed its minute between the two (OFF_SHARE). Returns
+    the lines of what was not checked."""
+    names, server = source_motions()
+    marks = source_marks()
+    slow = float(os.environ.get("NOVA_CHECK_SLOW") or MOTION_SLOW)
+    runtime = tempfile.mkdtemp(prefix="rmm-", dir="/tmp")
+    os.chmod(runtime, 0o700)
+    home = tempfile.mkdtemp(prefix="check-remote-app-motion-")
+    os.makedirs(os.path.join(home, "config", "nova"))
+    with open(os.path.join(home, "config", "nova", "settings.json"), "w") as f:
+        json.dump({"theme": "light", "motion": True, "dust": False}, f)
+    env, client_env = session_env(runtime, home)
+    env["NOVA_SLOW_MOTION"] = client_env["NOVA_SLOW_MOTION"] = "%g" % slow
+    comp_log, window_log, app_log = (os.path.join(out, n) for n in ("motion-nova-comp.log", "motion-window.log", "motion-remote-navision.log"))
+    procs = []
+    unchecked = []
+    # Where the pointer's coordinates start: the monitor being pictured.
+    origin = [0, 0]
+
+    def ctl(*args):
+        return subprocess.run([CTL] + [str(a) for a in args], env=client_env, capture_output=True, text=True, timeout=START_S)
+
+    def click(x, y):
+        ctl("pointer", origin[0] + x, origin[1] + y, "--click")
+
+    def pointer(x, y, how):
+        ctl("pointer", origin[0] + x, origin[1] + y, how)
+
+    def windows():
+        return json.loads(ctl("windows", "--json").stdout or "[]")
+
+    def on_screen(x, y, w, h):
+        """A rectangle in the shared logical space, on the pictured screen."""
+        return (x - origin[0], y - origin[1], w, h)
+
+    def full_screen():
+        """Where a window maximized on the pictured screen lies (its work
+        area) and the top bar above it, whose glass shows the window's
+        shadow under it and whose clock may change its minute between
+        NovaOS's pictures and the client's."""
+        active = [o for o in json.loads(ctl("outputs", "--json").stdout or "[]") if o.get("active")]
+        area = active[0].get("work_area") if active else None
+        if not area:
+            return []
+        x, y, w, h = on_screen(area["x"], area["y"], area["w"], area["h"])
+        return [(x, y, w, h), (0, 0, SCREEN[0], y)]
+
+    try:
+        procs.append(subprocess.Popen([COMP, "--backend", "remote", "--size", "%dx%d" % SCREEN, "--scale", "1"],
+                                      env=env, stdout=open(comp_log, "w"), stderr=subprocess.STDOUT))
+        feed = os.path.join(runtime, "nova", "remote-%s.sock" % env["NOVA_WAYLAND_SOCKET"])
+        if not check(wait_for(lambda: os.path.exists(feed), START_S), "motion: nova-comp --backend remote listens for nova-remoted"):
+            return unchecked
+        procs.append(subprocess.Popen([WINDOW, "--size", "%dx%d" % WINDOW_SIZE], env=client_env,
+                                      stdout=open(window_log, "w"), stderr=subprocess.STDOUT))
+        if not check(wait_for(lambda: any(l.startswith("drew ") for l in lines(window_log)), START_S), "motion: the window drew its first frame"):
+            return unchecked
+        wid = next((w["id"] for w in windows() if w.get("pid") == procs[1].pid), None)
+        if not check(wid is not None, "motion: the test window is among the server's windows"):
+            return unchecked
+        # Still: a key stops its scrolling (one still frame), so the
+        # window's pixels are the same in every picture.
+        ctl("focus", wid)
+        ctl("keyboard", "+30", "-30")
+        check(wait_for(lambda: any(l.startswith("still ") for l in lines(window_log)), START_S), "motion: a key stops the window's scrolling")
+        # The values each motion goes from, set before the first.
+        for args in (("accent", "indigo"), ("wallpaper", "dawn"), ("theme", "light"), ("dock", "always"), ("bar", "full")):
+            ctl(*args)
+
+        # Each motion: what sets it going, what brings the session back
+        # after, how far into it the pictures are taken (ms of its own
+        # time) and, for some, what is left out of the count (rectangles on
+        # the screen; the ranking of NovaOS's pictures keeps them). Those no
+        # `nova-ctl` sets going are in UNCHECKED. Window: the window grows
+        # to the whole screen, and where it goes (its edges a fraction of a
+        # pixel apart on the two sides midway, its shadow under the bar's
+        # glass, the bar's clock) is left out of the count; the ranking
+        # still sees it move.
+        steps = {
+            "Press": (lambda: pointer(*POWER_AT, "--press"), lambda: (pointer(*POWER_AT, "--release"), click(640, 600)), 60),
+            "Accent": (lambda: ctl("accent", "rose"), lambda: ctl("accent", "indigo"), MID_MS),
+            "Wallpaper": (lambda: ctl("wallpaper", "night"), lambda: ctl("wallpaper", "dawn"), 300),
+            "Dock": (lambda: ctl("dock", "off"), lambda: ctl("dock", "always"), MID_MS),
+            "Bar": (lambda: ctl("bar", "min"), lambda: ctl("bar", "full"), MID_MS),
+            "Control": (lambda: ctl("control", "open"), lambda: ctl("control", "close"), MID_MS),
+            "Minimize": (lambda: ctl("minimize", wid), lambda: ctl("focus", wid), 150),
+            "Window": (lambda: ctl("maximize", wid), lambda: ctl("maximize", wid), MID_MS, full_screen),
+            "Theme": (lambda: ctl("theme", "dark"), lambda: ctl("theme", "light"), 260),
+            "CommandBar": (lambda: ctl("command-bar", "open"), lambda: ctl("command-bar", "esc"), MID_MS),
+            "Desk": (lambda: ctl("workspace", 2), lambda: ctl("workspace", 1), 60),
+            "Menu": (lambda: click(*POWER_AT), lambda: click(640, 600), 80),
+        }
+        checked = []
+        for name in names:
+            if name in server:
+                unchecked.append("%s: только на сервере (решение владельца, реестр Server)" % name)
+            elif name in steps:
+                checked.append(name)
+            else:
+                unchecked.append("%s: %s" % (name, UNCHECKED.get(name, "нет строки в check-remote-app")))
+                check(name in UNCHECKED, "motion: %s has a line in check-remote-app (steps or UNCHECKED)" % name)
+        for name, flag in marks.items():
+            check(flag is not None, "motion: the decision of %s (TICKER_MARKS or OVERLAY_MARKS) is read from the source" % name)
+            if name in steps:
+                checked.append(name)
+            else:
+                unchecked.append("%s (Draws.%s): %s" % (name, flag, UNCHECKED_MARKS.get(name, "нет строки в check-remote-app")))
+                check(name in UNCHECKED_MARKS, "motion: %s has a line in check-remote-app (steps or UNCHECKED_MARKS)" % name)
+
+        def run(name, shoot):
+            """Motion `name` set going from rest, `shoot(t0)` at its moment, the session brought back."""
+            go, back = steps[name][:2]
+            ctl("settle")
+            time.sleep(REST_S)
+            t0 = time.monotonic()
+            go()
+            got = shoot(t0)
+            back()
+            return got
+
+        def at(t0, mid, wall):
+            """Sleep until `wall` seconds past the motion's `mid` ms (slowed)."""
+            time.sleep(max(0.0, t0 + mid * slow / 1000 + wall - time.monotonic()))
+
+        # NovaOS's own: its monitor, with no client yet.
+        reference = {}
+        for name in checked:
+            mid = steps[name][2]
+
+            taken = []
+
+            def server_series(t0, mid=mid, name=name, taken=taken):
+                at(t0, mid - SERIES_MS, 0.0)
+                while time.monotonic() < t0 + (mid + SERIES_MS) * slow / 1000:
+                    png = os.path.join(out, "motion-%s-server-%03d.png" % (name, len(taken)))
+                    t = time.monotonic()
+                    if ctl("screenshot", png).returncode == 0:
+                        taken.append((png, ((t + time.monotonic()) / 2 - t0) * 1000 / slow))
+            runs = 0
+            while runs < RUNS and (not runs or dense(taken, mid) > GAP_MS):
+                run(name, server_series)
+                runs += 1
+            gap = dense(taken, mid)
+            print("  motion %s: NovaOS's %d pictures in %d run(s), %.1f ms apart at most (%d)" % (name, len(taken), runs, gap, GAP_MS), flush=True)
+            # In the motion's order, in wall seconds after its start as the client's are.
+            reference[name] = [(png, ms * slow / 1000) for png, ms in sorted(taken, key=lambda t: t[1])]
+
+        attach = subprocess.run([REMOTE, "attach"], env=client_env, capture_output=True, text=True, timeout=START_S)
+        if not check(attach.returncode == 0, "motion: nova-remote attach: %r" % attach.stderr.strip()):
+            return unchecked
+        app = subprocess.Popen([APP, "--attach", attach.stdout.strip(), "--host", "127.0.0.1", "--shots", "--size", "%dx%d" % SCREEN],
+                               env=dict(client_env, RUST_LOG="info,wgpu_core=warn,wgpu_hal=warn,naga=warn"),
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(app_log, "w"), text=True, bufsize=1)
+        procs.append(app)
+        ready = app.stdout.readline().strip()
+        if "no GPU adapter" in " ".join(lines(app_log)):
+            print("  motion: SKIP: no GPU adapter for wgpu, not even a software one")
+            return ["все: нет GPU для клиента"]
+        if not check(ready == "ready", "motion: the client connected, drew the session and holds it open: %r" % ready):
+            return unchecked
+        # The client's screen takes the place of NovaOS's monitor: the window there.
+        mac = [o for o in json.loads(ctl("outputs", "--json").stdout or "[]") if o.get("active")]
+        if not check(len(mac) == 1, "motion: the client's screen is the active monitor: %r" % mac):
+            return unchecked
+        origin[:] = [mac[0].get("x", 0), mac[0].get("y", 0)]
+        ctl("move", wid, "--output", mac[0]["name"])
+        ctl("focus", wid)
+
+        for name in checked:
+            mid = steps[name][2]
+            client_png = os.path.join(out, "motion-%s-client.png" % name)
+
+            def client_shot(t0, mid=mid, png=client_png):
+                at(t0, mid, 0.0)
+                t = time.monotonic()
+                app.stdin.write(png + "\n")
+                app.stdin.flush()
+                drawn = app.stdout.readline().strip()
+                return drawn, t - t0, time.monotonic() - t0
+            drawn, c1, c2 = run(name, client_shot)
+            series = reference[name]
+            if not check(len(series) >= 3 and drawn.startswith("{") and os.path.exists(client_png),
+                         "motion %s: both sides pictured it midway (%d of NovaOS's): %r" % (name, len(series), drawn)):
+                continue
+            windows = json.loads(drawn)["windows"]
+            exclude = steps[name][3]() if len(steps[name]) > 3 else []
+            result = best_frame(client_png, series, windows, os.path.join(out, "motion-%s-diff.png" % name), 2 * GAP_MS * slow / 1000, exclude)
+            if not check(result is not None, "motion %s: the pictures are the same size" % name):
+                continue
+            best, off, total = result
+            ms = lambda t: t * 1000 / slow  # noqa: E731
+            first, last = Png(series[0][0]), Png(series[-1][0])
+            moving = off_pixels(first, last, mask_of(first.w, first.h, windows))
+            lag = ms((c1 + c2) / 2) - ms(series[best][1])
+            print("METRIC remote_motion_%s_lag_ms=%.1f the client's picture is NovaOS's at %.0f ms of the motion, taken at %.0f ms "
+                  "(NovaOS's %d pictures %.0f–%.0f ms, %d pixels moving across them); %.3f%% of the pixels off it"
+                  % (name.lower().replace(" ", "_"), lag, ms(series[best][1]), ms((c1 + c2) / 2), len(series), ms(series[0][1]), ms(series[-1][1]),
+                     moving, off / total * 100), flush=True)
+            if exclude:
+                print("  motion %s: left out of the count: %s" % (name, ", ".join("%.0f,%.0f %.0f×%.0f" % tuple(r) for r in exclude)), flush=True)
+            # The pictures that are none of the best are not kept.
+            for k, (png, _) in enumerate(series):
+                if k not in (0, best, len(series) - 1):
+                    os.remove(png)
+            if not check(moving > 0, "motion %s: caught moving (NovaOS's first and last pictures differ: %d pixels)" % (name, moving)):
+                continue
+            if check(0 < best < len(series) - 1, "motion %s: the client is where NovaOS is within %d ms of the motion's time (its picture is NovaOS's %d of %d, at %.1f ms from it)"
+                     % (name, SERIES_MS, best + 1, len(series), lag)):
+                check(off / total <= OFF_SHARE, "motion %s: the client's picture is NovaOS's at that moment, between two of its pictures: %d of %d pixels off (%.3f%%, at most %.1f%%)"
+                      % (name, off, total, off / total * 100, OFF_SHARE * 100))
+        panics = [l for path in [comp_log, window_log, app_log] for l in lines(path) if "PANIC" in l or "panicked" in l]
+        check(not panics, "motion: nothing panicked: %s" % panics[:3])
+    finally:
+        for proc in reversed(procs):
+            if proc.poll() is None:
+                if proc.stdin:
+                    proc.stdin.close()
+                proc.send_signal(signal.SIGTERM)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        for pid in processes_of(runtime, "nova-remoted"):
+            os.kill(pid, signal.SIGTERM)
+        shutil.rmtree(runtime, True)
+        shutil.rmtree(home, True)
+    return unchecked
+
+
+def session_env(runtime, home):
+    """The environment of a headless session in `runtime` with `home`
+    (nova-comp, nova-remote attach, the daemon), and its clients'."""
+    env = {k: v for k, v in os.environ.items() if k not in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY")}
+    env.update(
+        XDG_RUNTIME_DIR=runtime,
+        NOVA_WAYLAND_SOCKET="wayland-remote",
+        HOME=home,
+        XDG_CONFIG_HOME=os.path.join(home, "config"),
+        XDG_CACHE_HOME=os.path.join(home, "cache"),
+        XDG_STATE_HOME=os.path.join(home, "state"),
+        NOVA_ACCESS="0",
+    )
+    if not os.path.exists("/dev/dri/renderD128"):
+        env["NOVA_SOFTWARE_RENDER"] = "1"
+    return env, dict(env, WAYLAND_DISPLAY=env["NOVA_WAYLAND_SOCKET"])
+
+
+def main():
+    apps_built = [os.path.join(TARGET, "release", a[1]) for a in fixtures.APPS]
+    missing = [p for p in [COMP, REMOTE, CTL, APP, WINDOW, PROBE] + apps_built if not os.path.exists(p)]
+    if missing:
+        print("SKIP: not built: %s (see the command in this script's help)" % ", ".join(missing))
+        return SKIP
+    flags = {a for a in sys.argv[1:] if a.startswith("--")}
+    unknown = flags - {"--motion", "--motion-only"}
+    if unknown:
+        print("check-remote-app: unknown %s (see this script's help)" % ", ".join(sorted(unknown)))
+        return 2
+    dirs = [a for a in sys.argv[1:] if not a.startswith("--")]
+    out = dirs[0] if dirs else tempfile.mkdtemp(prefix="check-remote-app-")
+    os.makedirs(out, exist_ok=True)
+    code = None if "--motion-only" in flags else desk(out)
+    if code is None and flags:
+        unchecked = motions(out)
+        print("motions not checked midway: %s" % ("; ".join(unchecked) or "none"))
+    if code is not None:
+        return code
+    print("check-remote-app: %s (pictures and logs in %s)" % ("FAIL: " + "; ".join(failures) if failures else "ok", out))
+    return 1 if failures else 0
+
+
+def desk(out):
+    """Everything but the motions: None when it ran to the end (its
+    failures in `failures`), else the code to exit with."""
+    # Short: a socket's path must fit in 108 bytes.
+    runtime = tempfile.mkdtemp(prefix="rma-", dir="/tmp")
+    os.chmod(runtime, 0o700)
+    home = tempfile.mkdtemp(prefix="check-remote-app-home-")
+    os.makedirs(os.path.join(home, "config", "nova"))
+    with open(os.path.join(home, "config", "nova", "settings.json"), "w") as f:
+        json.dump({"theme": "light", "motion": False, "dust": False}, f)
+    env, client_env = session_env(runtime, home)
+    socket = env["NOVA_WAYLAND_SOCKET"]
+    procs = []
+    comp_log, window_log = (os.path.join(out, n) for n in ("nova-comp.log", "window.log"))
+    try:
+        procs.append(subprocess.Popen([COMP, "--backend", "remote", "--size", "%dx%d" % SCREEN, "--scale", "1"],
+                                      env=env, stdout=open(comp_log, "w"), stderr=subprocess.STDOUT))
+        feed = os.path.join(runtime, "nova", "remote-%s.sock" % socket)
+        if not check(wait_for(lambda: os.path.exists(feed), START_S), "nova-comp --backend remote listens for nova-remoted"):
+            return 1
+        procs.append(subprocess.Popen([WINDOW, "--size", "%dx%d" % WINDOW_SIZE], env=client_env,
+                                      stdout=open(window_log, "w"), stderr=subprocess.STDOUT))
+        if not check(wait_for(lambda: any(l.startswith("drew ") for l in lines(window_log)), START_S), "the window drew its first frame"):
+            return 1
+        # The power menu open: the client draws it itself, at rest as the server's.
+        def power_open():
+            hits = subprocess.run([CTL, "hits", "PickPower"], env=client_env, capture_output=True, text=True, timeout=START_S)
+            return hits.returncode == 0 and hits.stdout.strip() != ""
+        subprocess.run([CTL, "pointer", str(POWER_AT[0]), str(POWER_AT[1]), "--click"], env=client_env, capture_output=True, timeout=START_S)
+        if not check(wait_for(power_open, START_S), "a click on the power button opens the power menu"):
+            return 1
+        app_env = dict(env, RUST_LOG="info,wgpu_core=warn,wgpu_hal=warn,naga=warn")
+
+        def picture(tag, own=None, app=None, focus=None):
+            """The client's picture of the session as it is now, held against the
+            server's: `tag` names the files and the checks, `own` a part the
+            client should lay out itself; `app`: an app's window is all there
+            is and it is compared too (the client draws it from its scene),
+            `focus` the window to focus once the client's screen is there.
+            False if the client could not draw."""
+            client_png, server_png = (os.path.join(out, "%s%s.png" % (side, tag)) for side in ("client", "server"))
+            log = os.path.join(out, "remote-navision%s.log" % tag)
+            name = " (%s)" % tag.lstrip("-") if tag else ""
+            attach = subprocess.run([REMOTE, "attach"], env=client_env, capture_output=True, text=True, timeout=START_S)
+            if not check(attach.returncode == 0 and attach.stdout.strip().startswith("{"),
+                         "nova-remote attach prints where to connect: %r %r" % (attach.stdout.strip(), attach.stderr.strip())):
+                return False
+            screens = len([l for l in lines(comp_log) if "a client's screen is a monitor" in l])
+            proc = subprocess.Popen([APP, "--attach", attach.stdout.strip(), "--host", "127.0.0.1", "--shot", client_png,
+                                     "--size", "%dx%d" % SCREEN], env=app_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if focus is not None:
+                # The client's screen comes as a monitor of its own, on its
+                # first desktop: the app's own desktop (a maximized app's)
+                # is brought back as a person would, by focusing it.
+                wait_for(lambda: len([l for l in lines(comp_log) if "a client's screen is a monitor" in l]) > screens, START_S)
+                subprocess.run([CTL, "focus", str(focus)], env=client_env, capture_output=True, timeout=START_S)
+            try:
+                stdout, stderr = proc.communicate(timeout=SHOT_S)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                open(log, "w").write(proc.communicate()[1])
+                check(False, "the client drew the session within %d s%s" % (SHOT_S, name))
+                return False
+            shot = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+            open(log, "w").write(shot.stderr)
+            if "no GPU adapter" in shot.stderr:
+                return None
+            try:
+                drawn = json.loads(shot.stdout.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                drawn = None
+            if not check(shot.returncode == 0 and drawn is not None and os.path.exists(client_png),
+                         "the client connected and drew the session%s: %r" % (name, shot.stdout.strip() or shot.stderr.strip().splitlines()[-1:])):
+                return False
+            if not tag:
+                # wgpu's GL backend on llvmpipe draws the apps' windows wrong (T63): the adapter is in the log.
+                print("  the client draws on %s" % drawn.get("adapter"), flush=True)
+                check(drawn["size"] == list(SCREEN), "the client's picture is the screen's size: %r" % drawn["size"])
+                check(any(w[2] == WINDOW_SIZE[0] and w[3] == WINDOW_SIZE[1] for w in drawn["windows"]),
+                      "the window is in the client's scene at its size: %r" % drawn["windows"])
+                check(drawn.get("own_dock") is True, "the client laid the Dock out itself, from the server's model: %r" % drawn.get("own_dock"))
+                check("Windows" in drawn.get("own", []), "the client posed the windows and laid their frames out itself: %r" % drawn.get("own"))
+                check("Menus" in drawn.get("own", []) and power_open(), "the client drew the open power menu itself, from the server's model: %r" % drawn.get("own"))
+            if app:
+                check(len(drawn["windows"]) >= 1, "the client drew the app's window%s: %r" % (name, drawn["windows"]))
+            if own:
+                check(own in drawn.get("own", []), "the client laid the %s out itself: %r" % (own, drawn.get("own")))
+            ctl = subprocess.run([CTL, "screenshot", server_png], env=client_env, capture_output=True, text=True, timeout=START_S)
+            if not check(ctl.returncode == 0 and os.path.exists(server_png), "the server's own screenshot%s: %r" % (name, ctl.stderr.strip())):
+                return False
+            result = compare(client_png, server_png, [] if app else drawn["windows"], os.path.join(out, "diff%s.png" % tag))
+            if check(result is not None, "both pictures are the same size%s" % name):
+                off, compared = result
+                share = off / max(compared, 1)
+                print("METRIC remote_app_off_share%s=%.5f of the pixels outside the windows more than %d levels apart"
+                      % (tag.replace("-", "_"), share, LEVELS))
+                check(share <= OFF_SHARE, "the client's picture is the server's %s%s: %d of %d pixels off (%.3f%%, at most %.1f%%)"
+                      % ("with the app's window" if app else "outside the window", name, off, compared, share * 100, OFF_SHARE * 100))
+            return True
+
+        def ctl(*args):
+            done = subprocess.run([CTL] + list(args), env=client_env, capture_output=True, text=True, timeout=START_S)
+            return check(done.returncode == 0, "nova-ctl %s: %s" % (" ".join(args), done.stderr.strip()))
+
+        drew = picture("", own="Bar")
+        if drew is None:
+            print("SKIP: no GPU adapter for wgpu, not even a software one")
+            return SKIP
+        if not drew:
+            return 1
+        # The panels opened with no client there: one that connects gets
+        # them as models and draws them itself («Меньше движения» is on
+        # here, so both sides show them at rest at once).
+        if ctl("control", "open"):
+            picture("-control", own="Control")
+            ctl("control", "close")
+        if ctl("command-bar", "open", "type", "тер"):
+            picture("-command", own="Command")
+            ctl("command-bar", "esc")
+        # NovaOS's apps alone: the test window gone, the power menu closed
+        # by a click on the bare desktop.
+        procs[1].send_signal(signal.SIGTERM)
+        procs[1].wait(timeout=10)
+        subprocess.run([CTL, "pointer", "640", "400", "--click"], env=client_env, capture_output=True, timeout=START_S)
+        check(wait_for(lambda: not power_open(), START_S), "a click on the desktop closes the power menu")
+        files = fixtures.prepare(home)
+        moving = apps(client_env, out, files, procs, picture)
+        # «Меньше движения» off: what moves now goes as the server's frames
+        # unless the client draws it itself from its hints.
+        with open(os.path.join(home, "config", "nova", "settings.json"), "w") as f:
+            json.dump({"theme": "light", "motion": True, "dust": False}, f)
+        moving_on = apps(client_env, out, files, procs, None)
+        print("apps that send frames at rest («Меньше движения» on, %.0f s with no input): %s"
+              % (QUIET_WATCH_S, ", ".join("%s %d" % (n, m[1]) for n, m in moving.items() if m[1]) or "none"))
+        print("apps that send frames from their first to rest, «Меньше движения» off: %s"
+              % (", ".join("%s %d" % (n, m[0]) for n, m in moving_on.items() if m[0]) or "none"))
+        print("apps that send frames at rest, «Меньше движения» off: %s"
+              % (", ".join("%s %d" % (n, m[1]) for n, m in moving_on.items() if m[1]) or "none"))
+        daemon_log = os.path.join(home, "state", "nova", "remote", "remoted.log")
+        app_logs = [os.path.join(out, n) for n in os.listdir(out) if n.startswith(("remote-navision", "app-", "probe-"))]
+        panics = [l for path in [comp_log, daemon_log, window_log] + app_logs for l in lines(path) if "PANIC" in l or "panicked" in l]
+        check(not panics, "nothing panicked: %s" % panics[:3])
+        if os.path.exists(daemon_log):
+            shutil.copy(daemon_log, os.path.join(out, "nova-remoted.log"))
+    finally:
+        for proc in reversed(procs):
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        for pid in processes_of(runtime, "nova-remoted"):
+            os.kill(pid, signal.SIGTERM)
+        shutil.rmtree(runtime, True)
+        shutil.rmtree(home, True)
+    return None
+
+
+if __name__ == "__main__":
+    sys.exit(main())

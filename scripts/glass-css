@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Write the prototype's glass from the design tokens.
+
+`design/prototype/index.html` opens as a file and cannot read
+`design/tokens.json`, so the numbers of its materials are CSS variables
+written here from `glass.liquid` and `glass.thinPlate` (and the palettes'
+`shadow` and `edge`, whose colour the glass casts and outlines in): the
+Liquid Glass of buttons (`--lg-*`), the thin glass of keycaps (`--gl-*`),
+the grooves and the bead (`--gr-*`, `--bead`). They go between
+
+    /* glass tokens (NAME) */ … /* end of glass tokens */
+
+where NAME is `light` (the light theme and what both themes share),
+`dark` (both dark blocks) or `term` (window buttons on a terminal's dark
+title bar). The compositor reads the same tokens through `nova-theme`;
+its test `the_prototype_draws_the_glass_of_the_tokens` fails when these
+lines fall behind.
+
+    scripts/glass-css            rewrite them after a change of the tokens
+    scripts/glass-css --check    exit 1 if they are not what the tokens say
+"""
+
+import json
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TOKENS = os.path.join(ROOT, "design", "tokens.json")
+PAGE = os.path.join(ROOT, "design", "prototype", "index.html")
+REGION = re.compile(r"(/\* glass tokens \((\w+)\) \*/)(.*?)(/\* end of glass tokens \*/)", re.S)
+
+
+def num(x):
+    """A number as the prototype writes it: `.14`, `1`, `1.8`."""
+    if float(x) == int(x):
+        return str(int(x))
+    s = "%g" % x
+    return s[1:] if s.startswith("0.") else s
+
+
+def rgb(color):
+    """`30,30,80` of a token colour (`#RRGGBB` or `rgba(r,g,b,a)`)."""
+    m = re.fullmatch(r"#([0-9A-Fa-f]{6})", color)
+    if m:
+        v = int(m.group(1), 16)
+        return "%d,%d,%d" % (v >> 16, (v >> 8) & 255, v & 255)
+    m = re.fullmatch(r"rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,[^)]*)?\)", color)
+    if not m:
+        sys.exit(f"glass-css: cannot take the RGB of {color!r}")
+    return ",".join(m.groups())
+
+
+def decls(pairs):
+    return " ".join(f"{k}:{v};" for k, v in pairs)
+
+
+def thin(t, mode, palette, knob):
+    look = t["glass"]["thinPlate"][mode]
+    g = look["groove"]
+    return [
+        ("--gl-sh", rgb(palette["shadow"])),
+        ("--gl-edge", rgb(palette["edge"])),
+        ("--gl-body", num(look["body"])),
+        ("--gl-hlK", num(look["light"])),
+        ("--gl-shK", num(look["shade"])),
+        ("--gl-rimA", num(look["rim"])),
+        ("--gl-rimBA", num(look["edge"])),
+        ("--gl-ringA", num(look["ring"])),
+        ("--gl-hairA", num(look["hair"])),
+        ("--gl-cA", num(look["contact"])),
+        ("--gl-aA", num(look["soft"])),
+    ], [
+        ("--gr-fill", f"rgba({rgb(palette['shadow'])},{num(g['fill'])})"),
+        ("--gr-top", num(g["top"])),
+        ("--gr-lip", num(g["lip"])),
+        ("--gr-out", num(g["out"])),
+        ("--gr-plate", num(t["glass"]["liquid"][mode]["inGroove"])),
+        ("--bead", look.get("bead", knob)),
+    ]
+
+
+def liquid(look):
+    return [
+        ("--lg-body", num(look["body"])),
+        ("--lg-rim", num(look["rim"])),
+        ("--lg-bloom", num(look["bloom"])),
+        ("--lg-glow", num(look["glow"])),
+        ("--lg-glow-pri", num(look["glowAccent"])),
+        ("--lg-sh", num(look["shadow"])),
+        ("--lg-ring", num(look["ring"])),
+    ]
+
+
+def shared(lq):
+    """What hover, press and death do, the same in both themes."""
+    hover, press = lq["hover"], lq["press"]
+    return [
+        ("--lg-pri", num(lq["accent"]["body"])),
+        ("--lg-pri-rim", num(lq["accent"]["rim"])),
+        ("--lg-hov-body", num(hover["body"])),
+        ("--lg-hov-rim", num(hover["rim"])),
+        ("--lg-hov-spot", num(hover["spot"][0])),
+        ("--lg-hov-spot-mid", num(hover["spot"][1])),
+        ("--lg-prs-spot", num(press["spot"][0])),
+        ("--lg-prs-spot-mid", num(press["spot"][1])),
+        ("--lg-prs-rim", num(press["rim"])),
+        ("--lg-prs-bloom", num(press["bloom"])),
+        ("--lg-prs-glow", num(press["glow"])),
+        ("--lg-grow", num(press["grow"])),
+        ("--lg-prs-drop", num(press["drop"])),
+        ("--lg-prs-blur", num(press["blur"])),
+        ("--lg-prs-sh", num(press["shadow"])),
+        ("--lg-dead", num(lq["disabled"])),
+    ]
+
+
+def regions(t):
+    knob = t["color"]["chrome"]["knob"]
+    out = {}
+    for mode in ("light", "dark"):
+        palette = t["color"][mode]
+        plate, groove = thin(t, mode, palette, knob)
+        lines = [decls(plate), decls(liquid(t["glass"]["liquid"][mode])), decls(groove)]
+        if mode == "light":
+            lines.append(decls(shared(t["glass"]["liquid"])))
+        out[mode] = "".join(f"\n  {line}" for line in lines) + "\n  "
+    # A terminal's title bar is dark in both themes: its buttons take the dark glass.
+    dark = t["color"]["dark"]
+    term = [("--gl-sh", rgb(dark["shadow"])), ("--gl-edge", rgb(dark["edge"]))]
+    term += [kv for kv in liquid(t["glass"]["liquid"]["dark"]) if kv[0] != "--lg-glow-pri"]
+    out["term"] = "".join(f"{k}:{v};" for k, v in term)
+    return out
+
+
+def main():
+    check = "--check" in sys.argv[1:]
+    with open(TOKENS, encoding="utf-8") as f:
+        want = regions(json.load(f))
+    with open(PAGE, encoding="utf-8") as f:
+        page = f.read()
+    seen = set()
+
+    def write(m):
+        name = m.group(2)
+        if name not in want:
+            sys.exit(f"glass-css: no glass tokens named {name!r}")
+        seen.add(name)
+        return m.group(1) + want[name] + m.group(4)
+
+    new = REGION.sub(write, page)
+    missing = set(want) - seen
+    if missing:
+        sys.exit(f"glass-css: the prototype has no place for {', '.join(sorted(missing))}")
+    if new == page:
+        print("glass-css: the prototype's glass is the tokens'")
+        return
+    if check:
+        sys.exit("glass-css: the prototype's glass is not the tokens'; run scripts/glass-css")
+    with open(PAGE, "w", encoding="utf-8") as f:
+        f.write(new)
+    print("glass-css: wrote the prototype's glass from the tokens")
+
+
+if __name__ == "__main__":
+    main()

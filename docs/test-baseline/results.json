@@ -1,0 +1,384 @@
+{
+ "test": {
+  "status": "fail",
+  "secs": 884.7,
+  "passed": 3143,
+  "failed": 0,
+  "ignored": 19,
+  "failed_tests": [],
+  "flaky_tests": [
+   "cancel_is_silent_and_the_next_session_is_clean",
+   "pane::tests::a_big_selection_survives_a_refilter_quickly"
+  ],
+  "note": "2 теста на время упали под нагрузкой ~110 и прошли по одному: nova-files pane::tests::a_big_selection_survives_a_refilter_quickly (2,36 с), nova-voxd tests/transport.rs cancel_is_silent_and_the_next_session_is_clean"
+ },
+ "checks": {
+  "check-a11y": {
+   "status": "pass",
+   "secs": 5.5,
+   "why": "",
+   "metrics": {}
+  },
+  "check-aec": {
+   "status": "pass",
+   "secs": 81.0,
+   "why": "",
+   "metrics": {}
+  },
+  "check-agent-desk": {
+   "status": "pass",
+   "secs": 8.2,
+   "why": "",
+   "metrics": {}
+  },
+  "check-agent-input": {
+   "status": "pass",
+   "secs": 7.8,
+   "why": "",
+   "metrics": {}
+  },
+  "check-agentd-pop": {
+   "status": "pass",
+   "secs": 15.7,
+   "why": "",
+   "metrics": {}
+  },
+  "check-app-look": {
+   "status": "pass",
+   "secs": 29.5,
+   "why": "",
+   "metrics": {}
+  },
+  "check-appearance": {
+   "status": "pass",
+   "secs": 18.8,
+   "why": "",
+   "metrics": {}
+  },
+  "check-apps": {
+   "status": "pass",
+   "secs": 12.9,
+   "why": "",
+   "metrics": {}
+  },
+  "check-autolayout": {
+   "status": "pass",
+   "secs": 6.6,
+   "why": "",
+   "metrics": {}
+  },
+  "check-base": {
+   "status": "pass",
+   "secs": 40.1,
+   "why": "",
+   "metrics": {}
+  },
+  "check-bluetooth": {
+   "status": "pass",
+   "secs": 3.1,
+   "why": "",
+   "metrics": {}
+  },
+  "check-browser-window": {
+   "status": "fail",
+   "secs": 13.4,
+   "why": "browser_open: «NovaOS: No such file or directory» — тестовый браузер не стартует; повтор тоже красный",
+   "metrics": {}
+  },
+  "check-capture": {
+   "status": "pass",
+   "secs": 22.6,
+   "why": "",
+   "metrics": {}
+  },
+  "check-command-bar": {
+   "status": "pass",
+   "secs": 20.9,
+   "why": "",
+   "metrics": {}
+  },
+  "check-dialogs": {
+   "status": "pass",
+   "secs": 6.4,
+   "why": "",
+   "metrics": {}
+  },
+  "check-disks": {
+   "status": "pass",
+   "secs": 18.4,
+   "why": "",
+   "metrics": {}
+  },
+  "check-dock": {
+   "status": "pass",
+   "secs": 27.5,
+   "why": "",
+   "metrics": {}
+  },
+  "check-dock-icons": {
+   "status": "pass",
+   "secs": 8.3,
+   "why": "",
+   "metrics": {}
+  },
+  "check-drag": {
+   "status": "pass",
+   "secs": 11.6,
+   "why": "",
+   "metrics": {}
+  },
+  "check-editor": {
+   "status": "pass",
+   "secs": 21.1,
+   "why": "",
+   "metrics": {}
+  },
+  "check-idle": {
+   "status": "pass",
+   "secs": 18.7,
+   "why": "",
+   "metrics": {}
+  },
+  "check-keeper": {
+   "status": "flaky",
+   "secs": 158.7,
+   "why": "упало под нагрузкой ~110, повтор по одному при нагрузке ~30 — зелёный",
+   "metrics": {},
+   "first_failure": "FAIL  the keeper is close to foot directly: 10.01 s, at most 9.81 s; FAILED: 1 (logs and frames in /srv/scratch/claude-tmp/baseline/run/checks/check-keeper)"
+  },
+  "check-media": {
+   "status": "pass",
+   "secs": 11.1,
+   "why": "",
+   "metrics": {}
+  },
+  "check-minimize": {
+   "status": "pass",
+   "secs": 94.2,
+   "why": "",
+   "metrics": {}
+  },
+  "check-outputs": {
+   "status": "pass",
+   "secs": 35.2,
+   "why": "",
+   "metrics": {}
+  },
+  "check-own-a11y": {
+   "status": "pass",
+   "secs": 52.1,
+   "why": "",
+   "metrics": {}
+  },
+  "check-picker": {
+   "status": "pass",
+   "secs": 10.5,
+   "why": "",
+   "metrics": {}
+  },
+  "check-pointer": {
+   "status": "pass",
+   "secs": 12.6,
+   "why": "",
+   "metrics": {}
+  },
+  "check-record": {
+   "status": "pass",
+   "secs": 28.5,
+   "why": "",
+   "metrics": {}
+  },
+  "check-resize": {
+   "status": "pass",
+   "secs": 12.2,
+   "why": "",
+   "metrics": {}
+  },
+  "check-segments": {
+   "status": "flaky",
+   "secs": 28.0,
+   "why": "упало под нагрузкой ~110, повтор по одному при нагрузке ~30 — зелёный",
+   "metrics": {},
+   "first_failure": "FAIL  dissolve: caught midway: some of it in both places; FAIL  files-slide: caught on its way between the two; FAIL  files-slide: stretched wider than either choice on its way (33 px at rest)"
+  },
+  "check-shell-protocols": {
+   "status": "pass",
+   "secs": 83.4,
+   "why": "",
+   "metrics": {}
+  },
+  "check-speech": {
+   "status": "pass",
+   "secs": 10.5,
+   "why": "",
+   "metrics": {}
+  },
+  "check-stand": {
+   "status": "pass",
+   "secs": 6.3,
+   "why": "",
+   "metrics": {}
+  },
+  "check-system": {
+   "status": "pass",
+   "secs": 45.9,
+   "why": "",
+   "metrics": {}
+  },
+  "check-theme-reveal": {
+   "status": "pass",
+   "secs": 8.0,
+   "why": "",
+   "metrics": {}
+  },
+  "check-tray": {
+   "status": "pass",
+   "secs": 5.3,
+   "why": "",
+   "metrics": {}
+  },
+  "check-voice-settings": {
+   "status": "pass",
+   "secs": 128.1,
+   "why": "",
+   "metrics": {}
+  },
+  "check-wallpaper": {
+   "status": "pass",
+   "secs": 5.3,
+   "why": "",
+   "metrics": {}
+  },
+  "check-wifi": {
+   "status": "pass",
+   "secs": 13.8,
+   "why": "",
+   "metrics": {}
+  },
+  "check-window-motion": {
+   "status": "pass",
+   "secs": 8.8,
+   "why": "",
+   "metrics": {}
+  },
+  "check-agentd-stuck-cli": {
+   "status": "fail",
+   "secs": 253.60000000000002,
+   "why": "FAIL  nova-ctl agent list answers while the CLI does not read (20.0 s); FAIL  another session is made meanwhile; FAIL  and talked to: False",
+   "first_failure": "FAIL  nova-ctl agent list answers while the CLI does not read (20.0 s); FAIL  another session is made meanwhile; FAIL  and talked to: False",
+   "load": 39.822265625,
+   "metrics": {}
+  },
+  "check-editor-external-change": {
+   "status": "fail",
+   "secs": 44.1,
+   "why": "FAIL  with no changes of its own the editor shows the outside change (within 10 s); FAIL  an edit and ⌘S after it keep the outside change: b'Zalpha\\n'; FAIL  ⌘S over a file changed outside does not lose the outside change: b'TYPED line one\\n'",
+   "first_failure": "FAIL  with no changes of its own the editor shows the outside change (within 10 s); FAIL  an edit and ⌘S after it keep the outside change: b'Zalpha\\n'; FAIL  ⌘S over a file changed outside does not lose the outside change: b'TYPED line one\\n'",
+   "load": 86.33349609375,
+   "metrics": {
+    "editor_open_50mb_ms": "701",
+    "editor_responsive_after_50mb_ms": "103",
+    "editor_open_5mb_line_ms": "505",
+    "editor_responsive_after_5mb_line_ms": "114"
+   }
+  },
+  "check-files-large": {
+   "status": "pass",
+   "secs": 6.8,
+   "why": "",
+   "first_failure": null,
+   "load": 90.15087890625,
+   "metrics": {
+    "files_first_frame_100k_ms": "355",
+    "files_loaded_100k_ms": "888",
+    "files_rss_loaded_100k_kb": "184904",
+    "files_sort_size_100k_ms": "188",
+    "files_sort_date_100k_ms": "84",
+    "files_sort_name_100k_ms": "11",
+    "files_filter_100k_ms": "24",
+    "files_scroll_end_100k_flicks": "3",
+    "files_scroll_end_100k_ms": "397",
+    "files_settle_100k_ms": "404",
+    "files_rss_end_100k_kb": "187824"
+   }
+  },
+  "check-stt-adapter": {
+   "status": "skip",
+   "secs": 0.1,
+   "why": "SKIP: nova-voxd has no scripted recognition engine (NOVA_STT_SCRIPT); NOVA_STT_* names in it: none",
+   "first_failure": null,
+   "load": 90.15087890625,
+   "metrics": {}
+  },
+  "check-tiling-layouts": {
+   "status": "pass",
+   "secs": 0.8,
+   "why": "",
+   "first_failure": null,
+   "load": 90.15087890625,
+   "metrics": {}
+  },
+  "check-watcher": {
+   "status": "fail",
+   "secs": 50.0,
+   "why": "FAIL  nothing looks for the gone folder: 22 context switches vs 0 with it there",
+   "first_failure": "FAIL  nothing looks for the gone folder: 20 context switches vs 0 with it there",
+   "load": 106.20361328125,
+   "metrics": {
+    "watcher_create_ms": "607",
+    "watcher_delete_ms": "521",
+    "watcher_atomic_ms": "246",
+    "watcher_recreated_ms": "493",
+    "watcher_git_checkout_ms": "207",
+    "watcher_idle_shown_ticks": "0",
+    "watcher_idle_shown_wakeups": "0",
+    "watcher_idle_gone_ticks": "1",
+    "watcher_idle_gone_wakeups": "22"
+   }
+  },
+  "check-settings-frames": {
+   "status": "pass",
+   "secs": 53.2,
+   "why": "",
+   "first_failure": null,
+   "load": 114.5634765625,
+   "metrics": {}
+  },
+  "check-ipc-surface": {
+   "status": "pass",
+   "secs": 3.8,
+   "why": "",
+   "first_failure": null,
+   "load": 113.95751953125,
+   "metrics": {}
+  }
+ },
+ "meta": {
+  "checks,test": {
+   "date": "2026-10-26 20:27",
+   "load": [
+    66.32666015625,
+    104.35498046875,
+    78.84765625
+   ]
+  },
+  "bench,copy": {
+   "date": "2026-10-26 21:04",
+   "load": [
+    24.85986328125,
+    79.91162109375,
+    94.35400390625
+   ]
+  },
+  "checks,golden": {
+   "date": "2026-10-26 21:15",
+   "load": [
+    76.02490234375,
+    91.54833984375,
+    93.01904296875
+   ]
+  }
+ },
+ "bench_status": "pass",
+ "copy_status": "fail"
+}

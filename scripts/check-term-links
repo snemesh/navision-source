@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check links in the terminal without a desktop (no GPU, no NovaOS).
+
+1. foot takes NovaOS's terminal settings with the launchers scripts/nova-term
+   adds (`url.launch`, `regex:reveal.launch`): the system's foot and NovaOS's
+   own (target/release/nova-foot, scripts/build-foot), when it is built.
+2. The link pattern of session/foot.ini ([url] regex, POSIX ERE as foot
+   reads it) finds addresses and paths in the output of cargo, grep -n, git
+   and gcc, and leaves comments and plain words alone.
+3. A folder link taken by the shell: bash with session/bashrc in a
+   nova-keeper session, attached to a terminal of this script. With a line
+   half typed, `nova-ctl term open --session ID sub` (what choosing a link
+   in foot runs) makes the shell's folder `sub` (relative to the shell),
+   prints `▸ cd`, and the half-typed line is still there and runs on Enter.
+   While a program runs, the shell says it is busy and takes no `cd`.
+
+    cargo build --release -p nova-ctl -p nova-keeper
+    scripts/check-term-links
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_CTL and
+NOVA_KEEPER name them. Sessions live in a folder of their own
+(NOVA_KEEP_DIR): the user's terminals are never touched.
+"""
+
+import os
+import pty
+import re
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+KEEPER = os.environ.get("NOVA_KEEPER") or os.path.join(TARGET, "release", "nova-keeper")
+FOOT_INI = os.path.join(ROOT, "session", "foot.ini")
+BASHRC = os.path.join(ROOT, "session", "bashrc")
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def wait_for(what, timeout=10, step=0.05):
+    until = time.time() + timeout
+    while time.time() < until:
+        got = what()
+        if got:
+            return got
+        time.sleep(step)
+    return what()
+
+
+NOVA_FOOT = os.path.join(TARGET, "release", "nova-foot")
+
+
+def foot_config():
+    print("foot settings")
+    for foot in (shutil.which("foot"), NOVA_FOOT if os.access(NOVA_FOOT, os.X_OK) else None):
+        if foot:
+            one_foot(foot)
+
+
+def one_foot(foot):
+    run = subprocess.run(
+        [foot, "-c", FOOT_INI, "-o", f"url.launch='{CTL}' term open --session 1 ${{url}}",
+         "-o", f"regex:reveal.launch='{CTL}' term open --session 1 --reveal ${{match}}", "--check-config"],
+        capture_output=True, text=True)
+    check(run.returncode == 0, f"{foot} reads session/foot.ini with the launchers " + run.stderr.strip())
+
+
+SAMPLE = """error[E0425]: cannot find value `x` in this scope
+ --> crates/nova-ctl/src/main.rs:12:5
+See https://doc.rust-lang.org/error_codes/E0425.html. (https://en.wikipedia.org/wiki/Foo_(bar))
+remote: git@github.com:snemesh/navision-source.git, home ~/projects/NovaOS and /etc/hosts.
+./scripts/nova-term ../x src/a.rs:3:fn main() {}
+main.c:7:3: warning: unused
+// a comment, and words / with slashes around
+"""
+
+WANT = [
+    "crates/nova-ctl/src/main.rs:12:5",
+    "https://doc.rust-lang.org/error_codes/E0425.html",
+    "https://en.wikipedia.org/wiki/Foo_(bar))",
+    "git@github.com:snemesh/navision-source.git",
+    "~/projects/NovaOS",
+    "/etc/hosts",
+    "./scripts/nova-term",
+    "../x",
+    "src/a.rs:3",
+    "main.c:7:3",
+]
+
+
+def pattern():
+    print("link pattern")
+    with open(FOOT_INI, encoding="utf-8") as f:
+        ini = f.read()
+    url = re.search(r"^\[url\]$(.*?)^\[", ini, re.M | re.S)
+    regex = re.search(r"^regex=(.*)$", url.group(1) if url else "", re.M)
+    check(regex is not None, "session/foot.ini has a [url] regex")
+    if not regex:
+        return
+    found = subprocess.run(["grep", "-oE", regex.group(1)], input=SAMPLE, capture_output=True, text=True,
+                           env=dict(os.environ, LC_ALL="C.UTF-8")).stdout.split("\n")
+    found = [f for f in found if f]
+    check(found == WANT, f"addresses and paths, nothing else: {found}")
+
+
+class Term:
+    """A terminal of this script showing a session: keys in, bytes out."""
+
+    def __init__(self, sid, env):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            os.execve(KEEPER, [KEEPER, "attach", sid], env)
+        self.out = b""
+        self.lock = threading.Lock()
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        while True:
+            try:
+                r, _, _ = select.select([self.fd], [], [], 1)
+                if r:
+                    data = os.read(self.fd, 65536)
+                    if not data:
+                        return
+                    with self.lock:
+                        self.out += data
+            except OSError:
+                return
+
+    def type(self, keys):
+        os.write(self.fd, keys.encode())
+
+    def close(self):
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        try:
+            os.waitpid(self.pid, 0)
+        except ChildProcessError:
+            pass
+
+
+def shell_cd():
+    print("a folder link becomes the shell's")
+    for prog in (CTL, KEEPER):
+        if not os.access(prog, os.X_OK):
+            check(False, f"{prog} is built (cargo build --release -p nova-ctl -p nova-keeper)")
+            return
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    keep = tempfile.mkdtemp(prefix="tl-", dir=runtime)
+    work = tempfile.mkdtemp(prefix="check-term-links-")
+    os.mkdir(os.path.join(work, "sub"))
+    env = dict(os.environ, NOVA_KEEP_DIR=keep, TERM="xterm-256color")
+    env.pop("NOVA_TERM_SESSION", None)
+    sid = None
+    term = None
+    try:
+        sid = subprocess.run([KEEPER, "new", "--cwd", work, "--", "bash", "--rcfile", BASHRC],
+                             env=env, capture_output=True, text=True, check=True).stdout.strip()
+        term = Term(sid, env)
+
+        def dump():
+            return subprocess.run([KEEPER, "dump", sid], env=env, capture_output=True, text=True).stdout
+
+        def shell():
+            return subprocess.run([KEEPER, "shell", sid], env=env, capture_output=True, text=True).stdout.strip()
+
+        check(wait_for(lambda: "❯" in dump(), 15), "bash with session/bashrc shows its prompt")
+        term.type("echo half-typed")
+        check(wait_for(lambda: "echo half-typed" in dump()), "a line is half typed")
+        check(shell() == f"{work}\tprompt", f"the keeper sees the shell waiting in its folder: {shell()!r}")
+        opened = subprocess.run([CTL, "term", "open", "--session", sid, "sub"], env=env, capture_output=True, text=True)
+        check(opened.returncode == 0, "nova-ctl term open takes the folder " + opened.stderr.strip())
+        sub = os.path.join(work, "sub")
+        check(wait_for(lambda: shell().startswith(sub + "\t")), f"the shell's folder is now sub: {shell()!r}")
+        check(wait_for(lambda: "▸ cd" in dump()), "the shell says where it went")
+        last = lambda: [l for l in dump().splitlines() if l.strip()][-1]
+        check(wait_for(lambda: "sub" in last() and "echo half-typed" in last()), f"a new prompt in sub with the line still typed: {last()!r}")
+        term.type("\r")
+        check(wait_for(lambda: re.search(r"^half-typed$", dump(), re.M)), "the line runs on Enter")
+        term.type("sleep 30\r")
+        check(wait_for(lambda: shell().endswith("\tbusy")), "while a program runs the shell is busy")
+        busy = subprocess.run([KEEPER, "cd", sid, work], env=env, capture_output=True, text=True)
+        check(busy.returncode != 0 and shell().startswith(sub + "\t"), "and takes no cd: " + busy.stderr.strip())
+        term.type("\x03")
+        check(wait_for(lambda: shell().endswith("\tprompt")), "back at the prompt after Ctrl+C")
+    except subprocess.CalledProcessError as e:
+        check(False, f"{e.cmd}: {e.stderr}")
+    finally:
+        if sid:
+            subprocess.run([KEEPER, "kill", sid], env=env, capture_output=True)
+        if term:
+            term.close()
+        shutil.rmtree(keep, ignore_errors=True)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+foot_config()
+pattern()
+shell_cd()
+if failures:
+    print(f"\n{len(failures)} failed")
+    sys.exit(1)
+print("\nall ok")

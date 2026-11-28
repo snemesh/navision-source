@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the Помощник's project page (`docs/BRAIN-UI.md`, «Проекты: окно»;
+`docs/TEST-PLAN.md` § 24) against a headless NovaOS with `fake_agentd`,
+the way a person goes:
+
+- «Новый проект» in the sidebar opens the page in place of the chat, the
+  shown chat's folder already its main one;
+- the name, the instructions and the command on archive take typing, and
+  the switch «Удалять рабочее дерево, если все коммиты отправлены» flips
+  (the card «При архиве чата»); the tasks role's agent and
+  model are picked from their menus (only the CLIs signed in on this
+  machine are offered: with one subscription there is nothing to change,
+  and that part is skipped, not failed);
+- «Сохранить» closes the page, the service keeps the project with those
+  roles and what is done on archive, and the sidebar shows its group with «⋯» and «+»;
+- the project's dispatcher, once made, is the first row of the project's
+  group, and the task it starts is nested under its dispatcher;
+- the project's menu opens its dispatcher; a task it starts runs the agent
+  of the project's tasks role (fake_agentd starts it as the service does);
+- «Статус проекта» in the project's menu shows its dispatcher and sends it,
+  in the user's name, the request for a brief of the project's tasks; the
+  dispatcher's answer (fake_agentd's table) comes into the chat;
+- «Изменить проект…» opens it again, «Удалить проект…» asks, «Удалить»
+  deletes it and the group goes.
+
+The window is read through its accessibility tree (nova-mcp `ui_tree`),
+the service through its socket; frames of each state stay in OUT_DIR.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/check-brain-projects [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/). Needs a GPU render
+node, dbus-run-session and gdbus (the accessibility bus is its own).
+"""
+
+import json
+import os
+import re
+import socket
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import Checks, Desk, metric, own_session_bus, skip, wait_for  # noqa: E402
+
+NAME = "Магазин"
+NOTES = "Пиши тесты."
+ARCHIVE = "cargo clean"
+REMOVE_PUSHED = "Удалять рабочее дерево, если все коммиты отправлены"
+# The window is tall enough for the whole page (no scrolling to reach the
+# roles): the desk is 1600×1000.
+WIDTH, HEIGHT = 1500, 960
+LABELS = {"Claude": "claude", "Codex": "codex", "Grok": "grok"}
+SETTINGS = "Как в Настройках"
+
+c = Checks()
+skipped = []
+
+
+def absent(what):
+    print("  skip  %s — пропуск" % what)
+    skipped.append(what)
+
+
+def one(nodes, name, role=""):
+    # The name may end with its key: «⌘N» on a Mac's keyboard, «Ctrl+N» on a PC's.
+    got = [n for n in nodes if re.split(r" (?:⌘|Ctrl\+)", n.name)[0] == name and role in n.role]
+    return got[0] if got else None
+
+
+def reach(b, d, names, dy=3):
+    """The tree once every one of `names` is in it, the page scrolled
+    down (`dy` < 0: up) by the wheel as far as needed (the page is taller than the
+    window: what is below it is not drawn and not in the tree); else the
+    last tree read and False."""
+    for _ in range(12):
+        nodes, ok = b.wait_nodes(lambda ns: all(one(ns, n) is not None for n in names), limit=2)
+        if ok:
+            return nodes, True
+        f = b.window()["surface"]
+        d.gesture({"kind": "scroll", "at": {"x": f["x"] + f["w"] * 0.6, "y": f["y"] + f["h"] / 2}, "dy": dy})
+        d.settle()
+    return nodes, False
+
+
+def menu_items(nodes):
+    return [n for n in nodes if "menu item" in n.role]
+
+
+def ask(sock, req):
+    """One request to the service at `sock`; its answer (entries skipped)."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(sock)
+        s.sendall((json.dumps(req) + "\n").encode())
+        buf = b""
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                return None
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                m = json.loads(line)
+                if m.get("kind") != "entry":
+                    return m
+
+
+def said_to(sock, id):
+    """The user's messages in session `id`'s journal, as the service keeps it."""
+    texts = []
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(sock)
+        s.sendall((json.dumps({"op": "attach", "id": id, "after": 0}) + "\n").encode())
+        buf = b""
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                return texts
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                m = json.loads(line)
+                if m.get("kind") != "entry":
+                    return texts
+                item = m.get("entry", {}).get("item", {})
+                if item.get("type") == "user" and not item.get("source"):
+                    texts.append(item.get("text", ""))
+
+
+def projects(sock):
+    return (ask(sock, {"op": "projects"}) or {}).get("projects", [])
+
+
+def sessions(sock):
+    return (ask(sock, {"op": "list"}) or {}).get("sessions", [])
+
+
+def made_folder(path):
+    """Make `path` when it is not there: the service keeps only folders
+    that are (fake_agentd checks as it does), and the chat the page starts
+    from is in ~/projects/NovaOS, which a CI runner has not. The folders
+    made, deepest first, to remove after; none on a machine that has it."""
+    made = []
+    while path and not os.path.isdir(path):
+        made.append(path)
+        path = os.path.dirname(path)
+    for f in reversed(made):
+        os.mkdir(f)
+    return made
+
+
+def pick(b, d, button, avoid):
+    """Open the pop-up `button` and pick its first choice not in `avoid`;
+    the label picked, or None when there is none."""
+    node = one(b.nodes(), button)
+    if node is None:
+        return None
+    d.click(*node.centre)
+    nodes, ok = b.wait_nodes(lambda ns: any(n.name not in avoid for n in menu_items(ns)))
+    items = [n for n in menu_items(nodes) if n.name not in avoid]
+    if not items:
+        d.keys("Escape")
+        return None
+    d.click(*items[0].centre)
+    b.wait_nodes(lambda ns: not menu_items(ns))
+    return items[0].name
+
+
+def main():
+    made = []
+    own_session_bus()
+    from brain_desk import Brain  # after the re-run inside its own bus
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="brain-projects-")
+    with Desk("bp%d" % os.getpid(), out, size=(1600, 1000)) as d:
+        b = Brain(d, dispatcher=False, piece_ms=20)
+        try:
+            if not b.open(["--session", "4"]):
+                c.check(False, "the Помощник window opens")
+                c.finish(out)
+            b.place(40, 20, WIDTH, HEIGHT)
+            nodes = b.nodes()
+            new = one(nodes, "Новый проект")
+            if new is None:
+                skip("нет функции — пропуск: в боковой панели нет «Новый проект»")
+            folder = next((s["cwd"] for s in sessions(b.sock) if s["id"] == 4), "")
+            made = made_folder(folder)
+
+            print("a new project")
+            d.click(*new.centre)
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, "Имя проекта") is not None)
+            c.check(ok, "«Новый проект» opens the page with its name field")
+            c.check(one(nodes, "Сообщение") is None, "the page is in place of the chat (no message field)")
+            c.check(one(nodes, "Убрать папку %s" % folder) is not None, "the shown chat's folder is its main one: %s" % folder)
+            d.click(*one(nodes, "Имя проекта").centre)
+            d.type(NAME)
+            d.settle()
+            notes = one(b.nodes(), "Инструкции")
+            d.click(*notes.centre)
+            d.type(NOTES)
+            d.settle()
+            d.shot("1-new", "--window", b.window()["id"], "--frame")
+
+            print("on archive")
+            nodes, ok = reach(b, d, ["Команда при архиве", REMOVE_PUSHED])
+            c.check(ok, "the card «При архиве чата» has its command and its switch")
+            if ok:
+                d.click(*one(nodes, "Команда при архиве").centre)
+                d.type(ARCHIVE)
+                d.click(*one(nodes, REMOVE_PUSHED).centre)
+                d.settle()
+                nodes = b.nodes()
+                c.check(one(nodes, "Команда при архиве").value == ARCHIVE, "the command is typed: %s" % one(nodes, "Команда при архиве").value)
+                # On by default (the service tidies pushed work unasked): the press turns it off.
+                c.check(not one(nodes, REMOVE_PUSHED).checked, "the switch is off")
+            d.shot("1b-archive", "--window", b.window()["id"], "--frame")
+
+            print("the roles")
+            nodes, ok = reach(b, d, ["Задачи: агент"], dy=-3)
+            agent_node = one(nodes, "Задачи: агент")
+            c.check(agent_node is not None, "the tasks role has its agent's button")
+            # Which agents this machine has is read on a thread: the menu
+            # says so meanwhile.
+            d.click(*agent_node.centre)
+            nodes, ok = b.wait_nodes(lambda ns: any(n.name in LABELS for n in menu_items(ns)))
+            offered = [n.name for n in menu_items(nodes) if n.name in LABELS]
+            metric("brain_projects_agents", len(offered), "count")
+            d.keys("Escape")
+            b.wait_nodes(lambda ns: not menu_items(ns))
+            chosen = None
+            if not offered:
+                absent("ни один CLI агента не вошёл на этой машине: агента роли не выбрать")
+            else:
+                chosen = pick(b, d, "Задачи: агент", avoid={SETTINGS} | {n for n in LABELS if n != offered[-1]})
+                c.check(chosen == offered[-1], "the tasks run %s: %s" % (offered[-1], chosen))
+                if len(offered) < 2:
+                    absent("одна подписка: агент роли один, менять не на что")
+                model = pick(b, d, "Задачи: модель", avoid={SETTINGS, "Читаю список моделей…"})
+                if model is None:
+                    absent("у %s нет списка моделей" % chosen)
+                else:
+                    print("  model %s" % model)
+            d.shot("2-roles", "--window", b.window()["id"], "--frame")
+
+            print("save")
+            nodes, _ = reach(b, d, ["Сохранить"], dy=-3)
+            d.click(*one(nodes, "Сохранить").centre)
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, "Имя проекта") is None and one(ns, "Меню проекта «%s»" % NAME) is not None)
+            c.check(ok, "«Сохранить» closes the page and the sidebar shows the project's group")
+            kept = [p for p in projects(b.sock) if p.get("name") == NAME]
+            c.check(len(kept) == 1, "the service keeps one project «%s»: %s" % (NAME, kept))
+            p = kept[0] if kept else {}
+            c.check(p.get("folders") == [folder] and p.get("instructions") == NOTES, "with its folder and instructions: %s" % p)
+            c.check(p.get("archive") == {"command": ARCHIVE, "remove_pushed": False}, "and what is done on archive: %s" % p.get("archive"))
+            tasks = (p.get("roles") or {}).get("tasks") or {}
+            if chosen:
+                c.check(tasks.get("provider") == LABELS[chosen], "and the tasks role's agent %s: %s" % (chosen, tasks))
+            c.check(one(nodes, "Новая задача в проекте «%s»" % NAME) is not None, "its head has «+», a new session in it")
+            d.shot("3-saved", "--window", b.window()["id"], "--frame")
+
+            print("archive finished tasks from the project menu")
+            head = one(nodes, "Меню проекта «%s»" % NAME)
+            d.click(*head.centre)
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, "Архивировать завершённые…") is not None)
+            c.check(ok, "the project menu offers the archive report")
+            d.click(*one(nodes, "Архивировать завершённые…").centre)
+            button = "Архивировать: 2 задачи"
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, button) is not None)
+            c.check(ok, "the report offers the two safe fixtures")
+            first = next(n for n in nodes if n.name.startswith("Можно архивировать: 2 задачи"))
+            c.check(abs(first.x - head.centre[0]) < 10 and abs(first.y - head.centre[1]) < 10, "report opens against its project")
+            d.shot("3a-archive-report", "--window", b.window()["id"], "--frame")
+            d.click(*one(nodes, button).centre)
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, "В архиве: 2 задачи") is not None)
+            c.check(ok, "the service confirmed both archives")
+            fresh = ask(b.sock, {"op": "finished", "project": p["id"]})
+            c.check(fresh.get("sessions") == [] and len(fresh.get("kept", [])) == 1, "only the held task remains")
+            d.keys("Escape")
+            nodes, _ = b.wait_nodes(lambda ns: one(ns, "В архиве: 2 задачи") is None)
+
+            print("the project's dispatcher starts a task on the tasks role's agent")
+            d.click(*one(nodes, "Меню проекта «%s»" % NAME).centre)
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, "Диспетчер проекта") is not None)
+            c.check(ok, "«⋯» opens the project's menu")
+            d.click(*one(nodes, "Диспетчер проекта").centre)
+            pid = p.get("id")
+            ok = wait_for(lambda: any(s.get("role") == "dispatcher" and s.get("project") == pid for s in sessions(b.sock)), alive=d.alive)
+            c.check(bool(ok), "the project's dispatcher is made")
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, "Сообщение") is not None)
+            d.click(*one(nodes, "Сообщение").centre)
+            d.type("Поставь задачу: проверь место")
+            d.keys("Return")
+            disp = next((s["id"] for s in sessions(b.sock) if s.get("role") == "dispatcher" and s.get("project") == pid), None)
+            task = wait_for(lambda: next((s for s in sessions(b.sock) if s.get("parent") == disp), None), alive=d.alive)
+            c.check(task is not None, "the dispatcher starts a task")
+            if task and chosen:
+                c.check(task.get("provider") == LABELS[chosen] and task.get("project") == pid, "the task runs %s in the project: %s" % (chosen, task))
+
+            def in_group(ns):
+                """The project's head, its dispatcher's row right under it,
+                then the indented child row belonging to that dispatcher."""
+                by_id = {s["id"]: (s.get("title") or "").strip() or "Новый чат" for s in sessions(b.sock)}
+                head = one(ns, "Меню проекта «%s»" % NAME)
+                row = one(ns, by_id.get(disp, "?"), "list item")
+                t = one(ns, by_id.get((task or {}).get("id"), "?"), "list item")
+                return all((head, row, t)) and head.y < row.y < t.y and row.x < t.x
+            nodes, ok = b.wait_nodes(in_group)
+            c.check(ok, "the dispatcher heads its project's group with its own task nested underneath")
+            d.shot("4-task", "--window", b.window()["id"], "--frame")
+
+            print("the project's status")
+            nodes = b.nodes()
+            d.click(*one(nodes, "Меню проекта «%s»" % NAME).centre)
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, "Статус проекта") is not None)
+            c.check(ok, "the project's menu has «Статус проекта»")
+            if ok:
+                asked_before = len([t for t in said_to(b.sock, disp) if t.startswith("Статус проекта")]) if disp else 0
+                d.click(*one(nodes, "Статус проекта").centre)
+                asked = wait_for(lambda: [t for t in said_to(b.sock, disp) if t.startswith("Статус проекта")][asked_before:] or None, alive=d.alive)
+                c.check(bool(asked), "the press sends its dispatcher the request for the status: %s" % (asked or [""])[0][:80])
+                if asked:
+                    c.check("готова" in asked[0] and "архивировать" in asked[0], "the request asks what is done and what can be archived")
+                # The transcript's words are not in the tree: its step is (a row that opens).
+                step = "Посмотреть задачи проекта, ветки и PR"
+                nodes, ok = b.wait_nodes(lambda ns: any(step in (n.name or "") for n in ns))
+                if not ok:
+                    print("  the tree: %s" % sorted({n.name for n in nodes if n.name})[:60])
+                c.check(ok, "the dispatcher's project_status call shows in the chat as «%s»" % step)
+                c.check(one(nodes, "Сообщение") is not None, "the chat (not the page) is shown")
+            d.shot("4b-status", "--window", b.window()["id"], "--frame")
+
+            print("edit and delete")
+            nodes = b.nodes()
+            d.click(*one(nodes, "Меню проекта «%s»" % NAME).centre)
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, "Изменить проект…") is not None)
+            d.click(*one(nodes, "Изменить проект…").centre)
+            b.wait_nodes(lambda ns: one(ns, "Имя проекта") is not None)
+            nodes, ok = reach(b, d, ["Удалить проект"])
+            c.check(ok, "«Изменить проект…» opens the page with «Удалить проект…»")
+            d.click(*one(nodes, "Удалить проект").centre)
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, "Оставить") is not None)
+            c.check(ok, "it asks before deleting")
+            d.shot("5-ask", "--window", b.window()["id"], "--frame")
+            d.click(*one(nodes, "Удалить").centre)
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, "Имя проекта") is None and one(ns, "Меню проекта «%s»" % NAME) is None)
+            c.check(ok, "«Удалить» deletes it: the page closes and the group goes")
+            c.check(not [p for p in projects(b.sock) if p.get("name") == NAME], "the service has it no more")
+            c.check(b.p.poll() is None, "nova-brain is alive")
+        finally:
+            b.close()
+            for f in made:
+                os.rmdir(f)
+    metric("brain_projects_skipped", len(skipped), "count")
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

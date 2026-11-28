@@ -1,0 +1,419 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# NovaOS's installed release (docs/ROOT.md, stage 3): the code that sees every
+# key and the password dialog runs from a copy root owns, not from the
+# checkout agents can write. Run as root (scripts/promote does it through
+# nova-sudo):
+#
+#   install-base CHECKOUT               install the build in CHECKOUT (a merged main)
+#   install-base --archive FILE         install a release packed by scripts/pack-release
+#   install-base --rollback             go back to the previous release
+#   install-base status                 what is installed
+#   install-base --bins CHECKOUT        the programs a release holds, one per line
+#   install-base --check-commands       list stale command links, exit 1 when any need updating
+#   install-base --sync-commands        reconcile command links with the active release
+#   install-base prune                  remove releases nobody needs (as an install does)
+#   install-base unlink                 remove the commands' links (install-system remove)
+#   install-base --dry-run DEST CHECKOUT   the same install into DEST, as yourself (checks)
+#
+# A release is /usr/lib/novaos/releases/<git sha>: the checkout's scripts/,
+# session/ and design/ as git tracks them, and target/release/ with every
+# program of the workspace and the GTK module, laid out as in the checkout,
+# so nova-session runs from it unchanged. RELEASE says what it is,
+# SHA256SUMS what was copied. /usr/lib/novaos/current points at it and
+# /usr/local/bin/novaos at its nova-session, and the commands a person types
+# (COMMANDS) at its programs; the release before stays as
+# `previous` (the spare build and --rollback), older ones go — except a
+# release something still runs from (`in_use`): the session on the monitor
+# keeps its own until «Перезапустить NovaOS», as ostree keeps the booted
+# deployment and apt the running kernel. The next install takes it once
+# nothing runs from it.
+#
+# CHECKOUT must be clean with HEAD at origin/main: what is installed is a
+# merged, reviewed state; scripts, session files and the design are taken
+# from that commit (git archive), the programs from its target/release.
+# Everything in it is read with its owner's rights, never root's, so a link
+# planted there cannot copy a root-only file out.
+set -eu
+
+BASE=/usr/lib/novaos
+LINK=/usr/local/bin/novaos
+# Where the commands' links go: on every PATH (a terminal, a non-interactive
+# SSH), which the release's folder is not.
+BIN=/usr/local/bin
+# The release's programs a person or another machine types by name, each a
+# link in BIN through `current`, so a rollback takes them along:
+#   nova-ctl     NovaOS from a terminal (`nova-ctl project delete …`); without
+#                it the word was «command not found», and the terminal's agent
+#                did the job its own way, editing projects.json (#1324);
+#   nova-remote  what a Remote Navision client runs over SSH
+#                (`ssh host nova-remote attach`, docs/REMOTE.md).
+# The services, the agents' shims (nova-sudo) and the windows are not
+# typed: they stay in the release. scripts/nova-sandbox needs a checkout.
+COMMANDS="target/release/nova-ctl target/release/nova-remote scripts/nova-test-summary"
+DRY=
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'install-base: %s\n' "$*" >&2; exit 1; }
+
+usage() { sed -n '9,18p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+# The programs of the workspace in CHECKOUT, read from its manifests: every
+# [[bin]], a crate's own src/main.rs, src/bin/*.rs, and lib<name>.so of a
+# cdylib. Not whatever lies in target/release: stale programs of crates long
+# gone (nova-askpass) must not come along.
+bins() {
+    {
+    for manifest in "$1"/crates/*/Cargo.toml; do
+        dir=${manifest%/Cargo.toml}
+        as_owner awk -v main="$(as_owner test -f "$dir/src/main.rs" && echo 1)" '
+            /^\[/ { section = $0 }
+            section == "[package]" && /^name *=/ { gsub(/.*= *"|".*/, ""); pkg = $0 }
+            section == "[[bin]]" && /^name *=/ { gsub(/.*= *"|".*/, ""); print }
+            section == "[[bin]]" && /^path *= *"src\/main\.rs"/ { taken = 1 }
+            section == "[lib]" && /crate-type/ && /cdylib/ { cdylib = 1 }
+            END {
+                if (main && !taken) print pkg
+                if (cdylib) { gsub(/-/, "_", pkg); print "lib" pkg ".so" }
+            }' "$manifest"
+        for f in "$dir"/src/bin/*.rs; do
+            [ -e "$f" ] || continue
+            f=${f##*/}
+            echo "${f%.rs}"
+        done
+    done
+    # NovaOS's foot (vendor/foot, scripts/build-foot), when it was built:
+    # without foot's libraries the terminal runs the system's foot.
+    if as_owner test -f "$1/vendor/foot/meson.build" && as_owner test -x "$1/target/release/nova-foot"; then
+        echo nova-foot
+    fi
+    # NovaOS's bubblewrap (scripts/build-bwrap), where the system's is too old.
+    if as_owner test -x "$1/target/release/nova-bwrap"; then
+        echo nova-bwrap
+    fi
+    } | sort -u | grep -E '^[A-Za-z0-9_][A-Za-z0-9_.-]*$'
+}
+
+# Run a command as the checkout's owner: root reads nothing there with its own rights.
+as_owner() {
+    if [ -n "$DRY" ] || [ "$(id -u)" -ne 0 ]; then
+        "$@"
+    else
+        setpriv --reuid="$OWNER" --regid="$OWNER_GID" --init-groups --reset-env -- "$@" 9>&-
+    fi
+}
+
+# Point link $2 at $1 in one step (rename over the old link).
+relink() {
+    ln -sfn "$1" "$2.new.$$"
+    mv -fT "$2.new.$$" "$2"
+}
+
+# The release a link points at (its folder's name), empty when none.
+release_of() {
+    [ -L "$1" ] || return 0
+    t=$(readlink "$1")
+    echo "${t##*/}"
+}
+
+status() {
+    for name in current previous; do
+        r=$(release_of "$BASE/$name")
+        if [ -z "$r" ]; then
+            say "$name: нет"
+        else
+            say "$name: $r"
+            sed 's/^/    /' "$BASE/releases/$r/RELEASE" 2>/dev/null || true
+        fi
+    done
+}
+
+rollback() {
+    cur=$(release_of "$BASE/current")
+    prev=$(release_of "$BASE/previous")
+    [ -n "$prev" ] && [ -d "$BASE/releases/$prev" ] || die "нет предыдущей версии для отката"
+    relink "releases/$prev" "$BASE/current"
+    [ -z "$cur" ] || relink "releases/$cur" "$BASE/previous"
+    link_commands
+    say "NovaOS откатан на $prev (была $cur). Новый вход на tty1 или «Перезапустить NovaOS» запустит её."
+}
+
+# BIN's links to the release's commands: each command the release holds,
+# and none to one it does not (a link left there would name a program gone).
+link_commands() {
+    commands_stale=0
+    for c in $COMMANDS; do
+        cmd_target="$BASE/current/$c"
+        cmd_link="$BIN/${c##*/}"
+        cmd_was=$(readlink "$cmd_link") || cmd_was=
+        if [ -e "$cmd_target" ]; then
+            [ "$cmd_was" != "$cmd_target" ] || continue
+        else
+            case "$cmd_was" in "$BASE"/*) ;; *) continue ;; esac
+        fi
+        if [ "${1:-}" = --check ]; then
+            say "${c##*/}"
+            commands_stale=1
+        elif [ -e "$cmd_target" ]; then
+            relink "$cmd_target" "$cmd_link"
+        else
+            unlink_command "$cmd_link"
+        fi
+    done
+    return "$commands_stale"
+}
+
+# Remove link $1 when it is ours: a link into BASE, never a file someone put there.
+unlink_command() {
+    case "$(readlink "$1" 2>/dev/null)" in "$BASE"/*) rm -f "$1" ;; esac
+}
+
+# Take away every link install-base made: `novaos` and the commands.
+unlink_all() {
+    unlink_command "$LINK"
+    for c in $COMMANDS; do unlink_command "$BIN/${c##*/}"; done
+}
+
+# The releases something runs from, one per line: a process whose program,
+# a library it mapped, its working folder or a file it holds open (a shell
+# reading scripts/nova-session) is inside releases/<sha>/ — or inside
+# releases/.old.<pid>/, a copy of the same commit a rebuild replaced. A deleted file
+# still counts: the kernel keeps its path with " (deleted)". Root sees every
+# process; a user (--dry-run) only their own, which is what a check needs.
+# Read once per install from /proc, never in a loop.
+in_use() {
+    rel=$(cd "$BASE/releases" && pwd -P)/
+    {
+        find /proc/[0-9]*/exe /proc/[0-9]*/cwd /proc/[0-9]*/fd -maxdepth 1 -type l -printf '%l\n' 2>/dev/null
+        for m in /proc/[0-9]*/maps; do
+            awk '$6 ~ /^\// { print $6 }' "$m" 2>/dev/null
+        done
+    } | awk -v rel="$rel" 'index($0, rel) == 1 { r = substr($0, length(rel) + 1); sub(/\/.*/, "", r); print r }' \
+      | grep -E '^([0-9a-f]+|\.old\.[0-9]+)$' | sort -u || true
+}
+
+# Remove releases nobody needs: keep `current`, `previous` and any in use;
+# older ones and an install's leftovers go.
+prune() {
+    keep="$(release_of "$BASE/current") $(release_of "$BASE/previous")"
+    used=$(in_use)
+    for d in "$BASE"/releases/* "$BASE"/releases/.new.* "$BASE"/releases/.old.*; do
+        [ -e "$d" ] || continue
+        r=${d##*/}
+        case " $keep " in *" $r "*) continue ;; esac
+        if printf '%s\n' "$used" | grep -qxF "$r"; then
+            say "Оставляю $r: из неё работает запущенный NovaOS (уйдёт при следующей установке после «Перезапустить NovaOS»)"
+            continue
+        fi
+        rm -rf "$d"
+    done
+}
+
+# Fail unless CHECKOUT is clean with HEAD at origin/main; sets SHA, BRANCH, SUBJECT.
+checked() {
+    git() { as_owner env GIT_OPTIONAL_LOCKS=0 git -C "$CHECKOUT" "$@"; }
+    SHA=$(git rev-parse --verify HEAD) || die "$CHECKOUT: не git"
+    MAIN=$(git rev-parse --verify -q refs/remotes/origin/main) || die "$CHECKOUT: нет origin/main"
+    [ "$SHA" = "$MAIN" ] || die "$CHECKOUT: HEAD ($SHA) не равен origin/main ($MAIN): ставится только влитый main"
+    dirty=$(git status --porcelain=v1 --untracked-files=normal) || die "$CHECKOUT: git status не сработал"
+    [ -z "$dirty" ] || die "$CHECKOUT: есть незакоммиченные изменения:
+$dirty"
+    BRANCH=$(git symbolic-ref --short -q HEAD || echo '(detached)')
+    SUBJECT=$(git log -1 --format=%s)
+    unset -f git
+}
+
+install_release() {
+    checked
+    case "$SHA" in *[!0-9a-f]* | '') die "странный commit: $SHA" ;; esac
+    BINS=$(bins "$CHECKOUT")
+    for b in nova-comp nova-hold nova-polkit-agent; do
+        printf '%s\n' "$BINS" | grep -qx "$b" || die "в манифестах нет $b"
+    done
+    mkdir -p "$BASE/releases" "$BIN"
+    [ -n "$DRY" ] || chmod 0755 "$BASE" "$BASE/releases"
+    stage="$BASE/releases/.new.$$"
+    sources="$BASE/releases/.new.$$.src.tar"
+    programs="$BASE/releases/.new.$$.bin.tar"
+    trap 'rm -rf "$stage" "$sources" "$programs"' EXIT
+    rm -rf "$stage"
+    mkdir -m 0700 "$stage"
+    for b in $BINS; do
+        as_owner test -f "$CHECKOUT/target/release/$b" || die "не собрано: target/release/$b (cargo build --release --workspace)"
+    done
+    # The owner packs, root unpacks. Scripts, session files and the design
+    # come from the commit checked above, not from the working tree, which
+    # could change after the check; the programs from target/release, links
+    # followed.
+    (umask 077; as_owner env GIT_OPTIONAL_LOCKS=0 git -C "$CHECKOUT" archive --format=tar "$SHA" -- scripts session design >"$sources") \
+        || die "git archive $SHA не удался"
+    # shellcheck disable=SC2086 # one word per program
+    (umask 077; as_owner sh -c 'cd "$1" && shift && for b; do printf "target/release/%s\0" "$b"; done | tar --null -T - --dereference --hard-dereference -cf -' sh "$CHECKOUT" $BINS >"$programs") \
+        || die "не удалось упаковать программы $CHECKOUT/target/release"
+    for t in "$sources" "$programs"; do
+        # Only files and folders, only where a release has them, no way out of it.
+        odd=$(tar -tvf "$t" | cut -c1 | grep -v '^[-d]$' || true)
+        [ -z "$odd" ] || die "в упаковке есть не только файлы и папки"
+        odd=$(tar -tf "$t" | grep -Ev '^(scripts|session|design|target/release)/' || true)
+        [ -z "$odd" ] || die "лишнее в упаковке: $odd"
+        odd=$(tar -tf "$t" | grep -E '(^|/)\.\.(/|$)|\\' || true)
+        [ -z "$odd" ] || die "странный путь в упаковке: $odd"
+        (umask 022; tar -C "$stage" --no-same-owner --no-same-permissions -xf "$t")
+        rm -f "$t"
+    done
+    find "$stage" ! -type f ! -type d | grep -q . && die "после распаковки есть не файлы"
+    for b in $BINS; do
+        [ -f "$stage/target/release/$b" ] || die "не скопирован $b"
+    done
+    {
+        say "sha=$SHA"
+        say "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        say "branch=$BRANCH"
+        say "subject=$(printf '%s' "$SUBJECT" | tr -d '\n\r')"
+        say "from=$CHECKOUT"
+    } >"$stage/RELEASE"
+    (cd "$stage" && sha256sum target/release/*) >"$stage/SHA256SUMS"
+    settle
+}
+
+# A release packed by scripts/pack-release (a GitHub Release, CI's build):
+# one folder novaos-<sha>/ with RELEASE, SHA256SUMS and `packages` beside
+# scripts/, session/, design/ and target/release/. It is read with its
+# owner's rights, checked as a checkout's packing is (only files and
+# folders, only where a release has them), and its programs must match its
+# SHA256SUMS, every one of them and nothing else.
+install_archive() {
+    mkdir -p "$BASE/releases" "$BIN"
+    [ -n "$DRY" ] || chmod 0755 "$BASE" "$BASE/releases"
+    stage="$BASE/releases/.new.$$"
+    packed="$BASE/releases/.new.$$.tar"
+    trap 'rm -rf "$stage" "$packed"' EXIT
+    rm -rf "$stage"
+    mkdir -m 0700 "$stage"
+    (umask 077; as_owner cat "$ARCHIVE" >"$packed") || die "не прочитать $ARCHIVE"
+    list=$(tar -tf "$packed") || die "$ARCHIVE: не архив tar"
+    top=$(printf '%s\n' "$list" | head -n 1)
+    top=${top%%/*}
+    SHA=${top#novaos-}
+    case "$SHA" in *[!0-9a-f]* | '') die "$ARCHIVE: в архиве не novaos-<commit>/, а $top" ;; esac
+    odd=$(tar -tvf "$packed" | cut -c1 | grep -v '^[-d]$' || true)
+    [ -z "$odd" ] || die "в архиве есть не только файлы и папки"
+    odd=$(printf '%s\n' "$list" | grep -Ev "^$top/(RELEASE|SHA256SUMS|packages|(scripts|session|design|licenses|target/release)/.*|target/)?\$" || true)
+    [ -z "$odd" ] || die "лишнее в архиве: $odd"
+    odd=$(printf '%s\n' "$list" | grep -E '(^|/)\.\.(/|$)|\\' || true)
+    [ -z "$odd" ] || die "странный путь в архиве: $odd"
+    (umask 022; tar -C "$stage" --strip-components=1 --no-same-owner --no-same-permissions -xf "$packed")
+    rm -f "$packed"
+    find "$stage" ! -type f ! -type d | grep -q . && die "после распаковки есть не файлы"
+    [ -f "$stage/RELEASE" ] && [ -f "$stage/SHA256SUMS" ] || die "в архиве нет RELEASE или SHA256SUMS"
+    grep -qx "sha=$SHA" "$stage/RELEASE" || die "RELEASE в архиве не о $SHA"
+    # Every program the sums name is as packed, and nothing beside them.
+    (cd "$stage" && sha256sum --quiet --strict -c SHA256SUMS) >/dev/null || die "программы архива не сходятся с его SHA256SUMS"
+    listed=$(awk '{ print $2 }' "$stage/SHA256SUMS" | sort)
+    found=$(cd "$stage" && find target/release -type f | sort)
+    [ "$listed" = "$found" ] || die "в target/release архива не те программы, что в SHA256SUMS"
+    for b in nova-comp nova-hold nova-polkit-agent; do
+        [ -f "$stage/target/release/$b" ] || die "в архиве нет $b"
+    done
+    # What it says of itself: known keys only, one line each, and where it came from.
+    grep -E '^(sha|date|branch|subject)=' "$stage/RELEASE" | tr -d '\r' >"$stage/RELEASE.new"
+    say "from=${ARCHIVE##*/}" >>"$stage/RELEASE.new"
+    mv -f "$stage/RELEASE.new" "$stage/RELEASE"
+    SUBJECT=$(sed -n 's/^subject=//p' "$stage/RELEASE" | head -n 1)
+    settle
+}
+
+# The staged release in $stage takes its place as releases/$SHA and `current`.
+settle() {
+    if [ -z "$DRY" ]; then
+        chown -R root:root "$stage"
+    fi
+    chmod -R u+rwX,go+rX,go-w "$stage"
+    chmod 0755 "$stage"
+
+    cur=$(release_of "$BASE/current")
+    dest="$BASE/releases/$SHA"
+    if [ -e "$dest" ] && cmp -s "$dest/SHA256SUMS" "$stage/SHA256SUMS"; then
+        # The same commit and the same programs again: the copy there
+        # stays where it is. Moving it away would take the folder from
+        # under the session running from it — its programs' siblings
+        # (`nova_launch::sibling`) would be gone, the dock's Помощник
+        # with them, until «Перезапустить NovaOS». Only what it says of
+        # itself is new.
+        cp "$stage/RELEASE" "$dest/RELEASE"
+    elif [ -e "$dest" ]; then
+        # The same commit built again into other programs: the new copy
+        # takes its place, and the old one is left to `prune`, which keeps
+        # it while something still runs from it.
+        mv -T "$dest" "$BASE/releases/.old.$$"
+    fi
+    [ -e "$dest" ] || mv -T "$stage" "$dest"
+    rm -rf "$stage"
+    trap - EXIT
+    relink "releases/$SHA" "$BASE/current"
+    if [ -n "$cur" ] && [ "$cur" != "$SHA" ] && [ -d "$BASE/releases/$cur" ]; then
+        relink "releases/$cur" "$BASE/previous"
+    fi
+    prev=$(release_of "$BASE/previous")
+    [ "$prev" != "$SHA" ] || { rm -f "$BASE/previous"; prev=; }
+    prune
+    relink "$BASE/current/scripts/nova-session" "$LINK"
+    link_commands
+    say "NovaOS $SHA установлен: $BASE/current ($SUBJECT)"
+    [ -z "$prev" ] || say "Предыдущая версия: $prev (откат: install-base --rollback)"
+    say "Вход на tty1 запускает $LINK. Сеанс из установленной версии перейдёт на неё после «Перезапустить NovaOS»; сеанс из рабочей папки — только после выхода из NovaOS и нового входа на tty1."
+}
+
+case "${1:-}" in
+    --bins)
+        [ $# -eq 2 ] || usage
+        DRY=1
+        bins "$(cd "$2" && pwd)"
+        exit 0 ;;
+    --dry-run)
+        # The same into DEST, as yourself: `--dry-run DEST CHECKOUT`, and
+        # `--archive FILE`, `--rollback` or `status` there too.
+        [ $# -eq 3 ] || { [ $# -eq 4 ] && [ "$3" = --archive ]; } || usage
+        DRY=1
+        mkdir -p "$2"
+        BASE=$(cd "$2" && pwd)
+        BIN="$BASE/bin"
+        LINK="$BIN/novaos"
+        shift 2 ;;
+esac
+case "${1:-}" in
+    status) status; exit 0 ;;
+    --check-commands) [ $# -eq 1 ] || usage; link_commands --check; exit 0 ;;
+    --sync-commands | --rollback | rollback | prune | unlink | --archive) ;;
+    '' | -*) usage ;;
+esac
+
+if [ -z "$DRY" ] && [ "$(id -u)" -ne 0 ]; then
+    die "нужны права root: sudo $0 $*"
+fi
+mkdir -p "$BASE"
+# One install at a time.
+exec 9>"$BASE/.lock"
+flock 9
+
+case "$1" in
+    --sync-commands) [ $# -eq 1 ] || usage; link_commands; exit 0 ;;
+    --rollback | rollback) rollback; exit 0 ;;
+    prune) [ -d "$BASE/releases" ] && prune; exit 0 ;;
+    unlink) unlink_all; exit 0 ;;
+    --archive)
+        [ $# -eq 2 ] || usage
+        [ -f "$2" ] || die "нет файла $2"
+        ARCHIVE=$(cd "$(dirname "$2")" && pwd -P)/${2##*/}
+        OWNER=$(stat -c %u "$ARCHIVE")
+        OWNER_GID=$(stat -c %g "$ARCHIVE")
+        install_archive
+        exit 0 ;;
+esac
+[ $# -eq 1 ] || usage
+[ -d "$1" ] || die "нет папки $1"
+CHECKOUT=$(cd "$1" && pwd -P)
+OWNER=$(stat -c %u "$CHECKOUT")
+OWNER_GID=$(stat -c %g "$CHECKOUT")
+install_release

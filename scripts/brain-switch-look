@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Frames of another agent taking a Помощник chat over
+(`docs/system-brain/switch-agent.md`), on a headless NovaOS with
+`fake_agentd --switch`: a Claude chat whose turn ended on the limit, its
+«Кто делает» menu offering Codex and an own server of another CLI («Продолжит
+этот чат»), and a chat Codex took over, with the mark of the handoff in
+the transcript. Each in the light and the dark theme.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/brain-switch-look [--themes light,dark] OUT_DIR
+
+The home is the script's own: `claude` and `codex` of its own say they are
+signed in, and two own servers are set up, one for each CLI.
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1), dbus-run-session
+and gdbus.
+"""
+
+import json
+import os
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import Desk, own_session_bus, wait_for  # noqa: E402
+
+DESK = (1700, 1000)
+WINDOW = (30, 40, 1640, 940)
+# What the CLIs say when asked who is signed in (`providers::claude`, `providers::codex`).
+CLAUDE = """#!/bin/sh
+[ "$1 $2" = "auth status" ] && echo '{"loggedIn":true,"subscriptionType":"max"}'
+exit 0
+"""
+CODEX = """#!/bin/sh
+[ "$1 $2" = "login status" ] && echo 'Logged in using ChatGPT'
+exit 0
+"""
+PROFILES = {"profiles": [
+    {"name": "Local agent", "kind": "anthropic", "base_url": "http://192.0.2.29:8080"},
+    {"name": "vLLM", "kind": "openai", "base_url": "http://gpu-box:8000/v1"},
+]}
+
+
+def node(nodes, pred):
+    return next((n for n in nodes if pred(n)), None)
+
+
+def scene(theme, out):
+    from brain_desk import Brain
+    home = tempfile.mkdtemp(prefix="brain-switch-")
+    os.makedirs(os.path.join(home, "projects", "NovaOS"))
+    bin_dir = os.path.join(home, "bin")
+    os.makedirs(bin_dir)
+    for name, text in (("claude", CLAUDE), ("codex", CODEX)):
+        path = os.path.join(bin_dir, name)
+        with open(path, "w") as f:
+            f.write(text)
+        os.chmod(path, 0o755)
+    env = {"HOME": home, "NOVA_LANG": "ru", "PATH": bin_dir + os.pathsep + os.environ.get("PATH", "")}
+    with Desk("bw%d%s" % (os.getpid(), theme[0]), out, size=DESK, settings={"theme": theme, "dust": False}, env=env) as d:
+        # The desk's own settings folder, beside its settings.json.
+        with open(os.path.join(d.config, "nova", "llm-profiles.json"), "w") as f:
+            json.dump(PROFILES, f)
+        b = Brain(d, extra=["--switch"])
+        if not b.open(["--session", "23"]):
+            raise SystemExit("the window did not open")
+        b.place(*WINDOW)
+        win = b.window()["id"]
+
+        def shot(name):
+            d.settle()
+            d.shot("%s-%s" % (name, theme), "--window", win, "--frame")
+
+        def press(pred, what):
+            n = node(b.nodes(), pred)
+            if n is None:
+                print("  no %s: %s" % (what, [(x.name, x.role) for x in b.nodes()][-60:]))
+                return False
+            d.click(*n.centre)
+            return True
+
+        # 1. The Claude chat that hit its limit: «Кто делает» offers Codex.
+        # The chip is named by what the chat runs on («Подписка»).
+        wait_for(lambda: any(n.name == "Подписка" for n in b.nodes()), 10)
+        # The CLIs answer who is signed in a moment after the window opens.
+        time.sleep(3)
+        if not press(lambda n: n.name == "Подписка" and "button" in n.role, "«Кто делает»"):
+            return
+        wait_for(lambda: any(n.name == "Codex" for n in b.nodes()), 10)
+        print("  %s menu: %s" % (theme, [n.name for n in b.nodes() if "menu item" in n.role]))
+        shot("w1-menu")
+        d.keys("Escape")
+        # 2. The chat Codex took over: the mark of the handoff above the next message.
+        if not press(lambda n: n.name.startswith("Обнови иконки в Dock"), "the chat Codex took over"):
+            return
+        wait_for(lambda: any("Дальше — Codex" in n.name for n in b.nodes()), 5)
+        d.ctl("pointer", 1400, 900)
+        shot("w2-handed")
+
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = args[0] if args else tempfile.mkdtemp(prefix="brain-switch-look-")
+    own_session_bus()
+    for t in themes:
+        scene(t, out)
+    print(out)
+
+
+if __name__ == "__main__":
+    main()

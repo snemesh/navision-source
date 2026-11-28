@@ -1,0 +1,58 @@
+# The merge train (docs/TRAIN.md): pull requests labelled `train` go to main
+# in batches. One step of scripts/ci-train does the next thing and ends:
+# on a label (a batch may start), on the end of the batch's CI, Headless or
+# Remote Navision (land it, drop who broke it, or wait), on the end of an
+# install (the next batch; install.yml runs a step as soon as the release is
+# installed, too).
+#
+# It runs on build-node's own runner, as the user, with the user's gh:
+# what it pushes (the batch, main) starts CI as a person's push does, while a
+# push with the job's GITHUB_TOKEN would start nothing. It runs main's
+# script only and merges branches with git, which runs no code of theirs.
+name: Train
+
+on:
+  pull_request_target:
+    types: [labeled]
+  workflow_run:
+    workflows: [CI, Headless, Remote Navision, Install on build-node]
+    types: [completed]
+    # The batch's runs and main's install only: a run of every other branch's
+    # skipped checks would still be a run of this workflow.
+    branches: [train, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  step:
+    if: >-
+      github.repository == 'snemesh/navision-source' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'pull_request_target' && github.event.label.name == 'train') ||
+       (github.event_name == 'workflow_run' &&
+        (github.event.workflow_run.head_branch == 'train' || github.event.workflow_run.name == 'Install on build-node')))
+    runs-on: [self-hosted, linux, novaos-install]
+    # One step at a time; of several waiting only the newest stays, and that is
+    # enough: each step reads the whole state from GitHub. On the job, not the
+    # workflow: there a run whose job is skipped (another label) took the place
+    # of the step that waited, and that one never ran.
+    concurrency:
+      group: train
+      cancel-in-progress: false
+    # A step reads GitHub, merges the batch's branches and pushes: a minute or
+    # a few for a batch of a hundred. Thirty is a hung git or gh, and the next
+    # event runs the step again.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          # The user's gh pushes, not the job's token (see above).
+          persist-credentials: false
+      # A step that fails (GitHub answered 5xx, a push raced) runs once more
+      # after half a minute: until the next label or install nothing else would
+      # run it, and a green batch would stand. Failed twice, it says so in the
+      # train's pull request (`step --last`).
+      - run: scripts/ci-train step || { sleep 30; scripts/ci-train step --last; }

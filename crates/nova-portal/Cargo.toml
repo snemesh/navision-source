@@ -1,0 +1,24 @@
+[package]
+name = "nova-portal"
+description = "NovaOS's xdg-desktop-portal backend and file manager on the bus: the file chooser (org.freedesktop.impl.portal.FileChooser) is a NovaOS Files window over the asking app, and org.freedesktop.FileManager1 shows folders and files in Files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nova-portal"
+path = "src/main.rs"
+
+[dependencies]
+nova-log.workspace = true
+nova-paths.workspace = true
+nova-panic.workspace = true
+async-channel = "2"
+libc = "0.2"
+nova-launch = { path = "../nova-launch" }
+nova-pick = { path = "../nova-pick" }
+tracing.workspace = true
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Exercise the installed test runner contract with real processes and linked Git worktrees."""
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+
+runner = str(Path(__file__).resolve().with_name("nova-test-summary"))
+
+
+def run(*args, check=True, cwd=None):
+    return subprocess.run(args, cwd=cwd, check=check, capture_output=True)
+
+
+def receipt(command, code):
+    result = run(runner, "--", *command, check=False)
+    assert result.returncode == code, result
+    text = result.stdout.decode()
+    source, log = re.search(rf"^exit={code} source=(\S+) log=(.+)$", text, re.M).groups()
+    return text, source, shlex.split(log)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp) / "repo"
+    root.mkdir()
+    os.chdir(root)
+    text, snapshot, log = receipt([sys.executable, "-c", "print('plain')"], 0)
+    assert snapshot == "unknown" and run(*log).stdout == b"plain\n"
+    os.unlink(log[1])
+
+    run("git", "init", "-q")
+    run("git", "config", "user.name", "Tests")
+    run("git", "config", "user.email", "tests@localhost")
+    run("git", "commit", "--allow-empty", "-qm", "base")
+    clean = run(runner, "--source").stdout.strip()
+    sibling = Path(tmp) / "sibling"
+    run("git", "worktree", "add", "--detach", str(sibling))
+    file = root / "document.txt"
+    file.write_text("first")
+    first = run(runner, "--source").stdout.strip()
+    file.write_text("next")
+    second = run(runner, "--source").stdout.strip()
+    assert len({clean, first, second}) == 3 and b"unknown" not in (clean, first, second)
+    assert run("git", "diff", "--cached", "--name-only").stdout == b""
+    run("git", "add", "document.txt")
+    assert run(runner, "--source").stdout.strip() == second
+
+    sample = ("test sample ... ok\n" * 1000 + "test result: ok. 1000 passed; 0 failed; 0 ignored\n").encode()
+    command = [sys.executable, "-c", "import sys;s=sys.argv[1];print('test sample ... ok\\n'*1000+s,end='')",
+               "test result: ok. 1000 passed; 0 failed; 0 ignored\n"]
+    text, snapshot, log = receipt(command, 0)
+    assert len(text) < 700 and "suites=1 passed=1000 failed=0" in text and snapshot.encode() == second
+    assert run(*log, cwd=sibling).stdout == sample
+
+    # Run a real failing assertion through unittest and retrieve both streams from its full log.
+    case = Path(tmp) / "test_failure.py"
+    case.write_text("import unittest\nclass Check(unittest.TestCase):\n def test_difference(self): self.assertEqual(1, 2)\nunittest.main(argv=[__file__])\n")
+    text, _, log = receipt([sys.executable, str(case)], 1)
+    assert "FAILED" in text and b"AssertionError: 1 != 2" in run(*log, cwd=sibling).stdout
+    command = [sys.executable, "-c", "import os;os.write(1,b'A\\x00');os.write(2,b'B\\xff');open('document.txt','w').write('changed')"]
+    _, snapshot, log = receipt(command, 0)
+    assert snapshot.startswith("changed(") and run(*log).stdout == b"A\0B\xff"
+    receipt(["./no-such-test-command"], 127)
+    if os.name == "posix":
+        receipt([sys.executable, "-c", "import os,signal;os.kill(os.getpid(),signal.SIGTERM)"], 128 + signal.SIGTERM)
+
+    # Git calls the clean filter whenever it reads this file. Changing another file should not reread it.
+    marker = Path(tmp) / "filtered"
+    helper = Path(tmp) / "clean.py"
+    helper.write_text("import pathlib,sys\npathlib.Path(sys.argv[1]).touch()\nsys.stdout.buffer.write(sys.stdin.buffer.read())\n")
+    run("git", "config", "filter.receipt.clean", shlex.join([sys.executable, str(helper), str(marker)]))
+    (root / ".gitattributes").write_text("stable.bin filter=receipt\n")
+    stable = root / "stable.bin"
+    stable.write_bytes(b"unmodified tracked input\n")
+    os.utime(stable, (1, 1))
+    run("git", "add", "-A")
+    run("git", "commit", "-qm", "tracked filtered input")
+    assert marker.exists()
+    file.write_text("staged result")
+    run("git", "add", "document.txt")
+    staged = run("git", "rev-parse", ":document.txt").stdout
+    file.write_text("actual result")
+    new = root / ":(glob) new\ninput"
+    new.write_text("not staged")
+    marker.unlink()
+    observed = run(runner, "--source", cwd=root).stdout.strip()
+    assert not marker.exists(), "the test receipt rehashed an unchanged tracked file"
+    assert run("git", "rev-parse", ":document.txt").stdout == staged
+    assert not run("git", "--literal-pathspecs", "ls-files", "--", new.name).stdout
+    run("git", "add", "-A")
+    assert observed == run("git", "write-tree").stdout.strip()
+
+    # A parent can represent a new submodule commit, but not edits or extra files inside that commit.
+    run("git", "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sibling), "dependency")
+    sub = root / "dependency"
+    (sub / "document.txt").write_text("initial")
+    run("git", "config", "user.name", "Tests", cwd=sub)
+    run("git", "config", "user.email", "tests@localhost", cwd=sub)
+    run("git", "add", "document.txt", cwd=sub)
+    run("git", "commit", "-qm", "tracked input", cwd=sub)
+    run("git", "add", "dependency")
+    run("git", "commit", "-qm", "submodule")
+    extra = sub / "untracked.txt"
+    extra.write_text("new input")
+    assert run(runner, "--source").stdout.strip() == b"unknown"
+    extra.unlink()
+    (sub / "document.txt").write_text("new revision")
+    assert run(runner, "--source").stdout.strip() == b"unknown"
+    run("git", "commit", "-qam", "new input", cwd=sub)
+    checked_out = run(runner, "--source").stdout.strip()
+    run("git", "add", "dependency")
+    assert checked_out == run("git", "write-tree").stdout.strip()
+print("PASS: exits, compact counts, full logs, clean/dirty/changed source, cross-worktree retrieval")

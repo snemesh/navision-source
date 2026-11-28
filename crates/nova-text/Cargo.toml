@@ -1,0 +1,16 @@
+[package]
+name = "nova-text"
+description = "NovaOS's text engine: a rope buffer with a caret, a selection and undo by edits, the keys of nova-edit, brackets' pairs and search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-edit.workspace = true
+regex = "1"
+unicode-segmentation.workspace = true
+# Lines end at \n only, as everywhere else in NovaOS (not at \r or U+2028).
+ropey = { version = "1.6", default-features = false, features = ["simd"] }
+
+[lints]
+workspace = true

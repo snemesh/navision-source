@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Input → screen for an app (`docs/TEST-PLAN.md`, «Отклик», input): the
+response probe (`examples/response_probe.rs`) redraws whenever it hears a
+pointer motion, a click or a key, and `scripts/response_probe.py` puts
+each event against the presentation of the frame that answered it. The
+agent's hands give the input at a human pace: the pointer wanders over the
+probe, clicks it, types a sentence into it.
+
+Holds on headless (a regression guard; headless reports a frame as shown
+once drawn, so this is the compositor's scheduling, not scanout):
+- every event is answered by a shown frame (none lost);
+- read → screen p50 ≤ READ_P50_PERIODS and p95 ≤ READ_P95_PERIODS
+  periods for motion, keys and clicks, unless the machine starved the
+  run: when the compositor's or the probe's main thread spent over
+  STARVED_WAIT of its runnable time not running (waiting for a CPU in the
+  run queue, or on a CPU the VM's host stole: `cpu_wait.py`), read →
+  screen measured the neighbours, and the bounds are printed, not judged.
+  On the CI VM beside other jobs (#1025) that gave motion p50 6.5 and p95
+  37.7 periods; a slower frame clock does not wait for a CPU, it sleeps.
+  And each step's quantile is judged only while the machine fed it: a
+  sampler (`cpu_wait.Timeline`) reads every thread of both every 20 ms,
+  llvmpipe's rasterizers too, and a slice where a process's threads
+  together did not progress over STARVED_WAIT of their runnable time is
+  starved time. A p95 is not judged when over 5 % of its step was
+  starved, a p50 when over half was: the tail then measured the slices,
+  not the code. An average over the run hides a burst (#1508: 2–3 host
+  threads on the CI VM's CCD, at ten times its weight, stole its vCPUs
+  for seconds; motion p95 6.6–7.8 periods while the main thread over the
+  whole run read 11–21 % and steal over all ticks, idle ones too, 10–17 %;
+  the slices put 83–98 % of the motion step in starved time, calm runs
+  0–4 %). A slower frame clock starves nothing and stays judged.
+  The frames over READ_P95_PERIODS go to `slow-frames.json` with where
+  their time went (read → commit, commit → shown) and who waited then.
+The absolute numbers and event → screen go out as METRIC lines and are
+judged against the baseline (`docs/test-baseline/response/`).
+
+`--live` measures the same on this session's NovaOS (after
+`scripts/promote`, nothing is restarted): the probe is a window on the
+user's desktop, the hands move the user's pointer. The live numbers are
+judged by `scripts/check-response --live` against the plan's targets.
+
+`--hand SECS` (with `--live`) leaves the hands out: a person moves the
+real mouse over the probe, clicks and types for SECS seconds. The stamps
+are then libinput's, CLOCK_MONOTONIC, and event → screen is the whole way
+from the hand to the monitor (`input_hand_*`).
+
+`--uinput SECS` (with `--live`) does the same without a person: a synthetic
+mouse at the kernel's level (`scripts/uinput_mouse.py`, 1 kHz, circles,
+flicks, slow drags, clicks round the probe's middle) — libinput's stamps,
+no hands, no halo (`input_uinput_*`). The hands put the pointer on the
+probe first and the halo is let fade. Never headless: the device moves the
+pointer of the session on this machine's seat.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example response_probe
+    scripts/check-input-latency [--live [--hand SECS | --uinput SECS]] [--draw-ms MS] [OUT_DIR]
+"""
+
+import json
+import os
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, Checks, Desk, metric, need, wait_for  # noqa: E402
+import response_probe as rp  # noqa: E402
+import cpu_wait  # noqa: E402
+
+PROBE = os.environ.get("RESPONSE_PROBE") or os.path.join(RELEASE, "examples", "response_probe")
+# How long the pointer wanders: ~5 moves at a human pace, some 600 motion
+# events, enough for a p95.
+WANDER = 4.0
+TEXT = "the quick brown fox jumps over the lazy dog"
+CLICKS = 6
+# Headless guard against regressions, above main's numbers (main
+# 1ea63d92/fdf95c91 at a load of 50: motion p50 1.55, p95 1.98 periods —
+# a pointer that keeps moving waits about a vblank and a half; keys and
+# clicks p50 0.06, p95 0.6). The targets of the threads are live
+# (`scripts/check-response`, TARGETS); this only catches a frame clock
+# that now waits a whole extra vblank.
+READ_P50_PERIODS = 2.0
+READ_P95_PERIODS = 3.0
+# Over this share of its runnable time not running, a main thread was
+# starved by the machine (`cpu_wait.hungry`). Measured on the build server
+# (24 threads, llvmpipe, `stress-ng --cpu N` beside, 24 runs): with the
+# compositor's main thread at 3-41 % every run held the bounds; every run
+# that went over them had it at 64 % or more (from N = 12; at 72 motion
+# p95 3.5-6.2 periods), while the share of late frames stayed at 4-37 %.
+STARVED_WAIT = 0.5
+# Each step of the scenario and the kinds of event it gives the probe.
+STEPS = {"motion": ("motion",), "click": ("button",), "key": ("key",), "hand": ("motion", "button", "key"), "uinput": ("motion", "button")}
+# The hands' halo after their last gesture: held 1 s, faded in 0.5 s
+# (`agent_input/halo.rs`); the synthetic mouse starts once it is gone.
+HALO_GONE = 1.7
+
+
+def hands(d, g):
+    """A gesture at a person's pace; the reply comes once it is done."""
+    r = d.ctl("gesture", json.dumps(g), "--pace", "human")
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout).strip()
+        raise SystemExit("the hands stopped: %s" % msg)
+
+
+def scenario(d, content, mark):
+    """Wander, click, type over the probe's content area `content`."""
+    x0, y0, w, h = content["x"], content["y"], content["w"], content["h"]
+    pts = [(0.2, 0.2), (0.8, 0.3), (0.3, 0.8), (0.75, 0.75), (0.5, 0.4), (0.15, 0.6)]
+    mark("motion")
+    until = time.monotonic() + WANDER
+    i = 0
+    while time.monotonic() < until:
+        fx, fy = pts[i % len(pts)]
+        hands(d, {"kind": "move", "to": {"x": x0 + fx * w, "y": y0 + fy * h}})
+        i += 1
+    mark("click")
+    for k in range(CLICKS):
+        fx, fy = pts[k % len(pts)]
+        hands(d, {"kind": "click", "at": {"x": x0 + fx * w, "y": y0 + fy * h}})
+    mark("key")
+    hands(d, {"kind": "type", "text": TEXT})
+    mark("end")
+
+
+def main():
+    args = sys.argv[1:]
+    live = "--live" in args
+    args = [a for a in args if a != "--live"]
+    draw = hand = uin = None
+    if "--draw-ms" in args:
+        i = args.index("--draw-ms")
+        draw = args[i + 1]
+        del args[i:i + 2]
+    if "--hand" in args:
+        i = args.index("--hand")
+        hand = float(args[i + 1])
+        del args[i:i + 2]
+        if not live:
+            raise SystemExit("--hand needs --live: a person's mouse is on the monitor")
+    if "--uinput" in args:
+        i = args.index("--uinput")
+        uin = float(args[i + 1])
+        del args[i:i + 2]
+        if not live:
+            raise SystemExit("--uinput needs --live: headless NovaOS reads no input device")
+    out = args[0] if args else tempfile.mkdtemp(prefix="check-input-latency-")
+    need(PROBE, "response_probe")
+    c = Checks()
+    marks = []
+    starved, steal = {}, 0.0
+    timeline = None
+    probe_path = os.path.join(out, "probe.txt")
+
+    def mark(name):
+        marks.append((time.monotonic_ns(), name))
+
+    if live:
+        from live_desk import LiveDesk
+        desk = LiveDesk(out)
+    else:
+        desk = Desk("inputlat", out, size=(1600, 1000))
+    with desk as d:
+        argv = [PROBE, "--size", "640x420", "--title", "response-probe"] + (["--draw-ms", draw] if draw else [])
+        probe = d.spawn(argv, log="probe.txt")
+        win = d.wait_window(lambda w: w.get("app_id") == "nova-response-probe", alive=lambda: d.alive() and probe.poll() is None)
+        if not win:
+            raise SystemExit("the probe showed no window, see " + probe_path)
+        d.ctl("focus", win["id"])
+        d.settle()
+        win = d.window(lambda w: w["id"] == win["id"])
+        if uin:
+            import uinput_mouse
+            area = win.get("content") or win["frame"]
+            d.gesture({"kind": "move", "to": {"x": area["x"] + area["w"] / 2, "y": area["y"] + area["h"] / 2}})
+            time.sleep(HALO_GONE)
+            mark("uinput")
+            sent, late = uinput_mouse.run(uin)
+            mark("end")
+            print("        synthetic mouse: %d reports, the latest tick %.2f ms late" % (sent, late), flush=True)
+        elif hand:
+            print("move the mouse over the probe, click it and type for %.0f s" % hand, flush=True)
+            mark("hand")
+            # The window a person is given to act in: they are the input.
+            time.sleep(hand)
+            mark("end")
+        else:
+            # Live, the session's compositor is no child of ours; it is judged
+            # by check-response, never starved away.
+            pids = {} if live else {"compositor": d.comp.pid, "probe": probe.pid}
+            before = cpu_wait.snapshot(pids.values())
+            with cpu_wait.Timeline(pids) as timeline:
+                scenario(d, win.get("content") or win["frame"], mark)
+                d.settle()
+            hunger, steal = cpu_wait.hungry(before, cpu_wait.snapshot(pids.values()))
+            starved = {name: hunger[pid] for name, pid in pids.items()}
+        d.settle()
+        probe.terminate()
+        wait_for(lambda: probe.poll() is not None)
+    run = rp.read(probe_path)
+    steps, starved_time = {}, {}
+    for (start, name), (end, _) in zip(marks, marks[1:]):
+        steps[name] = rp.input_summary(run, kinds=STEPS[name], start=start, end=end)
+        if timeline:
+            starved_time[name] = cpu_wait.starved_share(timeline.slices, start, end, STARVED_WAIT)
+    judged = live or not any(v > STARVED_WAIT for v in starved.values())
+    res = {"live": live, "draw_ms": draw, "steps": steps, "load": os.getloadavg(), "starved": starved, "steal": steal, "judged": judged,
+           "starved_time": starved_time}
+    with open(os.path.join(out, "input.json"), "w") as f:
+        json.dump(res, f, indent=1)
+    period = None
+    for name, s in steps.items():
+        print("        " + rp.line(name, s))
+        period = period or s.get("refresh_ms")
+        for kind in STEPS[name]:
+            k = s.get(kind)
+            pre = "input_%s" % name if len(STEPS[name]) == 1 else "input_%s_%s" % (name, kind)
+            ok = bool(k and k.get("recv_n"))
+            if not c.check(ok or name in ("hand", "uinput"), "%s: the probe answered %s events" % (name, kind)) or not ok:
+                continue
+            for key in ("recv_p50_ms", "recv_p95_ms", "event_p50_ms", "event_p95_ms", "oldest_p50_ms", "recv_p50_periods", "recv_p95_periods"):
+                if key in k:
+                    metric("%s_%s" % (pre, key), k[key], "periods" if key.endswith("periods") else "ms")
+            metric(pre + "_unanswered", k["unanswered"], "events")
+            c.check(k["unanswered"] == 0, "%s: every %s shown (%d of %d without a frame)" % (name, kind, k["unanswered"], k["events"]))
+            if not live and "recv_p50_periods" in k:
+                hungry = starved_time.get(name, 0.0)
+                for q, tail, bound in (("p50", 0.5, READ_P50_PERIODS), ("p95", 0.05, READ_P95_PERIODS)):
+                    got = k["recv_%s_periods" % q]
+                    ok, what = got <= bound, "%s: read → screen %s %.2f periods (at most %.1f)" % (name, q, got, bound)
+                    if not judged:
+                        print("  info  %s — the machine starved the run, not judged" % what)
+                    elif hungry >= tail:
+                        print("  info  %s — the machine starved %.0f %% of the step, more than its tail of %.0f %%, not judged" % (
+                            what, hungry * 100, tail * 100))
+                    else:
+                        c.check(ok, what)
+    if timeline:
+        slow_frames(run, timeline, period, out)
+    for name, share in starved.items():
+        metric("input_%s_cpu_hunger" % name, round(share, 3), "share")
+    for name, share in starved_time.items():
+        metric("input_%s_starved_time" % name, round(share, 3), "share")
+    if starved_time:
+        print("        time starved (some process's threads not running over %.0f %% of a %.0f ms slice): %s" % (
+            STARVED_WAIT * 100, timeline.every * 1e3, ", ".join("%s %.1f %%" % (n, v * 100) for n, v in starved_time.items())))
+    if starved:
+        print("        main threads not running while runnable: %s; steal %.0f %% (over %.0f %%: starved)" % (
+            ", ".join("%s %.0f %%" % (n, v * 100) for n, v in starved.items()), steal * 100, STARVED_WAIT * 100))
+    print("        clock of the event stamps: %s; refresh %s ms; load average %.1f on %d cpus" % (
+        next(iter(steps.values()), {}).get("clock"), period, os.getloadavg()[0], os.cpu_count()))
+    c.finish(out)
+
+
+def slow_frames(run, timeline, period, out):
+    """The frames that answered an event late, each with where its time went
+    (the probe's read → commit, the compositor's commit → shown) and which
+    kind of thread of whom waited for a CPU most in that stretch."""
+    events, rows = run["events"], []
+    for fr in run["frames"]:
+        idx = [i for i in range(*fr["e"]) if i in events]
+        if not idx or not fr["shown"]:
+            continue
+        recv = min(events[i][2] for i in idx)
+        late = (fr["present"] - recv) / 1e6
+        if not period or late <= READ_P95_PERIODS * period:
+            continue
+        procs, steal, woke = timeline.worst(recv, fr["present"])
+        rows.append({"recv": recv, "late_ms": round(late, 1), "read_commit_ms": round((fr["commit"] - recv) / 1e6, 1),
+                     "commit_shown_ms": round((fr["present"] - fr["commit"]) / 1e6, 1), "steal": round(steal, 3), "woke_late_ms": woke,
+                     "hunger": {n: {k: round(v, 3) for k, v in ks.items()} for n, ks in procs.items()}})
+    with open(os.path.join(out, "slow-frames.json"), "w") as f:
+        json.dump({"slices": timeline.slices, "slow": rows, "whole": timeline.overall()}, f)
+    whole = timeline.overall()
+    print("        the whole run, by kind of thread: %s" % "; ".join("%s %s" % (n, ", ".join(
+        "%s %.0f %%" % (k, v * 100) for k, v in sorted(ks.items(), key=lambda kv: -kv[1])[:4])) for n, ks in whole.items()))
+    rows.sort(key=lambda r: -r["late_ms"])
+    print("        %d frames over %.1f periods; the latest:" % (len(rows), READ_P95_PERIODS))
+    for r in rows[:8]:
+        worst = sorted(((v, "%s/%s" % (n, k)) for n, ks in r["hunger"].items() for k, v in ks.items()), reverse=True)[:3]
+        print("          %6.1f ms: read → commit %.1f, commit → shown %.1f; steal %.0f %%; a sleep woke %.1f ms late; waited most: %s" % (
+            r["late_ms"], r["read_commit_ms"], r["commit_shown_ms"], r["steal"] * 100, r["woke_late_ms"],
+            ", ".join("%s %.0f %%" % (k, v * 100) for v, k in worst)))
+
+
+if __name__ == "__main__":
+    main()

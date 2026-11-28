@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the music capsule against a headless NovaOS on a session bus of its
+own: an MPRIS player (`crates/nova-mediad/examples/mpris_player.rs`) playing
+a track with a cover shows in the top bar after the left pill; a click opens
+the popover with the cover large; its next, previous, play/pause buttons and
+a click on the position reach the player (SetPosition at that place), Esc
+closes it; `nova-ctl media` reaches it; the media keys ⏯ ⏭ (`nova-ctl keyboard
+164` / `163`) reach it; a second player that starts playing takes the bar, and
+the keys follow the one picked back into the bar, not the one playing; nova-mediad killed comes back; the music
+turned off (`nova-ctl media off`, Settings → Стол и Док) stops the service
+and takes the capsule away; a player that takes ratings (YouTube Music,
+through a stand-in for Pear Desktop's API) gets 👍 and 👎: `nova-ctl media like`
+asks for a token once and sets the rating, the API gone takes them away;
+«Открыть» of a browser's player (`nova-ctl media open`) brings forward the
+window whose title shows the track, on another desktop, not the browser's
+newest window; the player leaving takes the capsule away too.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-mediad --bins --examples
+    scripts/check-media [OUT_DIR]
+
+Frames stay in OUT_DIR (a temporary directory by default). The binaries come
+from $CARGO_TARGET_DIR (else target/), of $NOVA_BUILD (`release`, or
+`debug`). Needs a GPU render node and dbus-daemon.
+"""
+
+import json
+import math
+import os
+import queue
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import time
+import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_png import Png  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target"), os.environ.get("NOVA_BUILD", "release"))
+COMP = os.path.join(TARGET, "nova-comp")
+CTL = os.path.join(TARGET, "nova-ctl")
+PLAYER = os.path.join(TARGET, "examples", "mpris_player")
+WINDOW = os.path.join(TARGET, "examples", "dialog_client")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-media-")
+os.makedirs(OUT, exist_ok=True)
+
+SHELL = json.load(open(os.path.join(ROOT, "design", "tokens.json")))["shell"]
+SIZE = (1920, 1080)
+BAR_MID = SHELL["topBarInset"] + SHELL["topBarHeight"] / 2
+# The bar's pills keep this far from the screen's edge (`ShellMetrics::screen_inset`).
+INSET = 12
+# The popover (`nova-shell-ui/src/chrome/music.rs`): under the capsule, 8 px
+# below the bar; padding 10, the cover 300 square, then its blocks 8 apart:
+# the track 48, the position's capsule 44 (its track in the middle), the
+# buttons 52.
+POP_TOP = SHELL["topBarInset"] + SHELL["topBarHeight"] + 8
+POSITION_Y = POP_TOP + 10 + 300 + 8 + 48 + 8 + 22
+BUTTONS_Y = POSITION_Y + 22 + 8 + 26
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def cover_png(path):
+    """A 240² cover: the left half magenta, the right half orange."""
+    rows = b"".join(b"\0" + b"".join(bytes((230, 40, 160)) if x < 120 else bytes((250, 150, 30)) for x in range(240)) for _ in range(240))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 240, 240, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+def magenta(px):
+    return px is not None and px[0] > 170 and px[1] < 110 and px[2] > 90
+
+
+class Bus:
+    """A session bus of its own: the user's players are never touched."""
+
+    def __init__(self):
+        # The daemon's runtime folder is its own too: an app on this bus that
+        # asks for accessibility starts at-spi-bus-launcher there, not on the
+        # session's socket (#679, scripts/own-bus).
+        self.runtime = tempfile.mkdtemp(prefix="nb.", dir="/tmp")
+        env = dict(os.environ, XDG_RUNTIME_DIR=self.runtime)
+        self.daemon = subprocess.Popen(["dbus-daemon", "--session", "--nofork", "--print-address=1"], env=env, stdout=subprocess.PIPE, text=True)
+        self.address = self.daemon.stdout.readline().strip()
+        if not self.address:
+            raise SystemExit("dbus-daemon did not start")
+
+    def finish(self):
+        self.daemon.kill()
+        self.daemon.wait()
+        shutil.rmtree(self.runtime, ignore_errors=True)
+
+
+class Player:
+    """The test player: commands on its stdin, the calls it got on its stdout."""
+
+    def __init__(self, env, name, identity):
+        self.proc = subprocess.Popen([PLAYER, "--name", name, "--identity", identity], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=open(os.path.join(OUT, "player-%s.log" % name), "w"), text=True, bufsize=1)
+        self.events = queue.Queue()
+        threading.Thread(target=self.read, daemon=True).start()
+        self.wait("ready")
+
+    def read(self):
+        for line in self.proc.stdout:
+            try:
+                self.events.put(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+
+    def say(self, command):
+        self.proc.stdin.write(command + "\n")
+        self.proc.stdin.flush()
+
+    def wait(self, kind, timeout=5.0):
+        """The next call of `kind`; others before it are dropped."""
+        until = time.time() + timeout
+        while time.time() < until:
+            try:
+                e = self.events.get(timeout=max(0.01, until - time.time()))
+            except queue.Empty:
+                break
+            if e.get("event") == kind:
+                return e
+        return None
+
+    def drain(self):
+        while not self.events.empty():
+            self.events.get_nowait()
+
+    def finish(self):
+        self.proc.kill()
+        self.proc.wait()
+
+
+class FakePear:
+    """Pear Desktop's «API Server» plugin as YouTube Music's ratings need it:
+    a token for `nova-os`, `like-state`, and `like`/`dislike` as toggles."""
+
+    def __init__(self):
+        self.state, self.log = "INDIFFERENT", []
+        pear = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def answer(self, code, body=None):
+                data = json.dumps(body).encode() if body is not None else b""
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                self.route()
+
+            def do_POST(self):
+                self.route()
+
+            def route(self):
+                pear.log.append(self.path)
+                if self.path == "/auth/nova-os":
+                    return self.answer(200, {"accessToken": "tok"})
+                if self.headers.get("Authorization") != "Bearer tok":
+                    return self.answer(401)
+                if self.path == "/api/v1/like-state":
+                    return self.answer(200, {"state": pear.state})
+                for name, rating in (("/api/v1/like", "LIKE"), ("/api/v1/dislike", "DISLIKE")):
+                    if self.path == name:
+                        pear.state = "INDIFFERENT" if pear.state == rating else rating
+                        return self.answer(204)
+                self.answer(404)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addr = "127.0.0.1:%d" % self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class Desktop:
+    """A headless NovaOS of its own with the music on (`--media`)."""
+
+    def __init__(self, bus, pear):
+        self.socket = "wayland-mediacheck-%d" % os.getpid()
+        self.conf = tempfile.mkdtemp(prefix="check-media-conf-")
+        os.makedirs(os.path.join(self.conf, "config", "nova"))
+        os.makedirs(os.path.join(self.conf, "state"))
+        with open(os.path.join(self.conf, "config", "nova", "settings.json"), "w") as f:
+            json.dump({"theme": "light", "dust": False}, f)
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(name, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(self.conf, "config"), XDG_STATE_HOME=os.path.join(self.conf, "state"),
+                   DBUS_SESSION_BUS_ADDRESS=bus.address, NOVA_PEAR_API=pear.addr)
+        self.log = open(os.path.join(OUT, "nova-comp.log"), "w")
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "%dx%d" % SIZE, "--media"], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket)
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        time.sleep(1.0)
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *map(str, args)], env=self.env, capture_output=True, text=True, timeout=30)
+
+    def players(self):
+        p = self.ctl("media", "--json")
+        try:
+            return json.loads(p.stdout)
+        except json.JSONDecodeError:
+            return None
+
+    def player(self, until, timeout=6.0):
+        """The first player `until` holds of, once it does, else None."""
+        end = time.time() + timeout
+        while time.time() < end:
+            for p in self.players() or []:
+                if until(p):
+                    return p
+            time.sleep(0.1)
+        return None
+
+    def windows(self):
+        return json.loads(self.ctl("windows", "--json").stdout or "[]")
+
+    def window(self, title, timeout=6.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            for w in self.windows():
+                if w["title"] == title:
+                    return w
+            time.sleep(0.1)
+        return None
+
+    def active_workspace(self):
+        return next((w["workspace"] for w in json.loads(self.ctl("workspaces", "--json").stdout or "[]") if w["active"]), None)
+
+    def mediad(self):
+        p = subprocess.run(["pgrep", "-P", str(self.comp.pid), "-x", "nova-mediad"], capture_output=True, text=True)
+        return [int(pid) for pid in p.stdout.split()]
+
+    def shot(self, name):
+        path = os.path.join(OUT, name + ".png")
+        p = self.ctl("screenshot", path)
+        check(p.returncode == 0, "%s captured %s" % (name, (p.stdout + p.stderr).strip()))
+        return Png(path) if p.returncode == 0 else None
+
+    def click(self, x, y):
+        self.ctl("pointer", round(x), round(y), "--click")
+
+    def finish(self):
+        self.comp.kill()
+        self.comp.wait()
+        self.log.close()
+
+
+def thumb_x(png):
+    """Where the capsule's cover starts on the bar's middle line, if drawn."""
+    if not png:
+        return None
+    for x in range(INSET, 900):
+        if magenta(png.rgba(x, round(BAR_MID))):
+            return x
+    return None
+
+
+def main():
+    cover = os.path.join(OUT, "cover.png")
+    cover_png(cover)
+    bus = Bus()
+    pear = FakePear()
+    d = Desktop(bus, pear)
+    players = []
+    try:
+        check(d.mediad() != [], "nova-comp --media started nova-mediad")
+        check(d.players() == [], "no player yet: %s" % d.ctl("media").stdout.strip())
+        png = d.shot("1-empty")
+        check(thumb_x(png) is None, "and no capsule")
+
+        print("a player plays a track with a cover")
+        yt = Player(d.env, "test.youtube", "YouTube Music")
+        players.append(yt)
+        yt.say("track Numb|Linkin Park|Meteora|185|file://%s" % cover)
+        yt.say("status Playing")
+        p = d.player(lambda p: p["title"] == "Numb" and p["status"] == "playing" and p["shown"])
+        check(p is not None and p["artist"] == "Linkin Park" and p["length"] == 185_000_000 and p["can"]["seek"], "nova-ctl media shows it in the bar: %s" % p)
+        time.sleep(0.6)
+        png = d.shot("2-capsule")
+        x = thumb_x(png)
+        check(x is not None and x > INSET + 100, "its cover is in a capsule after the left pill, at x %s" % x)
+        if x is None:
+            return
+        cap_x = x - 12
+
+        print("the popover")
+        d.click(x + 11, BAR_MID)
+        time.sleep(0.5)
+        d.ctl("pointer", 1500, 900)
+        png = d.shot("3-popover")
+        check(png is not None and magenta(png.rgba(cap_x + 10 + 60, POP_TOP + 10 + 150)), "it opens with the cover large under the capsule")
+        middle = cap_x + 10 + 150
+        yt.drain()
+        d.click(middle + 26 + 22 + 22, BUTTONS_Y)
+        check(yt.wait("next") is not None, "its next button reaches the player")
+        d.click(middle - 26 - 22 - 22, BUTTONS_Y)
+        check(yt.wait("previous") is not None, "and the previous one")
+        d.click(middle, POSITION_Y)
+        e = yt.wait("set_position")
+        check(e is not None and abs(e["position"] - 185_000_000 * 0.5) < 3_000_000 and e["track"] == "/org/nova/track/1",
+              "a click in the middle of the position seeks there: %s" % e)
+        d.click(middle, BUTTONS_Y)
+        check(yt.wait("play_pause") is not None, "the play button plays and pauses")
+        d.ctl("keyboard", 1)
+        time.sleep(0.4)
+        png = d.shot("4-closed")
+        check(png is not None and not magenta(png.rgba(cap_x + 10 + 60, POP_TOP + 10 + 150)), "Esc closes it")
+
+        print("nova-ctl")
+        yt.drain()
+        d.ctl("media", "pause", "youtube")
+        check(yt.wait("pause") is not None, "nova-ctl media pause youtube reaches it")
+        p = d.player(lambda p: p["status"] == "paused")
+        check(p is not None, "and the bar's player shows paused: %s" % p)
+
+        # Headless nova-sysd pretends (`--fake`): a key reaching the player went through the capsule.
+        print("the media keys")
+        yt.drain()
+        d.ctl("keyboard", 164)
+        check(yt.wait("play_pause") is not None, "⏯ (KEY_PLAYPAUSE) reaches the bar's player")
+        d.ctl("keyboard", 163)
+        check(yt.wait("next") is not None, "and ⏭ (KEY_NEXTSONG)")
+        png = d.shot("4a-key-hud")
+
+        print("a second player starts playing")
+        ff = Player(d.env, "firefox.instance_1", "Firefox")
+        players.append(ff)
+        ff.say("track Видео|Канал||600|")
+        ff.say("status Playing")
+        p = d.player(lambda p: p["name"] == "Firefox" and p["shown"])
+        check(p is not None, "it takes the bar: %s" % p)
+        check(p is not None and "rating" not in p, "a browser takes no ratings: no 👍 👎 in its capsule")
+        d.ctl("media", "show", "youtube")
+        check(d.player(lambda p: p["name"] == "YouTube Music" and p["shown"]) is not None, "nova-ctl media show gives it back")
+        yt.drain()
+        ff.drain()
+        d.ctl("keyboard", 164)
+        check(yt.wait("play_pause") is not None, "⏯ drives the picked player the bar shows")
+        check(ff.wait("play_pause", timeout=1.0) is None, "not the one playing beside it")
+
+        print("nova-mediad crashes")
+        before = d.mediad()
+        for pid in before:
+            os.kill(pid, 9)
+        # Until NovaOS sees it gone it still lists its players; a new one starts a
+        # second later (media::RESTART_AFTER) and brings them back.
+        end = time.time() + 10
+        while time.time() < end and d.mediad() in ([], before):
+            time.sleep(0.1)
+        p = d.player(lambda p: p["name"] == "YouTube Music", timeout=10)
+        check(p is not None and d.mediad() not in ([], before), "it comes back with the players: %s" % p)
+
+        print("the music turned off")
+        ff.finish()
+        players.remove(ff)
+        d.ctl("media", "off")
+        time.sleep(0.5)
+        check(d.mediad() == [], "nova-ctl media off stops nova-mediad")
+        settings = json.load(open(os.path.join(d.conf, "config", "nova", "settings.json")))
+        check(settings.get("music_bar") is False, "and keeps it in settings.json")
+        yt.drain()
+        d.ctl("keyboard", 164)
+        check(yt.wait("play_pause", timeout=1.0) is None, "⏯ goes to nova-sysd now, not through the bar")
+        png = d.shot("5-off")
+        check(thumb_x(png) is None, "the capsule is gone")
+        d.ctl("media", "on")
+        p = d.player(lambda p: p["name"] == "YouTube Music")
+        check(p is not None and d.mediad() != [], "on again, the player is back: %s" % p)
+
+        print("ratings")
+        p = d.player(lambda p: p["name"] == "YouTube Music" and p.get("rating") == "indifferent")
+        check(p is not None, "YouTube Music takes ratings: its API answers, so the capsule gets 👍 👎: %s" % p)
+        d.shot("6-ratings")
+        d.ctl("media", "like")
+        p = d.player(lambda p: p.get("rating") == "like")
+        check(p is not None and pear.log.count("/auth/nova-os") == 1 and "/api/v1/like" in pear.log, "nova-ctl media like asks for a token once and likes: %s" % pear.log)
+        token = os.path.join(d.conf, "state", "nova", "pear-api-token")
+        check(os.path.exists(token) and oct(os.stat(token).st_mode & 0o777) == "0o600", "the token is kept, readable by the user only")
+        time.sleep(0.3)
+        d.shot("7-liked")
+        d.ctl("media", "like")
+        check(d.player(lambda p: p.get("rating") == "indifferent") is not None, "👍 again takes it back")
+        d.ctl("media", "dislike")
+        check(d.player(lambda p: p.get("rating") == "dislike") is not None and pear.log.count("/auth/nova-os") == 1, "👎 with the kept token")
+        pear.stop()
+        yt.say("track Faint|Linkin Park|Meteora|162|")
+        p = d.player(lambda p: p["title"] == "Faint" and "rating" not in p)
+        check(p is not None, "the API gone, the next track has no 👍 👎: %s" % p)
+
+        print("«Открыть» of a browser's player")
+        # One player for all of a browser's windows: the one playing shows the
+        # track in its title, the newest is an empty tab on another desktop.
+        chrome = Player(d.env, "chromium.instance9", "Chrome")
+        players.append(chrome)
+        chrome.say("track Zahara|Carlin Sousa|Desert Whispers|192|")
+        chrome.say("status Playing")
+        tabs = []
+        for t in ("Zahara | YouTube Music - Google Chrome", "New Tab - Google Chrome"):
+            tabs.append(subprocess.Popen([WINDOW, "--app-id", "google-chrome", "--title", t, "--size", "600x400", "--after", "999"], env=d.env,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            d.window(t)
+        try:
+            music, empty = d.window("Zahara | YouTube Music - Google Chrome"), d.window("New Tab - Google Chrome")
+            check(music is not None and empty is not None and empty["id"] > music["id"], "two Chrome windows, the empty one newer: %s %s" % (music, empty))
+            if music and empty:
+                d.ctl("move", empty["id"], "--workspace", 2)
+                d.ctl("workspace", 2)
+                d.ctl("focus", empty["id"])
+                time.sleep(0.3)
+                empty = d.window("New Tab - Google Chrome")
+                check(empty is not None and empty["focused"] and d.active_workspace() == empty["workspace"] != music["workspace"],
+                      "the empty one is in front, on desktop %s, the music on %s" % (empty and empty["workspace"], music["workspace"]))
+                check(d.player(lambda p: p["name"] == "Chrome" and p["title"] == "Zahara") is not None, "the browser's player plays Zahara")
+                d.ctl("media", "open", "chrome")
+                time.sleep(0.5)
+                music = d.window("Zahara | YouTube Music - Google Chrome")
+                check(music is not None and music["focused"], "nova-ctl media open focuses the window playing, not the newest: %s" % music)
+                check(music is not None and d.active_workspace() == music["workspace"], "and switches to its desktop %s (shown %s)" % (music and music["workspace"], d.active_workspace()))
+        finally:
+            for t in tabs:
+                t.kill()
+                t.wait()
+            chrome.finish()
+            players.remove(chrome)
+
+        print("the player leaves")
+        yt.finish()
+        players.remove(yt)
+        end = time.time() + 5
+        while time.time() < end and d.players():
+            time.sleep(0.1)
+        check(d.players() == [], "no player is left: %s" % d.players())
+        time.sleep(0.3)
+        png = d.shot("6-gone")
+        check(thumb_x(png) is None, "and no capsule")
+    finally:
+        for p in players:
+            p.finish()
+        d.finish()
+        bus.finish()
+    print("frames in", OUT)
+    if failures:
+        print("%d failed" % len(failures))
+        sys.exit(1)
+
+
+main()

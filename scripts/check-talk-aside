@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that words the voice talk's microphone heard that were said to
+someone else never reach the agent and show in the chat as such (#1771),
+on a headless NovaOS of the check's own: the real compositor, voice path,
+Помощник window and agent service, with nothing real behind them —
+`nova-voxd --fake` (a microphone that says the lines this check writes,
+`NOVA_FAKE_SAY`), `scripts/fake-codex-slow` as the dispatcher and
+`scripts/fake-claude-judge` as the judge of whom a phrase was said to (the
+quick voice's CLI). No network, no microphone, no subscription.
+
+- a request goes to the dispatcher, judged first;
+- «Саш, я сейчас занят…» is kept from it: the journal has it as said to
+  someone else, the line lets it go, the chat shows its quiet mark (screen);
+- a request to stop listening goes to the dispatcher (its own
+  pause_microphone decides), a bare «стоп» is the window's and is never
+  judged;
+- the same kind of words with the judge failing go to the dispatcher, as
+  before the judge: a failure never loses the person's words.
+
+With CHECK_REAL_JUDGE=DIR (a Claude Code settings folder with a login, as
+`nova-eval` makes under OUT/cli) the judge is the real `claude` on its
+Haiku: a bounded run of one talk, to see the time a verdict adds.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-voxd -p nova-brain-app -p nova-mcp -p nova-agentd
+    scripts/check-talk-aside [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/). Needs a GPU render
+node. Exit 0 passed, 1 failed.
+"""
+
+import json
+import os
+import re
+import shutil
+import socket
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from check_agent_env import agent_env, fixture_path  # noqa: E402
+from headless_desk import RELEASE, Checks, Desk, need, own_session_bus, wait_for  # noqa: E402
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+VOXD = os.path.join(RELEASE, "nova-voxd")
+AGENTD = os.path.join(RELEASE, "nova-agentd")
+BRAIN = os.path.join(RELEASE, "nova-brain")
+# The stand-in dispatcher's turns are short: the check waits on verdicts, not on it.
+THINK, WRITE = "1", "1"
+# ⌘⇧R pressed while the window still opens its chat does nothing: again
+# after this long without the microphone, this many times at most.
+TALK_WAIT = 10
+TALK_TRIES = 3
+# After a phrase kept from the agent, how long the check makes sure nothing
+# of it reaches the stand-in dispatcher: longer than a verdict and a turn.
+NOT_SENT_S = 4
+REAL = os.environ.get("CHECK_REAL_JUDGE")
+
+c = Checks()
+
+
+def ask(path, req):
+    """One request on a connection of its own: its first answer."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(30)
+    s.connect(path)
+    s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode())
+    buf = b""
+    while b"\n" not in buf:
+        chunk = s.recv(1 << 16)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    return json.loads(buf.split(b"\n", 1)[0] or b"{}")
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-talk-aside-")
+    for path, what in ((VOXD, "nova-voxd"), (AGENTD, "nova-agentd"), (BRAIN, "nova-brain")):
+        need(path, what)
+    own_session_bus()
+    work = tempfile.mkdtemp(prefix="talk-aside-")
+    fake = os.path.join(work, "nova-voxd")
+    with open(fake, "w") as f:
+        f.write("#!/bin/sh\nexec %s --fake \"$@\"\n" % VOXD)
+    os.chmod(fake, 0o755)
+    bin_dir = os.path.join(work, "bin")
+    os.makedirs(bin_dir)
+    shutil.copy(os.path.join(SCRIPTS, "fake-codex-slow"), os.path.join(bin_dir, "codex"))
+    if REAL:
+        claude = shutil.which("claude")
+        if not claude:
+            raise RuntimeError("CHECK_REAL_JUDGE requires claude on PATH")
+        os.symlink(os.path.abspath(claude), os.path.join(bin_dir, "claude"))
+    else:
+        shutil.copy(os.path.join(SCRIPTS, "fake-claude-judge"), os.path.join(bin_dir, "claude"))
+    said = os.path.join(work, "said.txt")
+    open(said, "w").close()
+    os.makedirs(out, exist_ok=True)
+    codex_log = os.path.join(out, "fake-codex.log")
+    judge_log = os.path.join(out, "fake-judge.log")
+    mode = os.path.join(work, "judge-mode")
+    for path in (codex_log, judge_log):
+        open(path, "w").close()
+    with open(mode, "w") as f:
+        f.write("on")
+
+    def say(line):
+        with open(said, "a") as f:
+            f.write(line + "\n")
+
+    settings = {"theme": "light", "dust": False, "motion": False, "speech": {"engine": "soniox", "voice": "Kirill", "agents": False}}
+    # The dispatcher is shown, but the microphone talks to its secretary.
+    settings["role_models"] = {"agents": {"voice": {"agent": {"provider": "codex"}}}}
+    env = {"PATH": fixture_path(bin_dir), "NOVA_VOXD": fake, "NOVA_FAKE_KEYS": "soniox", "NOVA_FAKE_SAY": said}
+    with Desk("talkaside", out, settings=settings, env=env) as d:
+        control = os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket)
+        sock = os.path.join(d.runtime, "nova", "agent.sock")
+        with open(os.path.join(d.config, "nova", "agents.json"), "w") as f:
+            json.dump({"github": "off", "agents": []}, f)
+        with open(os.path.join(d.config, "nova", "talk.json"), "w") as f:
+            json.dump({"hint_seen": True}, f)
+        service_env = agent_env({
+            "NOVA_AGENT_CAGE": "0", "FAKE_CODEX_LOG": codex_log,
+            "FAKE_CODEX_THINK": THINK, "FAKE_CODEX_WRITE": WRITE, "FAKE_JUDGE_LOG": judge_log, "FAKE_JUDGE_MODE": mode,
+            # A verdict takes as long as a real one: the line must keep the phrase meanwhile.
+            "FAKE_JUDGE_DELAY": "1.5",
+            "RUST_LOG": "info"}, d.home, bin_dir)
+        if REAL:
+            service_env["CLAUDE_CONFIG_DIR"] = REAL
+        agentd = d.spawn([AGENTD, "--socket", sock, "--state", os.path.join(d.home, "state", "agents")], log="agentd.log", env=service_env)
+        c.check(wait_for(lambda: os.path.exists(sock), alive=lambda: agentd.poll() is None), "the agent service of the check listens")
+        made = ask(sock, {"op": "dispatcher", "provider": "codex", "autonomy": "auto"})
+        did = made.get("id")
+        c.check(did is not None, "a dispatcher on the stand-in Codex (%s)" % made)
+        d.spawn([BRAIN, "--session", str(did)], log="nova-brain.log", env={"NOVA_AGENT_SOCKET": sock})
+
+        voice = ask(sock, {"op": "companion", "of": did}).get("id")
+        c.check(voice is not None, "the dispatcher has a voice on the stand-in Codex")
+
+        def journal():
+            reader = socket.socket(socket.AF_UNIX)
+            reader.settimeout(30)
+            reader.connect(sock)
+            reader.sendall(json.dumps({"op": "attach", "id": voice, "after": 0}).encode() + b"\n")
+            items, buf = [], b""
+            while True:
+                while b"\n" not in buf:
+                    chunk = reader.recv(1 << 20)
+                    if not chunk:
+                        return items
+                    buf += chunk
+                for line in buf.split(b"\n")[:-1]:
+                    m = json.loads(line)
+                    if m.get("kind") not in ("entry", "replay"):
+                        reader.close()
+                        return items
+                    items.extend(e["item"] for e in ([m["entry"]] if "entry" in m else m.get("entries", [])))
+                buf = buf.rsplit(b"\n", 1)[1]
+
+        def users():
+            return [i.get("text", "") for i in journal() if i.get("type") == "user"]
+
+        def asides():
+            return [i.get("text", "") for i in journal() if i.get("type") == "aside"]
+
+        def told(text):
+            """Whether `text` reached the stand-in dispatcher, in any request."""
+            with open(codex_log) as f:
+                return text in f.read()
+
+        def judged(text):
+            with open(judge_log) as f:
+                return text in f.read()
+
+        def status():
+            return ask(control, {"op": "speech_status"})
+
+        def log(name="nova-brain.log"):
+            with open(os.path.join(out, name)) as f:
+                return re.sub(r"\x1b\[[0-9;]*m", "", f.read())
+
+        def brain():
+            return d.window(lambda w: "nova-brain" in json.dumps(w))
+
+        c.check(wait_for(lambda: "nova-brain" in json.dumps(d.windows()), alive=d.alive), "the Помощник window opens")
+        c.check(wait_for(lambda: d.window(lambda w: "nova-brain" in json.dumps(w) and w.get("focused")), alive=d.alive), "the window has the keyboard")
+        for _ in range(TALK_TRIES):
+            d.keys("super+shift+r")
+            if wait_for(lambda: status().get("listening") in ("on", "starting"), TALK_WAIT, alive=d.alive):
+                break
+        c.check(wait_for(lambda: status().get("listening") == "on", alive=d.alive), "⌘⇧R: talk is on, the microphone listens")
+
+        # 1. A request: judged, then to the dispatcher.
+        ask_ = "Проверь, почему падает сборка."
+        said_at = time.monotonic()
+        say(ask_)
+        c.check(wait_for(lambda: told(ask_), alive=d.alive), "a request reaches the dispatcher")
+        c.check(REAL or judged(ask_), "it was judged first")
+        print("  a request: said → the dispatcher has it in %.1f s" % (time.monotonic() - said_at))
+        c.check(wait_for(lambda: "whom: a phrase judged" in log("agentd.log") or not REAL, alive=d.alive), "the service logs the verdict")
+        time.sleep(float(THINK) + float(WRITE) + 1)
+
+        # 2. Said to someone else: kept from the dispatcher, in the chat as such.
+        aside = "Саш, я сейчас занят, давай вечером обсудим."
+        landed = log().count("talk: a phrase said is in the chat now")
+        said_at = time.monotonic()
+        say(aside)
+        if not REAL:
+            c.check(wait_for(lambda: judged(aside), alive=d.alive), "it is being judged")
+            c.check(d.shot("0-judged", "--window", str(brain()["id"])) is not None, "the screen while it is judged: the line shows it accepted")
+        c.check(wait_for(lambda: aside in asides(), alive=d.alive), "the journal keeps it as said to someone else (%s)" % asides())
+        print("  said to someone else: said → kept in %.1f s" % (time.monotonic() - said_at))
+        time.sleep(NOT_SENT_S)
+        c.check(not told(aside), "the dispatcher never heard it")
+        c.check(aside not in users(), "it is no message of the user's to the agent")
+        c.check(wait_for(lambda: log().count("talk: a phrase said is in the chat now") > landed, alive=d.alive), "the line kept it while it was judged and let it go when it landed")
+        d.settle()
+        c.check(d.shot("1-aside", "--window", str(brain()["id"])) is not None, "the screen: its quiet mark in the chat")
+
+        # 3. A request to stop listening goes to the dispatcher; a bare «стоп» is the window's.
+        pause = "Дай мне пару минут поговорить по телефону, не слушай пока."
+        say(pause)
+        c.check(wait_for(lambda: told(pause), alive=d.alive), "a request to stop listening reaches the dispatcher")
+        c.check(pause not in asides(), "it is never kept as said to someone else")
+        time.sleep(float(THINK) + float(WRITE) + 1)
+        say("Стоп.")
+        time.sleep(NOT_SENT_S)
+        c.check(REAL or not judged("«Стоп.»"), "a bare «стоп» is never judged")
+        c.check("Стоп." not in asides(), "nor kept as said to someone else")
+
+        # 4. The judge fails: the same kind of words go to the dispatcher, as before it.
+        if not REAL:
+            with open(mode, "w") as f:
+                f.write("broken")
+            other = "Саш, я тебе потом перезвоню."
+            say(other)
+            c.check(wait_for(lambda: told(other), alive=d.alive), "with the judge failing the words go to the dispatcher, as before")
+            c.check(other not in asides(), "and nothing is kept from it")
+        ms = [int(m) for m in re.findall(r"whom: a phrase judged.*?ms=(\d+)|ms=(\d+).*?whom: a phrase judged", log("agentd.log")) for m in m if m]
+        print("  verdicts: %s ms" % ms)
+        d.settle()
+        c.check(d.shot("2-after", "--window", str(brain()["id"])) is not None, "the screen after")
+    shutil.rmtree(work, ignore_errors=True)
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,244 @@
+{
+ "meta": {
+  "date": "2026-10-27 14:12",
+  "load": [
+   5.4091796875,
+   8.84912109375,
+   12.0556640625
+  ],
+  "live": true
+ },
+ "tools": {
+  "check-input-latency": {
+   "status": "pass",
+   "secs": 41.3,
+   "why": ""
+  },
+  "check-resize-response": {
+   "status": "fail",
+   "secs": 80.1,
+   "why": "FAIL  probe-shots: the hands dragged the corner (interrupted: the user took over 1612.8883140715734 367.9477319658198); FAIL  probe-shots: the drag resized the window: []; FAIL  files: the hands dragged the corner (interrupted: the user took over 1228.8863105656694 691.4803045269155)"
+  },
+  "check-dock-magnify": {
+   "status": "fail",
+   "secs": 0.4,
+   "why": "the hands stopped: interrupted: the user took over 1082.597687781877 616.5243853768604"
+  },
+  "bench-launch": {
+   "status": "pass",
+   "secs": 263.2,
+   "why": ""
+  }
+ },
+ "metrics": {
+  "input_motion_recv_p50_ms": "15.04",
+  "input_motion_recv_p95_ms": "15.32",
+  "input_motion_event_p50_ms": "80172503.06",
+  "input_motion_event_p95_ms": "80172503.72",
+  "input_motion_oldest_p50_ms": "15.04",
+  "input_motion_recv_p50_periods": "1.8",
+  "input_motion_recv_p95_periods": "1.84",
+  "input_motion_unanswered": "0",
+  "input_click_recv_p50_ms": "8.61",
+  "input_click_recv_p95_ms": "12.69",
+  "input_click_event_p50_ms": "80172496.69",
+  "input_click_event_p95_ms": "80172501.68",
+  "input_click_oldest_p50_ms": "8.61",
+  "input_click_recv_p50_periods": "1.03",
+  "input_click_recv_p95_periods": "1.52",
+  "input_click_unanswered": "0",
+  "input_key_recv_p50_ms": "8.62",
+  "input_key_recv_p95_ms": "16.51",
+  "input_key_event_p50_ms": "80172496.68",
+  "input_key_event_p95_ms": "80172504.11",
+  "input_key_oldest_p50_ms": "8.62",
+  "input_key_recv_p50_periods": "1.03",
+  "input_key_recv_p95_periods": "1.98",
+  "input_key_unanswered": "0",
+  "resize_probe_apart": "0",
+  "resize_probe_apart_max_px": "0",
+  "resize_probe_apart_percent": "0.0",
+  "resize_probe_commit_screen_max_ms": "16.99",
+  "resize_probe_commit_screen_n": "178",
+  "resize_probe_commit_screen_p50_ms": "8.58",
+  "resize_probe_commit_screen_p95_ms": "14.52",
+  "resize_probe_configure_commit_max_ms": "8.39",
+  "resize_probe_configure_commit_n": "178",
+  "resize_probe_configure_commit_p50_ms": "4.76",
+  "resize_probe_configure_commit_p95_ms": "6.25",
+  "resize_probe_configure_screen_max_ms": "23.0",
+  "resize_probe_configure_screen_n": "178",
+  "resize_probe_configure_screen_p50_ms": "13.47",
+  "resize_probe_configure_screen_p95_ms": "16.02",
+  "resize_probe_configures": "186",
+  "resize_probe_configures_per_s": "10.2",
+  "resize_probe_shots": "1",
+  "resize_probe_superseded": "8",
+  "resize_probe_unanswered": "0",
+  "resize_files_commits_per_s": "0.0",
+  "resize_files_configures": "0",
+  "resize_files_configures_per_s": "0.0",
+  "resize_files_superseded": "0",
+  "resize_files_unanswered": "0",
+  "resize_foot_commits_per_s": "0.0",
+  "resize_foot_configures": "0",
+  "resize_foot_configures_per_s": "0.0",
+  "resize_foot_superseded": "0",
+  "resize_foot_unanswered": "0",
+  "launch_files_direct_toplevel_ms": "2.0",
+  "launch_files_direct_first_frame_ms": "41.8",
+  "launch_files_direct_ready_ms": "81.2",
+  "launch_files_spawn_toplevel_ms": "23.6",
+  "launch_editor_direct_toplevel_ms": "2.3",
+  "launch_editor_direct_first_frame_ms": "39.2",
+  "launch_editor_direct_ready_ms": "64.5",
+  "launch_editor_spawn_toplevel_ms": "25.8",
+  "launch_settings_direct_toplevel_ms": "2.2",
+  "launch_settings_direct_first_frame_ms": "75.7",
+  "launch_settings_direct_ready_ms": "105.8",
+  "launch_settings_spawn_toplevel_ms": "24.2",
+  "launch_foot_direct_toplevel_ms": "7.4",
+  "launch_foot_direct_first_frame_ms": "11.7",
+  "launch_foot_direct_ready_ms": "28.5",
+  "launch_foot_spawn_toplevel_ms": "30.6",
+  "launch_chrome_direct_toplevel_ms": "142.8",
+  "launch_chrome_direct_first_frame_ms": "220.7",
+  "launch_chrome_direct_ready_ms": "432.8",
+  "launch_chrome_spawn_toplevel_ms": "177.3",
+  "cursor_commit_to_screen_avg_ms": 874.29,
+  "cursor_commit_to_screen_max_ms": 263294.6,
+  "cursor_cursor_plane_frames": 101,
+  "cursor_frames": 595,
+  "cursor_frames_full": 6,
+  "cursor_frames_cursor": 237
+ },
+ "launch": {
+  "meta": {
+   "date": "2026-10-27 14:14",
+   "commit": "a0ee0f87",
+   "live": true,
+   "load": [
+    3.60302734375,
+    7.02734375,
+    10.99755859375
+   ],
+   "cpus": 24,
+   "load_end": [
+    3.943359375,
+    4.38916015625,
+    8.84033203125
+   ]
+  },
+  "apps": {
+   "files": {
+    "direct": {
+     "first_frame_ms": 41.8,
+     "first_first_frame_ms": 41.8,
+     "ready_ms": 81.2,
+     "first_ready_ms": 62.4,
+     "toplevel_ms": 2.0,
+     "first_toplevel_ms": 2.0,
+     "runs": 3
+    },
+    "spawn": {
+     "toplevel_ms": 23.6,
+     "first_toplevel_ms": 16.5,
+     "runs": 3
+    }
+   },
+   "editor": {
+    "direct": {
+     "first_frame_ms": 39.2,
+     "first_first_frame_ms": 39.2,
+     "ready_ms": 64.5,
+     "first_ready_ms": 64.5,
+     "toplevel_ms": 2.3,
+     "first_toplevel_ms": 1.9,
+     "runs": 3
+    },
+    "spawn": {
+     "toplevel_ms": 25.8,
+     "first_toplevel_ms": 19.9,
+     "runs": 3
+    }
+   },
+   "settings": {
+    "direct": {
+     "first_frame_ms": 75.7,
+     "first_first_frame_ms": 75.7,
+     "ready_ms": 105.8,
+     "first_ready_ms": 105.8,
+     "toplevel_ms": 2.2,
+     "first_toplevel_ms": 4.1,
+     "runs": 3
+    },
+    "spawn": {
+     "toplevel_ms": 24.2,
+     "first_toplevel_ms": 24.2,
+     "runs": 3
+    }
+   },
+   "brain": {
+    "direct": {
+     "errors": [
+      "the app exited",
+      "the app exited",
+      "the app exited"
+     ],
+     "runs": 3
+    },
+    "spawn": {
+     "errors": [
+      "no window in 30 s",
+      "no window in 30 s",
+      "no window in 30 s"
+     ],
+     "runs": 3
+    }
+   },
+   "foot": {
+    "direct": {
+     "first_frame_ms": 11.7,
+     "first_first_frame_ms": 14.1,
+     "ready_ms": 28.5,
+     "first_ready_ms": 28.5,
+     "toplevel_ms": 7.4,
+     "first_toplevel_ms": 7.3,
+     "runs": 3
+    },
+    "spawn": {
+     "toplevel_ms": 30.6,
+     "first_toplevel_ms": 32.3,
+     "runs": 3
+    }
+   },
+   "chrome": {
+    "direct": {
+     "first_frame_ms": 220.7,
+     "first_first_frame_ms": 228.9,
+     "ready_ms": 432.8,
+     "first_ready_ms": 545.4,
+     "toplevel_ms": 142.8,
+     "first_toplevel_ms": 145.1,
+     "runs": 3
+    },
+    "spawn": {
+     "toplevel_ms": 177.3,
+     "first_toplevel_ms": 157.2,
+     "runs": 3
+    }
+   }
+  }
+ },
+ "cursor": {
+  "line": "frame stats 5.0s: main thread 13.6% cpu, frames 595 (full 6, content 299, wallpaper 53, cursor 237, empty 1), commits 306 (scene 1, 5.52 ms), moving [Window], scene marked by [window motion 21, commit 1], kept refused [], wakeups 2192 (timer 676), ambient ticks 74, build avg 1.00 max 2.17 ms, content 0.41 max 3.61 ms, steps max (avg) shell 0.10 (0.00), wallpaper 2.98 (0.05), glass 3.53 (0.19), windows 0.05 (0.01), render 5.00 (0.72), queue 0.09 (0.04) ms, render avg 0.79 max 5.10 ms, tickers cpu avg 20.5 max 105.4 us, pointer motions 629 cpu avg 17.0 max 54.1 us, shown 594 (late 1), commit to screen 304 avg 874.29 max 263294.60 ms, budget avg 6.28 ms, wake slop avg 0.02 max 2.71 ms, cursor plane 101, planned late 235 capped 358 at once 1 (unmeasured 0, variable 1), vblank vs plan avg +0.03 min -0.30 max +9.71 ms, slack 576 min -10.42 p50 +3.73 ms, vblank gap avg 8.42 min 8.03 max 18.04 ms, callbacks after draw 298 (turned slow 0, fast 0), draw cpu avg 1.09 max 8.71 ms, gpu after queue 592 avg 1.29 max 13.44 ms, journal render avg 2.38 peak 17.39 held budget 17.97 ms, pointer avg 1.70 peak 3.55 budget 4.14 ms, margin 0.58 (vblank 0.33 tail 0.25) ms",
+  "stopped": null,
+  "input": "no input latency in the statistics (resp-input, PR 371, adds it)",
+  "commit_to_screen_avg_ms": 874.29,
+  "commit_to_screen_max_ms": 263294.6,
+  "cursor_plane_frames": 101,
+  "frames": 595,
+  "frames_full": 6,
+  "frames_cursor": 237
+ }
+}

@@ -1,0 +1,55 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Check scripts/install-greeter without root (docs/adr/0003-login-window.md):
+# in a folder standing for / it writes greetd's config, the unit and the
+# PAM stacks, makes the unit the display manager, says so in `status`, and
+# `remove` takes back exactly that. It refuses a release without the login
+# screen and another display manager.
+#
+#   scripts/check-greeter-install
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+export NOVA_GREETER_ROOT="$T/root"
+REL="$NOVA_GREETER_ROOT/usr/lib/novaos/current"
+
+failed=0
+ok() { echo "  ok    $1"; }
+bad() { echo "  FAIL  $1${2:+: $2}"; failed=$((failed + 1)); }
+
+mkdir -p "$REL/target/release" "$REL/scripts"
+if "$ROOT/scripts/install-greeter" >"$T/out" 2>&1; then bad "a release without the login screen is refused"; else ok "a release without the login screen is refused"; fi
+touch "$REL/target/release/nova-comp" "$REL/scripts/nova-greeter"
+chmod +x "$REL/target/release/nova-comp" "$REL/scripts/nova-greeter"
+
+mkdir -p "$NOVA_GREETER_ROOT/etc/systemd/system"
+ln -s /lib/systemd/system/gdm3.service "$NOVA_GREETER_ROOT/etc/systemd/system/display-manager.service"
+if "$ROOT/scripts/install-greeter" >"$T/out" 2>&1; then bad "another display manager is refused"; else ok "another display manager is refused"; fi
+rm "$NOVA_GREETER_ROOT/etc/systemd/system/display-manager.service"
+
+if "$ROOT/scripts/install-greeter" >"$T/out" 2>&1; then ok "installs"; else bad "installs" "$(cat "$T/out")"; fi
+for f in /etc/greetd/novaos.toml /etc/systemd/system/nova-greetd.service /etc/pam.d/novaos /etc/pam.d/nova-greeter /etc/pam.d/nova-lock; do
+    [ -s "$NOVA_GREETER_ROOT$f" ] && ok "wrote $f" || bad "wrote $f"
+done
+[ "$(readlink "$NOVA_GREETER_ROOT/etc/systemd/system/display-manager.service")" = /etc/systemd/system/nova-greetd.service ] && ok "the login screen is the display manager" || bad "the login screen is the display manager"
+grep -q '^vt = 1$' "$NOVA_GREETER_ROOT/etc/greetd/novaos.toml" && ok "on tty1, not the game mode's tty7" || bad "on tty1"
+grep -q 'OnFailure=getty@tty1.service' "$NOVA_GREETER_ROOT/etc/systemd/system/nova-greetd.service" && ok "failing, it gives tty1 back to the text login" || bad "OnFailure gives tty1 back"
+grep -q '^session  optional   pam_gnome_keyring.so$' "$NOVA_GREETER_ROOT/etc/pam.d/novaos" && ok "the session's stack opens the keyring" || bad "the session's stack opens the keyring"
+! grep -q 'pam_gnome_keyring' "$NOVA_GREETER_ROOT/etc/pam.d/nova-greeter" && ok "the login screen's own session opens no keyring" || bad "the greeter's session opens no keyring"
+ls "$NOVA_GREETER_ROOT"/etc/pam.d/*.nova-new >/dev/null 2>&1 && bad "no half-written files are left" || ok "no half-written files are left"
+"$ROOT/scripts/install-greeter" status | grep -q "установлен и включён" && ok "status says it is on" || bad "status says it is on"
+"$ROOT/scripts/install-greeter" >"$T/out" 2>&1 && ok "installing again is fine" || bad "installing again is fine" "$(cat "$T/out")"
+
+"$ROOT/scripts/install-greeter" remove >"$T/out" 2>&1 && ok "remove" || bad "remove" "$(cat "$T/out")"
+left=$(find "$NOVA_GREETER_ROOT/etc" -type f -o -type l | wc -l)
+[ "$left" -eq 0 ] && ok "remove takes back every file" || bad "remove takes back every file" "$(find "$NOVA_GREETER_ROOT/etc" -type f -o -type l)"
+"$ROOT/scripts/install-greeter" status | grep -q "Экрана входа NovaOS нет" && ok "status says it is gone" || bad "status says it is gone"
+
+if [ "$failed" -gt 0 ]; then
+    echo "check-greeter-install: $failed failed"
+    exit 1
+fi
+echo "check-greeter-install: all passed"

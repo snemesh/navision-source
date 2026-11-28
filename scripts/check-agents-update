@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Помощник → «Агенты» → «Обновить» reads the CLI again when its updater's
+terminal ends, and only then (#1872).
+
+On a headless NovaOS of its own, with a home of its own and a stand-in
+`codex` on its PATH (never the user's CLI or login; the stand-in says its
+version from a file, `codex update` writes a newer one) and a stand-in
+terminal that runs its command without a window:
+- the Codex page says the old version and offers «Обновить»;
+- «Обновить» runs `<that codex> update` in the terminal; once the terminal's
+  process ends the page says the new version, with no window closing;
+- then a window of another app closing while «Агенты» shows asks the CLI
+  for no version and no models (its sign-in is looked at, as on any close):
+  before, every close ran `codex app-server` and `codex --version` again
+  for as long as the page showed.
+
+    cargo build --release --workspace --bins
+    scripts/check-agents-update [OUT_DIR]
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1); never touches the
+desktop on the monitor.
+"""
+
+import json
+import os
+import socket
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import COMP, UI_WAIT, Checks, Desk, need, wait_for  # noqa: E402
+
+# Another app of the same build (NOVA_COMP picks another build).
+EDITOR = os.path.join(os.path.dirname(COMP), "nova-editor")
+OLD, NEW = "codex-cli 0.164.0", "codex-cli 0.169.1"
+# How long a window's closing is given to start the CLIs, as it did before
+# #1872 (within a tenth of a second on the build server): far past that.
+QUIET = 3.0
+
+# Says its version from $HOME/version and logs every call; `update` writes
+# the new one. Anything else (sign-in, app-server) fails at once: not signed
+# in, no models — the page still has its login row.
+FAKE_CODEX = """#!/bin/sh
+echo "$*" >> "$HOME/calls"
+case "$1" in
+  --version) cat "$HOME/version" ;;
+  update) printf '%s\\n' '""" + NEW + """' > "$HOME/version" ;;
+  *) exit 1 ;;
+esac
+"""
+# The terminal NovaOS starts for «Обновить»: runs `sh -c SCRIPT` and ends with it.
+FAKE_TERMINAL = """#!/bin/sh
+exec "$@"
+"""
+
+
+class Conn:
+    """One connection to the control socket: a JSON line out, a line back."""
+
+    def __init__(self, d):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(UI_WAIT)
+        self.sock.connect(os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket))
+        self.file = self.sock.makefile("rb")
+
+    def ask(self, req):
+        self.sock.sendall(json.dumps(req).encode() + b"\n")
+        line = self.file.readline()
+        return json.loads(line) if line else None
+
+    def close(self):
+        self.file.close()
+        self.sock.close()
+
+
+def script(path, body):
+    with open(path, "w") as f:
+        f.write(body)
+    os.chmod(path, 0o755)
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="agents-update-")
+    need(EDITOR, "nova-editor")
+    checks = Checks()
+    home = tempfile.mkdtemp(prefix="agents-update-home-")
+    bin_dir = os.path.join(home, "bin")
+    os.makedirs(bin_dir)
+    script(os.path.join(bin_dir, "codex"), FAKE_CODEX)
+    term = os.path.join(home, "terminal")
+    script(term, FAKE_TERMINAL)
+    with open(os.path.join(home, "version"), "w") as f:
+        f.write(OLD + "\n")
+    calls = os.path.join(home, "calls")
+    # No claude on this PATH: Codex's row alone. The CLIs' own variables would point at the user's folders.
+    env = {"HOME": home, "PATH": bin_dir + ":/usr/bin:/bin", "CLAUDE_CONFIG_DIR": "", "CODEX_HOME": ""}
+
+    def said():
+        try:
+            with open(calls) as f:
+                return [line.strip() for line in f]
+        except FileNotFoundError:
+            return []
+
+    with Desk("agu", out, settings={"theme": "light", "dust": False, "motion": False}, args=("--terminal", term), env=env) as d:
+        # «Агенты» shows while a connection follows it, as the Помощник's Settings window does.
+        watcher, asker = Conn(d), Conn(d)
+        checks.check((watcher.ask({"op": "settings_model", "section": "agents", "watch": True}) or {}).get("kind") == "settings_model", "«Агенты» is followed")
+
+        def model():
+            r = asker.ask({"op": "settings_model", "section": "agents"}) or {}
+            return (r.get("model") or {}).get("model") or {}
+
+        def act(action):
+            return asker.ask({"op": "settings_action", "action": {"Agents": action}})
+
+        row = wait_for(lambda: next((i for i, r in enumerate(model().get("rows") or []) if r.get("title") == "Codex"), None))
+        checks.check(row is not None, "Codex has a row (%s)" % [r.get("title") for r in model().get("rows") or []])
+        if row is None:
+            checks.finish(out)
+        act({"Open": row})
+        page = wait_for(lambda: (model().get("page") or {}).get("version") == OLD and model()["page"])
+        checks.check(bool(page), "its page says %s (%s)" % (OLD, (model().get("page") or {}).get("version")))
+        checks.check(bool(page) and page.get("update") is True, "and offers «Обновить»")
+
+        act({"Update": row})
+        new = wait_for(lambda: (model().get("page") or {}).get("version") == NEW or None, limit=20)
+        checks.check(new is not None, "the terminal ended: the page says %s (%s)" % (NEW, (model().get("page") or {}).get("version")))
+        checks.check(any(c == "update" for c in said()), "the updater ran on the codex found (%s)" % said())
+
+        # Another app's window closes while «Агенты» shows: no CLI is started for it.
+        d.ctl("spawn", EDITOR)
+        w = d.wait_window(lambda w: w.get("app_id") == "nova-editor")
+        checks.check(w is not None, "another app's window opened")
+        time.sleep(QUIET)
+        before = len(said())
+        if w is not None:
+            d.ctl("close", str(w["id"]))
+            wait_for(lambda: d.window(lambda x: x.get("app_id") == "nova-editor") is None or None)
+        time.sleep(QUIET)
+        # The sign-ins are looked at again on any close (a sign-in's terminal may
+        # be the one gone): `login status` is theirs. The version and the models are not.
+        extra = [c for c in said()[before:] if c != "login status"]
+        checks.check(not extra, "its closing asked no version or models (%s)" % said()[before:])
+        watcher.close()
+        asker.close()
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Every agent GUI entry stays off the user's desktop (bug #1105).
+
+Default: private headless outer compositor, private bus, a focused user fixture.
+--live: explicitly requested verification of the INSTALLED release, without
+switching the monitor or touching existing windows. Only our containers close.
+NOVA_COMP/CTL/MCP and POINTER_CLIENT select the programs (as check-agent-desk).
+NOVA_SANDBOX=routing NOVA_CAGED=1 reproduces a caged agent on a full-access host.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import runpy
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent.parent
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("out", nargs="?", default=None)
+parser.add_argument("--live", action="store_true")
+args = parser.parse_args()
+OUT = Path(args.out or tempfile.mkdtemp(prefix="check-testing-routing-")).resolve()
+OUT.mkdir(parents=True, exist_ok=True)
+if not args.live and not os.environ.get("NOVA_ROUTING_OWN_BUS"):
+    os.environ["NOVA_ROUTING_OWN_BUS"] = "1"
+    os.execv(str(ROOT / "scripts/own-bus"), [str(ROOT / "scripts/own-bus"), sys.executable, __file__, str(OUT)])
+# check-agent-desk is the shared fixture, not its main scenario.
+saved = sys.argv
+sys.argv = [__file__, str(OUT)]
+fixture = runpy.run_path(str(ROOT / "scripts/check-agent-desk"))
+sys.argv = saved
+COMP, CTL, MCP, CLIENT = (fixture[k] for k in ("COMP", "CTL", "MCP", "CLIENT"))
+outer = None
+if args.live:
+    assert Path(COMP).resolve().is_relative_to(Path("/usr/lib/novaos/releases")), "--live requires an installed compositor"
+    env = dict(os.environ)
+    env.pop("NOVA_COMP_SOCKET", None)
+    env["WAYLAND_DISPLAY"] = "wayland-nova"
+    control = Path(env.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())) / "nova/comp.sock"
+else:
+    outer = fixture["Outer"]()
+    env = outer.env
+    control = Path(outer.runtime) / ("nova/comp-" + outer.socket + ".sock")
+
+
+def wire(request, path=control):
+    with socket.socket(socket.AF_UNIX) as c:
+        c.connect(str(path))
+        c.sendall(json.dumps(request).encode() + b"\n")
+        return json.loads(c.makefile("rb").readline())
+
+
+def windows():
+    return wire({"op": "windows"})["windows"]
+
+
+def shown():
+    return [(o["name"], o["workspace"]) for o in wire({"op": "outputs"})["outputs"]]
+
+
+class MCPClient:
+    def __init__(self, agent=False):
+        self.n = 0
+        launch_env = dict(env)
+        if agent:
+            # Match a real cage: control override and an aliased Wayland path.
+            agent_dir = control.parent / ("agent" if args.live else "agent-" + outer.socket)
+            launch_env["NOVA_COMP_SOCKET"] = str(agent_dir / "comp.sock")
+            launch_env["WAYLAND_DISPLAY"] = str(agent_dir / "wayland")
+        self.log = open(OUT / ("mcp-agent.log" if agent else "mcp.log"), "a")
+        self.p = subprocess.Popen([MCP], env=launch_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True)
+        self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "routing-regression", "version": "1"}})
+
+    def rpc(self, method, params):
+        self.n += 1
+        self.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params}) + "\n")
+        self.p.stdin.flush()
+        while True:
+            line = self.p.stdout.readline()
+            assert line, "MCP exited"
+            reply = json.loads(line)
+            if reply.get("id") == self.n:
+                return reply.get("result", {})
+
+    def call(self, name, values=None, error=False):
+        result = self.rpc("tools/call", {"name": name, "arguments": values or {}})
+        text = "\n".join(x.get("text", "") for x in result.get("content", []))
+        with open(OUT / "calls.log", "a") as f:
+            f.write(json.dumps({"tool": name, "args": values or {}, "result": text, "error": result.get("isError", False)}, ensure_ascii=False) + "\n")
+        assert bool(result.get("isError")) == error, (name, text)
+        return text
+
+    def close(self):
+        self.p.stdin.close()
+        self.p.wait(timeout=15)
+        self.log.close()
+
+
+clients = []
+subscription = None
+probe = None
+try:
+    if outer:
+        outer.clients.append(subprocess.Popen([CLIENT, "--title", "routing-user-work"], env=env,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        assert outer.wait_window("routing-user-work")
+    before = windows()
+    existing = {w["id"] for w in before}
+    testing_fixtures = set()
+    focus = [w["id"] for w in before if w["focused"]]
+    display = shown()
+    settings = wire({"op": "settings_model", "section": "behavior"})["model"]["model"]["testing"]
+    destination = settings["workspace"]
+    assert all(w != destination for _, w in display), "testing desktop is currently shown: cannot demonstrate background placement"
+    assert not any(w["app_id"] == "nova-agent-desk" for w in before), "an existing agent desktop belongs to another test"
+    stand_name = re.sub(r"-+", "-", re.sub(r"[^a-z0-9]", "-", Path(COMP).resolve().parents[2].name.lower())).strip("-")[:32].rstrip("-")
+    assert not any(w["app_id"] == "nova-stand-" + stand_name for w in before), "an existing stand belongs to another test"
+
+    subscription = socket.socket(socket.AF_UNIX)
+    subscription.connect(str(control))
+    stream = subscription.makefile("rb")
+    subscription.sendall(b'{"op":"subscribe"}\n')
+    assert json.loads(stream.readline())["kind"] == "ok"
+
+    def events(step):
+        # A reply on the same connection is a barrier after earlier events.
+        # Check the whole stream, not just the final focus after a tool returns.
+        subscription.sendall(b'{"op":"version"}\n')
+        while True:
+            message = json.loads(stream.readline())
+            if message["kind"] == "version":
+                break
+            if message["kind"] != "event":
+                continue
+            event = message["event"]
+            with open(OUT / "events.jsonl", "a") as f:
+                f.write(json.dumps({"step": step, "event": event}, ensure_ascii=False) + "\n")
+            kind = event["type"]
+            if kind == "workspace_switched":
+                assert event["workspace"] in {w for _, w in display}, (step, "transient desktop switch", event)
+            if kind == "window_focused":
+                assert event["id"] == (focus[0] if focus else None), (step, "transient keyboard steal", event)
+            if kind == "window_opened":
+                w = event["window"]
+                assert w["id"] in existing or w["workspace"] == destination, (step, "transient escaped window", event)
+            if kind == "window_moved" and event["id"] not in existing:
+                assert event["workspace"] == destination, (step, "container moved off testing desktop", event)
+
+    def invariant(step):
+        current = windows()
+        events(step)
+        assert shown() == display, (step, "user desktop changed", shown(), display)
+        assert [w["id"] for w in current if w["focused"]] == focus, (step, "keyboard stolen", current)
+        added = [w for w in current if w["id"] not in existing]
+        assert all((w["app_id"] == "nova-agent-desk" or w["app_id"].startswith("nova-stand-") or w["id"] in testing_fixtures)
+                   and w["workspace"] == destination for w in added), (step, "window escaped", added)
+        print("ok:", step, "— user desktop/focus unchanged, containers on", destination, flush=True)
+        with open(OUT / "states.jsonl", "a") as f:
+            f.write(json.dumps({"step": step, "outputs": display, "focus": focus, "windows": current}, ensure_ascii=False) + "\n")
+
+    def wait_child(info, predicate):
+        # Spawn acknowledges the process, not its first Wayland map. Thirty
+        # seconds bounds a tiny fixture's first window on a loaded CI runner.
+        deadline = time.monotonic() + 30
+        while True:
+            child = wire({"op": "windows"}, Path(info["socket"]))["windows"]
+            found = next((w for w in child if predicate(w)), None)
+            if found is not None:
+                return found
+            assert time.monotonic() < deadline, ("child window did not map", child)
+            time.sleep(0.05)
+
+    def snapshot(info, name):
+        path = Path(info["socket"])
+        wire({"op": "wait_settled", "quiet_ms": 300, "timeout_ms": 5000}, path)
+        request = {"op": "screenshot", "cursor": False, "save": False, "frame": False,
+                   "path": str(OUT / name), "max_size": 1000}
+        reply = wire(request, path)
+        assert reply["kind"] != "error", reply
+        assert Path(request["path"]).is_file(), reply
+
+    def fresh(agent=False):
+        c = MCPClient(agent)
+        clients.append(c)
+        return c
+
+    def close_desk(c):
+        c.call("desk_close")
+        until = time.monotonic() + 30
+        while any(w["app_id"] == "nova-agent-desk" for w in windows()):
+            assert time.monotonic() < until, "agent desk did not close"
+            time.sleep(0.1)
+        invariant("close")
+
+    # A real Wayland client with the compositor's process marker, but no app id.
+    # argv[0] is the compositor; --agent-desk is accepted as the title's value
+    # by the existing pointer fixture. This exercises the early PID classification.
+    probe = subprocess.Popen([COMP, "--title", "--agent-desk", "--app-id", ""], executable=CLIENT,
+                             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 30
+    while True:
+        early = next((w for w in windows() if w.get("pid") == probe.pid), None)
+        if early is not None:
+            break
+        assert time.monotonic() < deadline and probe.poll() is None, "early container did not map"
+        time.sleep(0.05)
+    testing_fixtures.add(early["id"])
+    assert early["app_id"] == "" and early["workspace"] == destination, early
+    for request in ({"op": "focus", "id": early["id"]},
+                    {"op": "move_to_workspace", "id": early["id"], "workspace": display[0][1]},
+                    {"op": "move_to_output", "id": early["id"], "output": display[0][0]}):
+        reply = wire(request)
+        assert reply["kind"] == "error", ("unidentified test container was raised/moved", reply)
+        invariant("test container before app id / " + request["op"])
+    wire({"op": "close", "id": early["id"]})
+    probe.wait(timeout=10)
+    probe = None
+    invariant("early container closed")
+
+    # Each entry starts a NEW server: prior desk_open must not mask a bypass.
+    for entry, values in [
+        ("run", {"command": str(CLIENT) + " --title first-run"}),
+        ("launch_app", {"name": "Настройки"}),
+        ("switch_desktop", {"desktop": 2}),
+        ("test_start", {"goal": "Первый вход", "folder": str(OUT / "first-test"), "video": False}),
+        ("browser_go", {"url": "data:text/html,<h1>First browser call</h1>"}),
+    ]:
+        c = fresh()
+        c.call(entry, values)
+        invariant("fresh MCP / " + entry)
+        if entry == "test_start":
+            c.call("test_finish", {"summary": "Готово", "verdict": "Работает"})
+            invariant("fresh MCP / finish")
+        if entry == "browser_go":
+            c.call("browser_close")
+        close_desk(c)
+        c.close()
+        clients.remove(c)
+
+    for agent in (False, True):
+        door = "agent socket" if agent else "own socket"
+        c = fresh(agent)
+        c.call("browser_open", {"browser": "chrome", "url": "data:text/html,<title>Routing regression</title><h1>Agent test</h1>"})
+        invariant("browser_open before desk_open / " + door)
+        c.call("browser_go", {"url": "data:text/html,<h1>Second page</h1>"})
+        info = json.loads(subprocess.check_output([CTL, "desk", "status", "--json"], env=env, text=True))
+        snapshot(info, "browser-agent-socket.png" if agent else "browser-own-socket.png")
+        c.call("launch_app", {"name": "Настройки"})
+        wait_child(info, lambda w: w["app_id"] == "nova-settings")
+        c.call("run", {"command": str(CLIENT) + " --title routing-agent-window"})
+        c.call("switch_desktop", {"desktop": 2})
+        invariant("launch_app/run/switch_desktop / " + door)
+        c.call("switch_desktop", {"desktop": 1})
+        # The exact reply is also available through nova-ctl, independent of MCP target.
+        info = json.loads(subprocess.check_output([CTL, "desk", "status", "--json"], env=env, text=True))
+        own = wait_child(info, lambda w: w["title"] == "routing-agent-window")
+        c.call("focus_window", {"id": own["id"]})
+        snapshot(info, "agent-socket.png" if agent else "agent-window.png")
+        invariant("focus inside agent desktop / " + door)
+        c.call("test_start", {"goal": "Проверка изоляции окон", "folder": str(OUT / "reports"), "video": False})
+        c.call("test_finish", {"summary": "Проверено", "verdict": "Работает"})
+        wait_child(info, lambda w: w["app_id"] == "nova-files")
+        invariant("test_finish report stays inside / " + door)
+        c.call("browser_close")
+        c.call("desk_open")
+        invariant("repeated desk_open / " + door)
+        container = next(w for w in windows() if w["app_id"] == "nova-agent-desk")
+        assert wire({"op": "focus", "id": container["id"]})["kind"] == "error"
+        assert wire({"op": "move_to_workspace", "id": container["id"], "workspace": display[0][1]})["kind"] == "error"
+        invariant("outer focus/move refused / " + door)
+        close_desk(c)
+        c.close()
+        clients.remove(c)
+
+    c = fresh(True)
+    c.call("desk_open", {"build": str(Path(COMP).parent), "width": 1000, "height": 700})
+    invariant("desk_open build / check-live entry")
+    c.call("test_start", {"goal": "Проверка стенда", "folder": str(OUT / "stand-report"), "video": False})
+    c.call("launch_app", {"name": "Настройки"})
+    c.call("test_finish", {"summary": "Стенд проверен", "verdict": "Работает"})
+    invariant("check-live test_finish")
+    c.call("desk_close")
+    invariant("stand closed")
+    c.close()
+    clients.remove(c)
+    print("all passed:", OUT, flush=True)
+finally:
+    if probe is not None and probe.poll() is None:
+        probe.terminate()
+        probe.wait(timeout=10)
+    for c in clients:
+        # A failed assertion may leave a recording holding the desktop; finish
+        # it before closing. Missing sessions/browsers are harmless in cleanup.
+        try:
+            for name in ("test_finish", "browser_close", "desk_close"):
+                c.rpc("tools/call", {"name": name, "arguments": {}})
+        except (OSError, AssertionError):
+            pass
+        finally:
+            try:
+                c.close()
+            except (OSError, subprocess.TimeoutExpired):
+                c.p.kill()
+                c.p.wait()
+    if subscription:
+        subscription.close()
+    if outer:
+        outer.close()

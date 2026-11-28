@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that the Помощник window copies and pastes everywhere, against a
+headless NovaOS with `fake_agentd --dispatcher` (session 6, the Диспетчер,
+its answer «Запустила две задачи: тесты NovaOS…») and another Wayland app
+(`wl_clipboard`, nova-comp's example) on the other end of the clipboard.
+The desk runs in macOS mode: ⌘ (Super) reaches the app as Ctrl.
+
+- a word double-clicked in the answer, ⌘C: the other app pastes it;
+- ⌘K, ⌘V: the sidebar's search has it (#1285: the search dropped ⌘V);
+- with the search open and its query typed, a word double-clicked in the
+  answer and Ctrl+C: the other app pastes the word, not the query;
+- text the other app copied: ⌘V puts it in the search and in the message;
+- a right click on a word of the answer, «Копировать»: the other app
+  pastes the word;
+- a right click on a task in the sidebar, «Скопировать название», and on
+  the chat's name in the header, «Копировать»: their names.
+
+Words are found on screen with nova-mcp's `read_text` (OCR); frames of
+each step stay in OUT_DIR.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd --example wl_clipboard
+    scripts/check-brain-clipboard [OUT_DIR]
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1). NOVA_BRAIN names
+another nova-brain (the one before a fix, to see the check fail).
+"""
+
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, Checks, Desk, need, own_session_bus  # noqa: E402
+
+CLIPBOARD = os.path.join(RELEASE, "examples", "wl_clipboard")
+# How long a clipboard client may live (`--for`, seconds): far past a
+# step on a loaded machine; the check ends each one once it said its line.
+CLIENT_LIFE = 600
+ANSWER = "Запустила две задачи"
+# Linux evdev codes of the keys the check presses.
+EVDEV = {"super": 125, "ctrl": 29, "a": 30, "c": 46, "k": 37, "v": 47, "x": 45, "escape": 1, "backspace": 14}
+
+c = Checks()
+
+
+class Run:
+    def __init__(self, d, b):
+        self.d, self.b, self.n = d, b, 0
+
+    def win(self):
+        return self.b.window()["id"]
+
+    def front(self):
+        """Помощник in front again with the keyboard, after another app had it."""
+        self.d.ctl("focus", self.win())
+        self.d.settle()
+
+    def pasted(self, what):
+        """What another app pastes now (it opens, takes the keyboard and
+        reads the clipboard), and Помощник in front again."""
+        self.n += 1
+        p = self.d.client([CLIPBOARD, "paste", "--for", str(CLIENT_LIFE)], "paste-%d-%s" % (self.n, what))
+        try:
+            line = p.wait_said("wl_clipboard: pasted")
+        except Exception as e:  # noqa: BLE001 — a client that said nothing is a failed step, told below
+            line = "nothing: %s" % e
+        p.p.kill()
+        p.p.wait()
+        self.d.settle()
+        self.front()
+        m = re.match(r'wl_clipboard: pasted "(.*)"$', line or "")
+        return m.group(1) if m else line
+
+    def copy_in(self, text):
+        """Another app copies `text` and goes away; Помощник in front again."""
+        p = self.d.client([CLIPBOARD, "copy", text, "--release", "1", "--for", str(CLIENT_LIFE)], "copy")
+        # It holds the keyboard a second after copying: keys before that are its.
+        p.wait_said("wl_clipboard: released the keyboard")
+        self.d.settle()
+        self.front()
+        return p
+
+    def words(self):
+        """Words on screen with their boxes on the desktop (OCR)."""
+        out = self.b.mcp.call("read_text") or ""
+        i = out.find('{"coordinates"')
+        return json.loads(out[i:]).get("words", []) if i >= 0 else []
+
+    def word(self, text, below=0):
+        """The centre of the first word read as `text` (its letters, any
+        punctuation around), below y `below`."""
+        for w in self.words():
+            if w.get("text", "").strip(".,:;«»!?") == text:
+                x, y, ww, hh = w["box"]
+                if y >= below:
+                    return (x + ww / 2, y + hh / 2)
+        return None
+
+    def node(self, pred):
+        return next((n for n in self.b.nodes() if pred(n)), None)
+
+    def value(self, name):
+        n = self.node(lambda n: n.name == name)
+        return n.value if n else None
+
+    def keys(self, combo):
+        """`combo` pressed on the desk's virtual keyboard, the device path
+        a Magic Keyboard takes (the agent's hands skip macOS mode's ⌘ → Ctrl)."""
+        codes = [EVDEV[k] for k in combo.lower().split("+")]
+        self.d.ctl("keyboard", *(["+%d" % k for k in codes] + ["-%d" % k for k in reversed(codes)]))
+        self.d.settle()
+
+    def double_click(self, at):
+        self.d.ctl("pointer", int(at[0]), int(at[1]), "--click")
+        self.d.ctl("pointer", int(at[0]), int(at[1]), "--click")
+        self.d.settle()
+
+    def right_click(self, at):
+        self.d.ctl("pointer", int(at[0]), int(at[1]), "--right-click")
+        self.d.settle()
+
+    def menu(self, label):
+        """Press the row `label` of the menu open now; False when none."""
+        _, ok = self.b.wait_nodes(lambda ns: any(n.name == label for n in ns))
+        n = self.node(lambda n: n.name == label)
+        if not ok or n is None:
+            return False
+        self.d.click(*n.centre)
+        return True
+
+    def shot(self, name):
+        self.d.shot(name, "--window", self.win(), "--frame")
+
+
+def main():
+    own_session_bus()
+    import brain_desk  # after the re-run inside its own bus
+    if os.environ.get("NOVA_BRAIN"):
+        brain_desk.BRAIN = os.environ["NOVA_BRAIN"]
+    need(CLIPBOARD, "wl_clipboard (%s)" % brain_desk.BUILD)
+    if not shutil.which("tesseract"):
+        # Not a skip: the words are found only by OCR, and a machine without it
+        # (CI's image before 13.11) read as «the answer is not on screen».
+        c.check(False, "tesseract-ocr is installed (read_text; CI: scripts/ci-packages)")
+        c.finish()
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="brain-clipboard-")
+    settings = {"theme": "light", "dust": False, "motion": False, "mac_layout": True}
+    with Desk("bcb%d" % os.getpid(), out, size=(1600, 1000), settings=settings) as d:
+        b = brain_desk.Brain(d, dispatcher=True)
+        try:
+            if not b.open(["--session", "6"]):
+                c.check(False, "the Помощник window opens")
+                c.finish(out)
+            b.place(40, 50, 1400, 860)
+            b.nodes()
+            r = Run(d, b)
+            r.shot("0-dispatcher")
+            if r.word("Запустила") is None:
+                c.check(False, "the answer «%s» is read on screen (read_text)" % ANSWER)
+                c.finish(out)
+
+            print("a word of the answer, ⌘C, into another app")
+            r.double_click(r.word("Запустила"))
+            r.shot("1-word")
+            r.keys("super+c")
+            got = r.pasted("cmd-c")
+            c.check(got == "Запустила", "⌘C on a word of the answer: another app pastes «Запустила» (got %r)" % got)
+
+            print("⌘K, ⌘V: into the sidebar's search")
+            r.keys("super+k")
+            r.keys("super+v")
+            got = r.value("Поиск чатов")
+            r.shot("2-search-paste")
+            c.check(got == "Запустила", "⌘V in the search: «Запустила» (got %r)" % got)
+
+            print("the search open, a word of the answer, Ctrl+C")
+            r.keys("super+a")
+            r.d.type("nova")
+            at = r.word("пакетов")
+            c.check(at is not None, "«пакетов» is read on screen")
+            if at:
+                r.double_click(at)
+                r.keys("ctrl+c")
+                got = r.pasted("ctrl-c")
+                c.check(got == "пакетов", "Ctrl+C with the search open copies the word, not the query (got %r)" % got)
+                c.check(r.value("Поиск чатов") == "nova", "the search keeps its query")
+            r.keys("super+k")
+            r.keys("super+k")
+            r.keys("escape")
+
+            print("text another app copied: ⌘V into the search and the message")
+            copier = r.copy_in("Remote Navision")
+            r.keys("super+k")
+            r.shot("3-search-open")
+            r.keys("super+v")
+            got = r.value("Поиск чатов")
+            c.check(got == "Remote Navision", "⌘V in the search pastes another app's text (got %r)" % got)
+            r.keys("escape")
+            field = r.node(lambda n: n.name == "Сообщение")
+            if field:
+                d.click(*field.centre)
+            r.keys("super+v")
+            got = r.value("Сообщение")
+            r.shot("3-message-paste")
+            c.check(got == "Remote Navision", "⌘V in the message pastes another app's text (got %r)" % got)
+            copier.p.kill()
+            copier.p.wait()
+            r.keys("super+a")
+            r.keys("backspace")
+
+            print("a right click on a word, «Копировать»")
+            at = r.word("тесты", below=200)
+            c.check(at is not None, "«тесты» is read in the answer")
+            if at:
+                r.right_click(at)
+                r.shot("4-menu")
+                c.check(r.menu("Копировать"), "a right click on the answer opens «Копировать»")
+                got = r.pasted("menu-copy")
+                c.check(got == "тесты", "«Копировать» copies the word under the pointer (got %r)" % got)
+
+            print("a task's name in the sidebar and the chat's in the header")
+            row = r.node(lambda n: n.name == "Прогони тесты NovaOS" and n.x < 400)
+            if row:
+                r.right_click(row.centre)
+                c.check(r.menu("Скопировать название"), "a task's menu has «Скопировать название»")
+                got = r.pasted("task-title")
+                c.check(got == "Прогони тесты NovaOS", "the task's name is copied (got %r)" % got)
+            else:
+                c.check(False, "the task «Прогони тесты NovaOS» is in the sidebar")
+            head = r.node(lambda n: n.name == "Меню чата")
+            if head:
+                r.right_click(head.centre)
+                c.check(r.menu("Копировать"), "a right click on the chat's name opens «Копировать»")
+                got = r.pasted("header")
+                c.check(got == "Диспетчер", "the chat's name is copied (got %r)" % got)
+            else:
+                c.check(False, "the chat's name is in the header")
+        finally:
+            b.close()
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

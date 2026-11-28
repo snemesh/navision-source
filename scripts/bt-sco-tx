@@ -1,0 +1,71 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Does a Bluetooth headset in its headset profile (HFP) get real sound, or
+# only PipeWire's keepalive silence? Plays three beeps to the headset's
+# output and captures its SCO traffic for a few seconds (btmon, root), then
+# counts the different packets each way.
+#
+# Why: 14.11.2026 (#1451) AirPods heard nothing after the Помощник window
+# restarted, while their microphone worked and every link in PipeWire was
+# running. PipeWire 1.6.2's sco-io sends an mSBC frame of silence for every
+# packet it receives once the output has written nothing for 500 ms
+# (spa/plugins/bluez5/sco-io.c keepalive_send): silence of that kind is
+# always the same four packets (the four H2 sequence headers), real sound
+# is many different ones. The microphone's packets (RX) are always all
+# different.
+#
+#   scripts/bt-sco-tx [MAC] [SECONDS]
+#
+# MAC: the headset (default: the first connected device with a bluez_output
+# sink). Exit 0: real sound went out; 1: only silence; 2: no SCO traffic.
+set -eu
+
+mac=${1:-}
+secs=${2:-3}
+if [ -z "$mac" ]; then
+    mac=$(wpctl status | sed -n 's/.*bluez_output\.\([0-9A-F:]\{17\}\).*/\1/p' | head -n1)
+fi
+[ -n "$mac" ] || { echo "no Bluetooth output (bluez_output.*) in PipeWire" >&2; exit 2; }
+hci=$(bluetoothctl list | awk '/\[default\]/ {print $2}')
+hci_dev=$(hciconfig | awk -v a="$hci" '/^hci/ {d=$1} /BD Address/ && $3==a {sub(":","",d); print d}')
+[ -n "$hci_dev" ] || hci_dev=hci0
+
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+python3 -I - "$dir/beep.wav" <<'EOF'
+import math, struct, sys, wave
+w = wave.open(sys.argv[1], "wb"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+frames = bytearray()
+for _ in range(3):
+    frames += b"".join(struct.pack("<h", int(12000 * math.sin(2 * math.pi * 660 * i / 16000))) for i in range(6400))
+    frames += b"\0\0" * 4800
+w.writeframes(bytes(frames)); w.close()
+EOF
+
+pw-play --target "bluez_output.$mac" "$dir/beep.wav" &
+play=$!
+sudo -n timeout "$secs" btmon -i "$hci_dev" -w "$dir/sco.snoop" >/dev/null 2>&1 || true
+wait "$play" || true
+sudo -n chmod a+r "$dir/sco.snoop"
+
+python3 -I - "$dir/sco.snoop" "$mac" "$hci_dev" <<'EOF'
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+tx, rx, off = [], [], 16
+while off + 24 <= len(data):
+    _, size, flags, _, _ = struct.unpack(">IIIIq", data[off:off + 24])
+    packet = data[off + 24:off + 24 + size]
+    off += 24 + size
+    opcode = flags & 0xFFFF  # btsnoop monitor format: 6 = SCO TX, 7 = SCO RX
+    if opcode in (6, 7):
+        (tx if opcode == 6 else rx).append(packet[3:])
+print(f"{sys.argv[2]} on {sys.argv[3]}: SCO TX {len(tx)} packets, {len(set(tx))} different; RX {len(rx)}, {len(set(rx))} different")
+if not tx:
+    print("no SCO traffic: the headset is not in its headset profile, or nothing records from it")
+    sys.exit(2)
+if len(set(tx)) <= 4:
+    print("TX is keepalive silence only: PipeWire's output writes nothing (#1451)")
+    sys.exit(1)
+print("TX carries sound")
+EOF

@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that a restart of nova-agentd cuts no turn and no voice talk
+(`crates/nova-agentd/src/hub/drain.rs`, `nova-ctl agent when-idle`, what
+`scripts/apply-release` restarts the service with): a nova-agentd of this
+checkout on a socket and state of its own (never the user's), a project
+whose dispatcher and a chat run on `scripts/fake-acp-agent`, and:
+
+- a voice talk with the dispatcher between its turns holds the service:
+  `busy` says 1, `when-idle --now` refuses (exit 3), and `when-idle` runs
+  its command only once the talk is over (bug 2, 2026-11-17);
+- from that moment a message to the chat starts no turn: it waits; the
+  service is stopped and started again (as the restart does), and the new
+  one sends it — once, with no turn cut (bug 3: a message in the very
+  second `wait-idle` said free was cut by the restart);
+- a restart that does not come (its command fails) lets the message go at
+  once;
+- `busy` asked by a dispatcher's door fails with the refusal, not a wait
+  for ever (it hung > 20 s, 2026-11-17);
+- with `--old DIR` (an older nova-agentd's folder, e.g. the installed
+  release's /usr/lib/novaos/current/target/release):
+  this `nova-ctl` falls back to the look-then-restart it had, and runs the
+  command.
+
+    cargo build -p nova-agentd -p nova-ctl
+    scripts/check-agentd-drain [--bin DIR] [--old DIR] [OUT_DIR]
+
+Needs python3 only: no GPU, no display, no subscription. Exit 0 passed, 1 failed.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_script(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(SCRIPTS, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+acp = load_script("check-brain-acp")
+promises = load_script("check-agentd-promises")
+Fail, Link, Watch, kind, STEP, FAKE = acp.Fail, acp.Link, acp.Watch, acp.kind, acp.STEP, acp.FAKE
+
+
+def nth_turn(n):
+    """The chat's n-th turn end, counted from its journal's start: a watch
+    attached later replays the earlier ones first."""
+    seen = [0]
+
+    def test(event):
+        seen[0] += event["type"] == "turn_finished"
+        return seen[0] == n
+    return test
+
+
+def said(waiter, what):
+    """The line the restart's stand-in printed as it ran: its stdout is
+    when-idle's. Read as it comes; the stand-in's own end (when-idle gone,
+    or the check's subprocess limit) ends the wait."""
+    line = waiter.stdout.readline()
+    if not line:
+        raise Fail("%s: when-idle ended without running its command: %s" % (what, waiter.stderr.read()))
+    return line.strip()
+
+
+def main():
+    args = sys.argv[1:]
+    failed = []
+
+    def check(name, ok, detail=""):
+        print(("ok    " if ok else "FAIL  ") + name + ("" if ok else ": " + detail), flush=True)
+        if not ok:
+            failed.append(name)
+
+    old = None
+    if "--old" in args:
+        i = args.index("--old")
+        old = args[i + 1]
+        del args[i:i + 2]
+    try:
+        bin_dir = acp.bins(args)
+    except Fail as e:
+        print(e)
+        return 1
+    ctl = os.path.join(bin_dir, "nova-ctl")
+    out = args[0] if args else tempfile.mkdtemp(prefix="check-agentd-drain-")
+    os.makedirs(out, exist_ok=True)
+    run = tempfile.mkdtemp(prefix="ndrn-", dir="/tmp")
+    os.chmod(run, 0o700)
+    home = tempfile.mkdtemp(prefix="check-agentd-drain-home-")
+    config, state, work = (os.path.join(home, d) for d in ("config", "state", "work"))
+    for d in (os.path.join(config, "nova"), state, work):
+        os.makedirs(d)
+    # The fake agent writes its log in a folder of the check's home: in the
+    # cage (nova_cage) the home's own files are read-only (#845), and so is
+    # /tmp when the home lies in it.
+    os.makedirs(os.path.join(home, "log"))
+    log = os.path.join(home, "log", "fake-acp.log")
+    open(log, "w").close()
+    agents = {"github": "off", "agents": [
+        {"id": "fake-acp", "label": "Fake ACP", "command": shutil.which("python3"), "args": [FAKE], "env": {"FAKE_ACP_LOG": log},
+         "modes": {"auto": "yolo"}},
+    ]}
+    with open(os.path.join(config, "nova", "agents.json"), "w") as f:
+        json.dump(agents, f)
+    sock = os.path.join(run, "agent.sock")
+    env = dict(os.environ, NOVA_SANDBOX=acp.CAGED, HOME=home, XDG_CONFIG_HOME=config, XDG_STATE_HOME=state, NOVA_AGENT_SOCKET=sock)
+    agents_dir = os.path.join(state, "agents")
+    service_log = open(os.path.join(out, "agentd.log"), "w")
+
+    def start(binary=bin_dir):
+        return promises.start_service(binary, sock, agents_dir, env, service_log, out)
+
+    def ctl_run(*argv, sock_env=None):
+        e = dict(env, NOVA_AGENT_SOCKET=sock_env or sock)
+        return subprocess.run([ctl, "agent", *argv], env=e, capture_output=True, text=True, timeout=STEP)
+
+    def prompts(text):
+        """How many times the fake agents were told `text`."""
+        told = 0
+        for m in map(json.loads, open(log)):
+            if m.get("method") == "session/prompt":
+                said = "".join(p.get("text", "") for p in m["params"]["prompt"]).rsplit("</instructions>", 1)[-1]
+                told += said.strip() == text
+        return told
+
+    def state_of(link, sid):
+        return next(s["state"] for s in link.ask({"op": "list"})["sessions"] if s["id"] == sid)
+
+    stamp = os.path.join(home, "stamp")
+
+    def mark(text):
+        with open(stamp, "w") as f:
+            f.write(text + "\n")
+
+    def restart_cmd(name):
+        """A restart's stand-in: prints the stamp as it runs (which moment
+        of the scenario it ran in), then waits for the test's word (an
+        exit code) on a fifo."""
+        fifo = os.path.join(home, name + ".fifo")
+        os.mkfifo(fifo)
+        return ["sh", "-c", 'cat "$0"; read code <"$1"; exit "$code"', stamp, fifo], fifo
+
+    def when_idle(cmd):
+        return subprocess.Popen([ctl, "agent", "when-idle", *cmd], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    service = None
+    waiter = None
+    try:
+        service = start()
+        link = Link(sock)
+        project = {"id": "", "name": "Перезапуск", "folders": [work], "instructions": "",
+                   "roles": {"dispatcher": {"provider": "fake-acp"}, "tasks": {"provider": "fake-acp"}}}
+        pid = link.ask({"op": "save_project", "project": project})["project"]["id"]
+        disp = link.ask({"op": "dispatcher", "project": pid})["id"]
+        chat = link.ask({"op": "create", "provider": "fake-acp", "cwd": work, "model": None, "autonomy": "ask"})["id"]
+        watch = Watch(sock, chat)
+        link.ask({"op": "say", "id": chat, "text": "hello"})
+        watch.until("the chat's first turn", kind("turn_finished"))
+        # A CLI just started may run a shell for a moment (a hook): that holds too, so the
+        # moment of rest is the service's to say.
+        r = ctl_run("wait-idle")
+        check("wait-idle: the service says when it rests", r.returncode == 0, r.stderr)
+        r = ctl_run("busy")
+        check("nothing at work: busy 0", r.returncode == 0 and r.stdout.strip() == "0", r.stdout + r.stderr)
+
+        # Bug 2: a talk with the dispatcher between its turns.
+        window = Link(sock)
+        check("a window talks with the dispatcher", window.ask({"op": "talk", "id": disp, "on": True, "paused": False}).get("kind") == "ok")
+        r = ctl_run("busy")
+        check("the talk holds: busy 1", r.stdout.strip() == "1", r.stdout + r.stderr)
+        r = ctl_run("when-idle", "--now", "true")
+        check("when-idle --now: busy (exit 3), the command not run", r.returncode == 3 and r.stdout.strip() == "1", "%d %r %r" % (r.returncode, r.stdout, r.stderr))
+        mark("during the talk")
+        cmd, fifo = restart_cmd("restart")
+        waiter = when_idle(cmd)
+        # Its request taken in before the talk ends: the paused talk is a
+        # talk still, and the service's answer to it orders the two.
+        check("a pause is a talk still", window.ask({"op": "talk", "id": disp, "on": True, "paused": True}).get("kind") == "ok")
+        r = ctl_run("busy")
+        check("paused, it still holds: busy 1", r.stdout.strip() == "1", r.stdout + r.stderr)
+        mark("after the talk")
+        check("the talk ends", window.ask({"op": "talk", "id": disp, "on": False, "paused": False}).get("kind") == "ok")
+        ran = said(waiter, "the restart's command")
+        check("when-idle runs the restart only once the talk is over", ran == "after the talk", ran)
+
+        # Bug 3: a message in that moment waits for the next service.
+        check("a message to the chat is taken", link.ask({"op": "say", "id": chat, "text": "сделай это"}).get("kind") == "ok")
+        check("and starts no turn the restart would cut", state_of(link, chat) != "working", state_of(link, chat))
+        check("its agent was not told", prompts("сделай это") == 0)
+        promises.stop_service(service)
+        service = start()
+        link = Link(sock)
+        with open(fifo, "w") as f:
+            f.write("0\n")
+        waiter.wait(STEP)
+        check("when-idle ends with its command", waiter.returncode == 0, waiter.stderr.read())
+        waiter = None
+        watch = Watch(sock, chat)
+        watch.until("the waiting message's turn after the restart", nth_turn(2))
+        check("the next service sends it, once", prompts("сделай это") == 1, str(prompts("сделай это")))
+        journal = os.path.join(agents_dir, "%d.jsonl" % chat)
+        cut = "прерван" in open(journal).read() if os.path.exists(journal) else False
+        check("and no turn was cut", not cut)
+
+        # A restart that does not come lets the message go at once.
+        cmd, fifo = restart_cmd("failed")
+        waiter = when_idle(cmd)
+        said(waiter, "the failing restart's command")
+        link.ask({"op": "say", "id": chat, "text": "ещё раз"})
+        check("held while the restart is under way", state_of(link, chat) != "working" and prompts("ещё раз") == 0)
+        with open(fifo, "w") as f:
+            f.write("1\n")
+        waiter.wait(STEP)
+        check("the restart failed: when-idle fails", waiter.returncode != 0)
+        waiter = None
+        watch = Watch(sock, chat)
+        watch.until("the held message's turn", nth_turn(3))
+        check("and the message went with the service that kept it", prompts("ещё раз") == 1)
+
+        # The dispatcher's door refuses to be watched: an error, not a wait.
+        door = os.path.join(os.path.dirname(sock), "dispatch", "agent.sock")
+        try:
+            r = ctl_run("busy", sock_env=door)
+            check("busy by the dispatcher's door fails at once with the refusal", r.returncode != 0 and "door" in r.stderr,
+                  "%d %r" % (r.returncode, r.stderr))
+        except subprocess.TimeoutExpired:
+            check("busy by the dispatcher's door fails at once with the refusal", False, "no answer in %d s" % STEP)
+
+        if old:
+            promises.stop_service(service)
+            service = None
+            service = promises.start_service(old, sock, os.path.join(state, "old-agents"), env, service_log, out)
+            r = ctl_run("busy")
+            check("an older service: busy works", r.returncode == 0 and r.stdout.strip() == "0", r.stdout + r.stderr)
+            marker = os.path.join(home, "old.ran")
+            r = ctl_run("when-idle", "touch", marker)
+            check("an older service: when-idle falls back and runs the command", r.returncode == 0 and os.path.exists(marker)
+                  and "older" in r.stderr, "%d %r" % (r.returncode, r.stderr))
+            r = ctl_run("when-idle", "--now", "true")
+            check("an older service: when-idle --now looks once and runs", r.returncode == 0, "%d %r" % (r.returncode, r.stderr))
+            r = ctl_run("wait-idle")
+            check("an older service: wait-idle returns when free", r.returncode == 0, r.stderr)
+    except Fail as e:
+        check("the scenario ran to the end", False, str(e))
+    finally:
+        if waiter is not None and waiter.poll() is None:
+            waiter.kill()
+        if service is not None and service.poll() is None:
+            promises.stop_service(service)
+        service_log.close()
+        shutil.rmtree(run, ignore_errors=True)
+        shutil.rmtree(home, ignore_errors=True)
+    print("check-agentd-drain: %s (log: %s)" % ("all passed" if not failed else "%d failed" % len(failed), out))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

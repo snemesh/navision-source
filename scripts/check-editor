@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check NovaOS's text editor (nova-editor) against a headless NovaOS.
+
+A file opens at the line asked for, typing marks the title as changed and
+⌘S (Ctrl+S) writes the file; `nova-open` — how Files and Помощник open
+files — brings text files into the same window as new tabs (a second
+launch hands them over), `--line` comes back to an open tab; closing the
+window with unsaved changes asks first (Esc keeps it, ⌘D closes without
+saving); a file changed on the disk is read again when the editor has no
+changes of its own, and with changes ⌘S asks before writing over it; find (Ctrl+F) marks the matches; Ctrl+Shift+I formats JSON and the save
+writes it; Markdown and HTML are coloured by tree-sitter, languages inside
+them too; a hidden window keeps its text not saved yet and sleeps; the
+dock's «Редактор» starts it. Screenshots of each step, light
+and dark, land in OUT_DIR.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-editor-app -p nova-launch --bins
+    scripts/check-editor [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL and NOVA_EDITOR name them (nova-open is found beside
+nova-editor). Needs a GPU render node and xdg-mime.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_png import Png  # noqa: E402
+from headless_wait import Activity, Stuck, idle, until  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+EDITOR = os.environ.get("NOVA_EDITOR") or os.path.join(TARGET, "release", "nova-editor")
+OPEN = os.path.join(os.path.dirname(EDITOR), "nova-open")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-editor-")
+os.makedirs(OUT, exist_ok=True)
+SIZE = (1600, 1000)
+# The dock's «Редактор»: the kit's violet plate (#CDB8F5 → #9B87F0).
+VIOLET = ((0xCD, 0xB8, 0xF5), (0x9B, 0x87, 0xF0))
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Desktop:
+    """A headless NovaOS at scale 1 with settings and a mimeapps.list of its own."""
+
+    def __init__(self):
+        self.socket = "wayland-editcheck-%d" % os.getpid()
+        conf = tempfile.mkdtemp(prefix="check-editor-conf-")
+        os.makedirs(os.path.join(conf, "config", "nova"))
+        os.makedirs(os.path.join(conf, "state"))
+        self.state = os.path.join(conf, "state")
+        with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+            f.write('{"theme": "light"}')
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(name, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+        self.log = open(os.path.join(OUT, "nova-comp.log"), "w")
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "%dx%d" % SIZE, "--scale", "1"], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RUNTIME, self.socket)
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        time.sleep(0.5)
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *args], env=self.env, capture_output=True, text=True)
+
+    def run(self, *argv):
+        """A program as an app of the desktop starts it (nova-open)."""
+        return subprocess.Popen(list(argv), env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def keys(self, combo):
+        self.ctl("gesture", json.dumps({"kind": "keys", "combo": combo}), "--pace", "instant")
+        time.sleep(0.3)
+
+    def type(self, text):
+        self.ctl("gesture", json.dumps({"kind": "type", "text": text}), "--pace", "instant")
+        time.sleep(0.3)
+
+    def windows(self):
+        try:
+            return json.loads(self.ctl("windows", "--json").stdout)
+        except json.JSONDecodeError:
+            return []
+
+    def editors(self):
+        return [w for w in self.windows() if w.get("app_id") == "nova-editor"]
+
+    def wait_title(self, want, what):
+        """The editor's window once its title is `want` (or passes `want`)."""
+        until = time.time() + 10
+        seen = None
+        while time.time() < until:
+            for w in self.editors():
+                seen = w["title"]
+                if (want(seen) if callable(want) else seen == want):
+                    check(True, "%s (%s)" % (what, seen))
+                    return w
+            time.sleep(0.1)
+        check(False, "%s (title %r)" % (what, seen))
+        return None
+
+    def wait_gone(self):
+        until = time.time() + 10
+        while time.time() < until:
+            if not self.editors():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def shot(self, name):
+        path = os.path.join(OUT, name + ".png")
+        self.ctl("screenshot", path)
+        return Png(path)
+
+    def close(self):
+        for w in self.editors():
+            self.ctl("close", str(w["id"]))
+        time.sleep(0.3)
+        if self.comp.poll() is None:
+            self.comp.terminate()
+            self.comp.wait()
+
+
+def descendants(root):
+    """Pids of `root`'s processes, children's children too."""
+    kids = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open("/proc/%s/stat" % pid) as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            continue
+        kids.setdefault(ppid, []).append(int(pid))
+    out, todo = [], [root]
+    while todo:
+        for kid in kids.get(todo.pop(), []):
+            out.append(kid)
+            todo.append(kid)
+    return out
+
+
+def editor_pid(d):
+    for pid in descendants(d.comp.pid):
+        try:
+            with open("/proc/%d/comm" % pid) as f:
+                if f.read().strip() == "nova-editor":
+                    return pid
+        except OSError:
+            continue
+    return None
+
+
+def switches(pid):
+    """Times the process's threads were put to sleep or taken off a core."""
+    n = 0
+    for task in os.listdir("/proc/%d/task" % pid):
+        try:
+            with open("/proc/%d/task/%s/status" % (pid, task)) as f:
+                n += sum(int(l.split()[1]) for l in f if "ctxt_switches:" in l)
+        except OSError:
+            continue
+    return n
+
+
+def kept_texts(state):
+    """The texts the editor keeps, not saved yet (crate::recover)."""
+    texts = []
+    for folder, _, names in os.walk(os.path.join(state, "nova-editor", "recovery")):
+        for name in names:
+            if name != "lock":
+                with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as f:
+                    texts.append(f.read())
+    return texts
+
+
+def wait_file(path, want):
+    until = time.time() + 10
+    while time.time() < until:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        if want(text):
+            return text
+        time.sleep(0.1)
+    return text
+
+
+def violet_centre(png):
+    """The middle of the dock's violet plate: the leftmost icon-sized run of
+    its colours along the dock's row (Помощник's orb, further right, is
+    violet too; the wallpaper's runs are wider than an icon). The dock is
+    glass over the wallpaper, as lilac as the plate's light end in places
+    but paler: the plate is told by how much bluer than green it is."""
+    hits = {}
+    for y in range(SIZE[1] - 64, SIZE[1] - 36, 2):
+        for x in range(0, SIZE[0]):
+            r, g, b = png.rgba(x, y)[:3]
+            if b - g > 60 and r > g + 12 and any(abs(r - c[0]) < 18 and abs(g - c[1]) < 18 and abs(b - c[2]) < 18 for c in VIOLET):
+                hits.setdefault(x, []).append(y)
+    runs, run = [], []
+    for x in sorted(hits):
+        if run and x - run[-1] > 4:
+            runs.append(run)
+            run = []
+        run.append(x)
+    if run:
+        runs.append(run)
+    for run in runs:
+        if 20 <= run[-1] - run[0] <= 64:
+            ys = [y for x in run for y in hits[x]]
+            return (run[0] + run[-1]) / 2, sum(ys) / len(ys)
+    return None
+
+
+def main():
+    files = tempfile.mkdtemp(prefix="check-editor-files-")
+    folder = os.path.basename(files)
+    notes, code = os.path.join(files, "notes.md"), os.path.join(files, "main.rs")
+    with open(notes, "w", encoding="utf-8") as f:
+        f.write("# Заметки\n\nfirst\nsecond\nthird\n")
+    with open(code, "w", encoding="utf-8") as f:
+        f.write("// nova-comp: точка входа\nuse nova_comp::{Backend, Theme};\n\nfn main() -> anyhow::Result<()> {\n    let theme = Theme::load(\"design/tokens.json\")?;\n    Ok(()) // 120 Гц\n}\n")
+    d = Desktop()
+    try:
+        print("a file opens at its line; typing marks it, Ctrl+S saves it")
+        d.ctl("spawn", EDITOR, "--line", "4", notes)
+        w = d.wait_title("notes.md · " + folder, "the editor shows notes.md")
+        time.sleep(0.6)
+        d.shot("1-opened")
+        check(w is not None and w.get("focused"), "its window has the keyboard")
+        d.type("NovaOS ")
+        d.wait_title(lambda t: t.startswith("● notes.md"), "the title marks the change")
+        d.shot("2-changed")
+        d.keys("ctrl+s")
+        text = wait_file(notes, lambda t: "NovaOS" in t)
+        check(text.splitlines()[3:4] == ["NovaOS second"], "the file is saved, typed at line 4: %r" % text.splitlines()[:5])
+        d.wait_title("notes.md · " + folder, "the mark goes once saved")
+
+        print("a file changed outside is read again; with changes of its own, a save asks first")
+        # An agent rewrites the file: the editor, with nothing unsaved, follows it.
+        with open(notes, "w", encoding="utf-8") as f:
+            f.write("# Заметки\n\nfirst\nAGENT second\nthird\n")
+        time.sleep(1.2)
+        d.type("Z")
+        d.keys("ctrl+s")
+        text = wait_file(notes, lambda t: "Z" in t)
+        check("AGENT" in text and "NovaOS" not in text and "Z" in text, "the new version was read and typed into: %r" % text.splitlines()[3:4])
+        d.wait_title("notes.md · " + folder, "saved")
+        d.type("Q")
+        d.wait_title(lambda t: t.startswith("● notes.md"), "changed in the editor")
+        with open(notes, "w", encoding="utf-8") as f:
+            f.write("# Заметки\n\ngit checkout\n")
+        # A pause by nature: the editor noticing the change has no sign
+        # outside its window (the title stays «●», only a note inside), and
+        # the verdict does not hang on it: a save over a changed file is
+        # refused by its stamp and asks anyway. 1.2 s is the watcher's settle
+        # (SETTLE_MS, 120 ms) many times over, so the usual path is taken.
+        time.sleep(1.2)
+        d.keys("ctrl+s")
+        # «Nothing may happen»: the file must stay as the disk has it for
+        # 0.8 s after Ctrl+S, and the question is drawn for the shot by then.
+        time.sleep(0.8)
+        d.shot("2b-changed-on-disk")
+        with open(notes, encoding="utf-8") as f:
+            check(f.read() == "# Заметки\n\ngit checkout\n", "Ctrl+S did not write over the change on the disk")
+        check(d.editors() and d.editors()[0]["title"].startswith("● "), "and the text is still unsaved while it asks")
+        d.keys("enter")
+        text = wait_file(notes, lambda t: "Q" in t)
+        check("Q" in text and "AGENT" in text, "«Перезаписать» (Enter) wrote the editor's text")
+        d.wait_title("notes.md · " + folder, "saved over")
+
+        print("nova-open brings text into the same window")
+        d.run(OPEN, code).wait(timeout=10)
+        d.wait_title("main.rs · " + folder, "main.rs opens in the editor")
+        time.sleep(0.6)
+        check(len(d.editors()) == 1, "one window, a tab more: %d windows" % len(d.editors()))
+        d.shot("3-code-light")
+        d.ctl("theme", "dark")
+        time.sleep(0.8)
+        d.shot("4-code-dark")
+        d.run(OPEN, "--line", "2", "--", notes).wait(timeout=10)
+        d.wait_title("notes.md · " + folder, "--line comes back to the open tab")
+        d.ctl("theme", "light")
+
+        print("find marks the matches, Ctrl+Shift+I formats, Markdown and HTML are coloured")
+        d.run(OPEN, code).wait(timeout=10)
+        d.wait_title("main.rs · " + folder, "back to main.rs")
+        d.keys("ctrl+f")
+        d.type("theme")
+        time.sleep(0.6)
+        d.shot("4b-find")
+        d.keys("escape")
+        messy = os.path.join(files, "data.json")
+        with open(messy, "w", encoding="utf-8") as f:
+            f.write('{\n"name":"nova","tags":["a","b"],\n"size":{"w":1,"h":2}}')
+        d.run(OPEN, messy).wait(timeout=10)
+        d.wait_title("data.json · " + folder, "data.json opens")
+        time.sleep(0.4)
+        d.keys("ctrl+shift+i")
+        time.sleep(0.8)
+        d.keys("ctrl+s")
+        text = wait_file(messy, lambda t: t.startswith('{\n  "name"'))
+        check(text == '{\n  "name": "nova",\n  "tags": ["a", "b"],\n  "size": { "w": 1, "h": 2 }\n}\n', "Ctrl+Shift+I formatted the JSON and Ctrl+S saved it: %r" % text)
+        md = os.path.join(files, "README.md")
+        with open(md, "w", encoding="utf-8") as f:
+            f.write("# NovaOS\n\nРедактор с **подсветкой** на *tree-sitter*, `кодом` и [ссылками](https://nova.dev).\n\n- пункт\n- ещё\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n")
+        d.run(OPEN, md).wait(timeout=10)
+        d.wait_title("README.md · " + folder, "README.md opens")
+        time.sleep(0.8)
+        d.shot("4c-markdown")
+        page = os.path.join(files, "page.html")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write("<!doctype html>\n<html>\n<head>\n<style>\nbody { margin: 0; color: #333; }\n</style>\n</head>\n<body>\n  <a href=\"https://x.org\" class=\"btn\">Ссылка</a>\n  <script>\n  const x = 42;\n  console.log(`v ${x}`);\n  </script>\n</body>\n</html>\n")
+        # nova-open gives a page to the browser: the editor opens it here.
+        d.ctl("spawn", EDITOR, page)
+        d.wait_title("page.html · " + folder, "page.html opens")
+        time.sleep(0.8)
+        d.shot("4d-html")
+        d.run(OPEN, "--line", "2", "--", notes).wait(timeout=10)
+        d.wait_title("notes.md · " + folder, "back to notes.md")
+
+        print("a hidden window keeps its text not saved yet and sleeps (#2061)")
+        d.type("HIDDEN ")
+        d.wait_title(lambda t: t.startswith("● notes.md"), "changed")
+        # Hidden before its copy is due (3 s): it is drawn no more.
+        d.ctl("workspace", "2")
+        pid = editor_pid(d)
+        check(pid is not None, "the editor's process is found")
+        # The copy is due 3 s after the change (EVERY in window/keep.rs),
+        # with nothing running meanwhile: the wait's quiet is past it.
+        hidden = lambda: any("HIDDEN" in t for t in kept_texts(d.state))
+        try:
+            until(hidden, "the hidden window's copy", waiting_on=[d.comp], quiet=8.0)
+        except Stuck as e:
+            print("        %s" % e)
+        check(hidden(), "its text is kept while it is hidden")
+        if pid:
+            # The window is hidden and its text kept: nothing is due, so
+            # nothing wakes it. A timer re-armed 10 ms ahead woke it ~100
+            # times a second: ~300 switches in a quiet of 3 s, a share of a
+            # core too small for the quiet to notice, so they are counted.
+            before = switches(pid)
+            idle("a quiet of 3 s", waiting_on=[d.comp], window=3.0, activity=Activity(d.comp.pid))
+            woke = switches(pid) - before
+            check(woke < 30, "and its threads sleep: %d context switches in a quiet of 3 s or more" % woke)
+        d.ctl("workspace", "1")
+        d.wait_title(lambda t: t.startswith("● notes.md"), "shown again, still changed")
+
+        print("closing with changes asks first")
+        d.type("x")
+        w = d.wait_title(lambda t: t.startswith("● "), "changed again")
+        if w:
+            d.ctl("close", str(w["id"]))
+            time.sleep(0.8)
+            d.shot("5-asks")
+            check(len(d.editors()) == 1, "the window stays while it asks")
+            d.keys("escape")
+            time.sleep(0.4)
+            check(len(d.editors()) == 1, "Esc keeps it")
+            d.ctl("close", str(w["id"]))
+            time.sleep(0.6)
+            d.keys("ctrl+d")
+            check(d.wait_gone(), "Ctrl+D closes without saving")
+            with open(notes, encoding="utf-8") as f:
+                check("x" not in f.read().split("\n", 1)[1], "and the file kept what was saved")
+
+        print("the dock's «Редактор» starts it")
+        time.sleep(0.5)
+        png = d.shot("6-dock")
+        at = violet_centre(png)
+        check(at is not None, "the dock shows «Редактор»")
+        if at:
+            d.ctl("pointer", str(int(at[0])), str(int(at[1])), "--click")
+            w = d.wait_title("Без названия", "a click opens the editor with a new document")
+            time.sleep(0.6)
+            d.shot("7-from-dock")
+    finally:
+        d.close()
+    print("screenshots in " + OUT)
+    if failures:
+        print("%d failed" % len(failures))
+        sys.exit(1)
+    print("all passed")
+
+
+if __name__ == "__main__":
+    main()

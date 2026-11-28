@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""NovaOS on a real KMS display path, against vkms — the kernel's virtual
+display — in a check of its own, never the monitor of the session.
+
+The other checks run headless: a frame is "shown" as soon as it is drawn,
+so atomic commits, page flips, the cursor and overlay planes and direct
+scan-out never run, and a screenshot draws the scene again. Bugs that live
+there showed only on the user's monitor (the Dock gone under a window on
+an overlay plane, the cursor gone over Chrome). Here nova-comp drives vkms
+as its monitor (`nova-comp --drm`, `backend/udev/test_monitor.rs`): every
+frame is a real commit and flip, and `nova-ctl scanout` reads back what
+the display composed of its planes (vkms's writeback). Each step sets that
+beside `nova-ctl screenshot --cursor` — the scene as NovaOS means it — and
+a part of the screen where the two differ is a bug of the planes:
+
+- the desktop as it starts (primary plane, first modeset);
+- the pointer in the middle (cursor plane) and moved on (the plane moves,
+  the frame under it stays);
+- screenshots asked while a frame waits for its GPU work: the pointer in
+  them is where the display shows it (#2149);
+- a window opened, then moved over the Dock;
+- a window whose dmabuf the display takes as it is (`plane_client`): on
+  an overlay plane, under the Dock, under the pointer;
+- another desktop and back (flips go on after many frames);
+- the monitor's scale changed and back, a window moving after each over one
+  that lies still (its size kept: the flat layer drew what lay still at the
+  old scale, #1651).
+
+    sudo modprobe vkms enable_cursor=1 enable_overlay=1 enable_writeback=1
+    cargo build --release -p nova-comp -p nova-ctl -p nova-files-app --bins --example plane_client
+    scripts/check-kms [OUT_DIR]
+
+The device: NOVA_KMS_DEVICE, else the first card whose driver is vkms; the
+check skips without one, or when it cannot open it (on the build server
+the cards belong to the seat: `sudo chmod 666` the vkms card, never the
+GPU's). Binaries come from $CARGO_TARGET_DIR (else target/) unless
+NOVA_COMP and NOVA_CTL name them.
+"""
+
+import datetime
+import glob
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, Checks, Desk, Png, Stuck, skip, wait_for  # noqa: E402
+from headless_png import write_png  # noqa: E402
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-kms-")
+FILES = os.path.join(RELEASE, "nova-files")
+PLANE = os.environ.get("PLANE_CLIENT") or os.path.join(RELEASE, "examples", "plane_client")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# How a scanout and a screenshot may differ and still be the same picture.
+# The display blends the cursor plane over the frame in its own arithmetic
+# (vkms: 16 bits a channel), the renderer in its own: edges of the arrow
+# round apart by a few levels. A channel off by more than LEVELS is a
+# different pixel; a tile of TILE×TILE with more than TILE_PIXELS of them
+# is a different part of the screen — a cursor arrow is ~200 pixels, the
+# Dock thousands, so neither hides under the limit.
+LEVELS = 24
+TILE = 16
+TILE_PIXELS = 12
+# A step's request to the compositor answers in milliseconds; the scanout
+# waits for the next vblank (16 ms) and vkms's software composition. A
+# minute only ends a hang — a flip that never landed — and says so.
+CTL_WAIT = 60.0
+# How long after a differing look the display is looked at again. Settled
+# means no scene change for a moment, not that its last frame is on screen:
+# on a busy runner (llvmpipe drawing every frame on the CPU) that frame can
+# land after the look. A second is many frames; a part of the screen still
+# wrong then was never drawn.
+SECOND_LOOK = 1.0
+# Screenshots asked while a frame is on its way (`Kms.shot_in_flight`): on
+# llvmpipe every frame parks for its GPU work, and some tries land in one;
+# before #2149 each that did showed the pointer where it started (about
+# one in six on the CI VM).
+IN_FLIGHT_TRIES = 12
+# The whole check: about a minute on a runner. A request without its own
+# limit (`Desk.ctl`) to a nova-comp stuck in a commit, or waiting on a flip
+# that never lands, would hold CI until the job's own limit with nothing in
+# the log; after KMS_LIMIT the check fails instead, says which step it was
+# on and what nova-comp logged last, and the desk is torn down (nova-comp
+# killed if it ignores SIGTERM).
+KMS_LIMIT = 300
+# Steps of a window moved after a scale change: frames in which what lies
+# under it is still, the calm after which the flat layer takes that back
+# (`compose/split.rs`, CALM: 12), twice over. The pointer would not do: on
+# the display it moves the cursor plane, outside the frames.
+MOTIONS = 30
+MOTION_PAUSE = 0.03
+
+
+def vkms_card():
+    """The vkms card's device file, or None."""
+    want = os.environ.get("NOVA_KMS_DEVICE")
+    if want:
+        return want
+    for card in sorted(glob.glob("/sys/class/drm/card[0-9]*")):
+        if "-" in os.path.basename(card):
+            continue  # a connector, not a card
+        # vkms is a platform device on older kernels (its driver is
+        # vkms) and a faux device on newer ones (the device is vkms).
+        device = os.path.realpath(os.path.join(card, "device"))
+        driver = os.path.realpath(os.path.join(card, "device", "driver"))
+        if "vkms" in (os.path.basename(device), os.path.basename(driver)):
+            return "/dev/dri/" + os.path.basename(card)
+    return None
+
+
+def differing_tiles(a, b):
+    """The TILE×TILE tiles in which pictures `a` and `b` differ, and a
+    picture of the differences (red where they differ, the scene dimmed)."""
+    ra, rb = a.rows(), b.rows()
+    w, h = a.w, a.h
+    counts = {}
+    diff = bytearray(w * h * 4)
+    for y in range(h):
+        sa, sb = a.stride * y, b.stride * y
+        line_a, line_b = ra[sa:sa + a.stride], rb[sb:sb + b.stride]
+        for x in range(w):
+            pa, pb = line_a[x * a.bpp:x * a.bpp + 3], line_b[x * b.bpp:x * b.bpp + 3]
+            o = (y * w + x) * 4
+            if max(abs(pa[0] - pb[0]), abs(pa[1] - pb[1]), abs(pa[2] - pb[2])) > LEVELS:
+                key = (x // TILE, y // TILE)
+                counts[key] = counts.get(key, 0) + 1
+                diff[o:o + 4] = b"\xff\x00\x00\xff"
+            else:
+                diff[o:o + 4] = bytes((pa[0] // 3, pa[1] // 3, pa[2] // 3, 255))
+    return sorted(k for k, n in counts.items() if n > TILE_PIXELS), diff
+
+
+def bounds(tiles):
+    xs, ys = [t[0] for t in tiles], [t[1] for t in tiles]
+    return "x %d..%d, y %d..%d" % (min(xs) * TILE, (max(xs) + 1) * TILE, min(ys) * TILE, (max(ys) + 1) * TILE)
+
+
+def crop(png, tiles, path):
+    """The part of `png` around `tiles`, a tile more on each side, as a PNG:
+    small enough to look at in a CI log."""
+    x0 = max(0, (min(t[0] for t in tiles) - 1) * TILE)
+    y0 = max(0, (min(t[1] for t in tiles) - 1) * TILE)
+    x1 = min(png.w, (max(t[0] for t in tiles) + 2) * TILE)
+    y1 = min(png.h, (max(t[1] for t in tiles) + 2) * TILE)
+    rows = png.rows()
+    out = bytearray()
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            i = y * png.stride + x * png.bpp
+            out += bytes(rows[i:i + 3]) + b"\xff"
+    write_png(path, x1 - x0, y1 - y0, bytes(out))
+
+
+class Kms:
+    def __init__(self, desk, checks):
+        self.desk, self.c = desk, checks
+
+    def ctl(self, *args):
+        try:
+            return subprocess.run([os.environ.get("NOVA_CTL") or os.path.join(RELEASE, "nova-ctl"), *map(str, args)],
+                                  env=self.desk.env, capture_output=True, text=True, timeout=CTL_WAIT)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(args, 1, "", "no answer in %d s: a frame never landed?" % CTL_WAIT)
+
+    def scanout(self, name):
+        path = os.path.join(self.desk.out, name + "-scanout.png")
+        r = self.ctl("scanout", path)
+        if r.returncode != 0:
+            print("  scanout %s not taken: %s" % (name, (r.stderr or r.stdout).strip()[:300]))
+            return None
+        return Png(path)
+
+    def shot_in_flight(self, name, what):
+        """Screenshots asked while a frame is on its way to the display: a
+        scanout makes one, and on llvmpipe that frame parks for its GPU work
+        (`backend/udev/draw/finish.rs`); a screenshot asked meanwhile is
+        served by it. Its pointer is where the display shows it, not where
+        the frames leave the cursor plane while the pointer only moves (#2149)."""
+        self.desk.settle()
+        ctl = os.environ.get("NOVA_CTL") or os.path.join(RELEASE, "nova-ctl")
+        off, missing = [], 0
+        for i in range(IN_FLIGHT_TRIES):
+            path = os.path.join(self.desk.out, "%s-%d-scanout.png" % (name, i))
+            scanout = subprocess.Popen([ctl, "scanout", path], env=self.desk.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            scene = self.desk.shot("%s-%d-scene" % (name, i), "--cursor")
+            try:
+                scanout.wait(timeout=CTL_WAIT)
+            except subprocess.TimeoutExpired:
+                scanout.kill()
+                scanout.wait()
+            if scanout.returncode != 0 or scene is None:
+                missing += 1
+                continue
+            tiles = differing_tiles(Png(path), scene)[0]
+            if tiles:
+                off.append("%d at %s" % (i, bounds(tiles)))
+        self.c.check(not missing, "%s: scanouts and screenshots taken (%d missing)" % (what, missing))
+        self.c.check(not off, "%s: the screenshot shows the pointer where the display does%s" % (
+            what, " (off in %d of %d: %s)" % (len(off), IN_FLIGHT_TRIES, "; ".join(off)) if off else ""))
+
+    def compare(self, name, what):
+        """The display's picture against the scene's, after the screen settled."""
+        self.desk.settle()
+        # When, in the clock of nova-comp's log, to find this step's frames there.
+        print("  look  %s at %s" % (name, datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S.%f")[:-3]))
+        shown = self.scanout(name)
+        scene = self.desk.shot(name + "-scene", "--cursor")
+        if not self.c.check(shown is not None and scene is not None, "%s: scanout and screenshot taken" % what):
+            return shown
+        if not self.c.check((shown.w, shown.h) == (scene.w, scene.h), "%s: same size (%dx%d, %dx%d)" % (what, shown.w, shown.h, scene.w, scene.h)):
+            return shown
+        tiles, diff = differing_tiles(shown, scene)
+        late = tiles
+        if tiles:
+            path = os.path.join(self.desk.out, name + "-diff.png")
+            write_png(path, shown.w, shown.h, bytes(diff))
+            print("        %d tiles differ at %s: %s" % (len(tiles), bounds(tiles), path))
+            for pic, which in ((shown, "scanout"), (scene, "scene")):
+                crop(pic, tiles, os.path.join(self.desk.out, "%s-%s-crop.png" % (name, which)))
+            # A second look a little later tells a frame that came late (a
+            # runner too busy to draw it before the look: the display then
+            # shows the scene) from one never drawn (a damage or plane bug:
+            # it still differs). Only the second fails the step. The scene
+            # is looked at again too: in that second the clock may have
+            # turned a minute, which the display then rightly shows (#2149).
+            time.sleep(SECOND_LOOK)
+            again = self.scanout(name + "-again")
+            scene_again = self.desk.shot(name + "-again-scene", "--cursor")
+            late = differing_tiles(again, scene_again)[0] if again is not None and scene_again is not None else tiles
+            print("        %.0f s later the display %s" % (SECOND_LOOK, "still differs at %s" % bounds(late) if late else "shows the scene: a late frame"))
+        self.c.check(not late, "%s: the display shows what the scene has%s" % (what, " (still %d tiles off %.0f s later)" % (len(late), SECOND_LOOK) if late else ""))
+        return shown
+
+
+# vkms has no GPU behind it: NovaOS draws on llvmpipe there and would draw
+# its glass plain, as on any machine without a GPU driver. With plain glass
+# a window that lies still is part of the flat layer and never asks for a
+# plane, and it is the planes this check is about: the blur is asked for.
+SETTINGS = {"theme": "light", "dust": False, "glass": {"blur_in_vm": True}}
+
+
+def drawn(desk, app_id, process):
+    """The window of `app_id` once its app drew it, or None (why printed). A
+    window is listed before its first buffer; a look then, on a loaded
+    runner, saw it on the display and not in the scene or the other way
+    round, and the step failed on a window still opening (#2149)."""
+    try:
+        return desk.drawn(lambda w: w.get("app_id") == app_id, "%s drawn" % app_id, waiting_on=[process])
+    except Stuck as e:
+        print("        " + str(e)[:300])
+        return None
+
+
+def lit(png):
+    """Pixels of the picture that are not black (a display with nothing on it reads back black)."""
+    rows = png.rows()
+    return sum(1 for i in range(0, len(rows), png.bpp * 7) if rows[i] or rows[i + 1] or rows[i + 2])
+
+
+def planes(desk, k, c, card, w, h, log):
+    """A window whose buffer the display takes as it is: on an overlay
+    plane, then under the Dock, then under the pointer."""
+    plane = desk.spawn([PLANE, "--device", card, "--size", "%dx%d" % (int(w / 3), int(h / 3))], log="plane-client.log")
+    win = drawn(desk, "nova-plane-client", plane)
+    if not c.check(win is not None, "a window of a dmabuf of the card opened (plane_client)"):
+        print("        " + open(os.path.join(desk.out, "plane-client.log"), errors="replace").read().strip()[-500:])
+        return
+    f = win["frame"]
+    # Away from the window: the window under the pointer stays off the
+    # planes (`scanout/pointer.rs`).
+    desk.ctl("pointer", int(f["x"] + f["w"] + 40) % int(w), int(h / 2))
+    on_plane = lambda: re.search(r"direct scan-out of a window.*app=\"?nova-plane-client\"?.*fate=Plane", log())  # noqa: E731
+    c.check(wait_for(on_plane, limit=10, alive=desk.alive), "the window went on a plane of the display")
+    for line in [l for l in log().splitlines() if "direct scan-out" in l][-4:]:
+        print("        " + line[line.find("direct"):][:240])
+    k.compare("8-plane", "a window on an overlay plane")
+    desk.ctl("move", win["id"], int(f["x"]), int(h - f["h"] / 2))
+    k.compare("9-plane-under-dock", "a window on a plane under the Dock")
+    desk.ctl("move", win["id"], int(f["x"]), int(f["y"]))
+    desk.ctl("pointer", int(f["x"] + f["w"] / 2), int(f["y"] + f["h"] / 2))
+    k.compare("10-pointer-over-plane", "the pointer over a window on a plane")
+
+
+def main():
+    sys.stdout.reconfigure(line_buffering=True)  # each step in a CI log as it runs
+    card = vkms_card()
+    if card is None:
+        skip("no vkms card: sudo modprobe vkms enable_cursor=1 enable_overlay=1 enable_writeback=1")
+    if not os.access(card, os.R_OK | os.W_OK):
+        skip("cannot open %s: sudo chmod 666 %s (the vkms card only)" % (card, card))
+    c = Checks()
+    print("test monitor: " + card)
+    with Desk("kms-%d" % os.getpid(), OUT, drm=card, settings=SETTINGS) as desk:
+        k = Kms(desk, c)
+        log = lambda: ANSI.sub("", open(desk.log_path, errors="replace").read())  # noqa: E731
+        c.check(wait_for(lambda: "test monitor" in log(), alive=desk.alive), "nova-comp opened the vkms card as a test monitor")
+        m = re.search(r"test monitor.*planes=(\d+).*writeback=(\w+)", log())
+        if m:
+            print("        planes %s, writeback %s" % m.groups())
+        c.check(bool(m) and m.group(2) == "true", "the card has a writeback connector")
+        outputs = desk.ctl_json("outputs") or []
+        c.check(len(outputs) == 1, "one monitor lit: %s" % ", ".join(o.get("name", "?") for o in outputs))
+        if c.failures:
+            return c.finish(OUT)
+        w, h = outputs[0]["width"], outputs[0]["height"]
+        signal.signal(signal.SIGALRM, hung)
+        signal.alarm(KMS_LIMIT)
+        try:
+            steps(desk, k, c, card, w, h, log)
+        except TimeoutError as err:
+            c.check(False, str(err))
+            here = [f for f in traceback.extract_tb(err.__traceback__) if f.filename == __file__ and f.name != "hung"]
+            if here:
+                print("        stuck at check-kms:%d: %s" % (here[-1].lineno, here[-1].line))
+            for line in log().splitlines()[-30:]:
+                print("        " + line[:300])
+        finally:
+            signal.alarm(0)
+    return c.finish(OUT)
+
+
+def pace_line(desk, c):
+    """How this driver's frames were planned (FRAME-PACING 6n): the
+    margin — with `blind` where the frames' GPU work hands out no fence —
+    and the plans (`capped`, late, at once). Written to profile.txt, the
+    margin and plans printed: vkms with llvmpipe has no fences to export."""
+    r = desk.ctl("profile", "off")
+    line = r.stdout.strip()
+    with open(os.path.join(desk.out, "profile.txt"), "w") as f:
+        f.write(line + "\n")
+    margin = re.search(r"margin [^)]*\) ms", line)
+    planned = re.search(r"planned late \d+ capped \d+ at once \d+ \([^)]*\)", line)
+    print("  pace  %s; %s" % (margin.group(0) if margin else "no margin", planned.group(0) if planned else "no plans"))
+    c.check(margin is not None, "the frame statistics tell the monitor's margin (profile.txt)")
+
+
+def hung(_signum, _frame):
+    raise TimeoutError("check-kms did not finish in %d s: a request to nova-comp never answered" % KMS_LIMIT)
+
+
+def turned(desk, k, c, name):
+    """The picture turned a quarter (#1629): vkms has no `panel orientation`,
+    the monitor's setting turns it as a turned panel's would. The display
+    then scans out the screen turned: its top row is the panel's left
+    column (Wayland's 90, the kernel's "Left Side Up")."""
+    r = desk.ctl("output-set", name, "--transform", "90")
+    c.check(r.returncode == 0, "turned 90: taken%s" % ("" if r.returncode == 0 else ": " + (r.stderr or r.stdout).strip()))
+    desk.settle()
+    shown, scene = k.scanout("12-turned"), desk.shot("12-turned-scene")
+    if c.check(shown is not None and scene is not None and (shown.w, shown.h) == (scene.h, scene.w),
+               "turned 90: the display scans out the screen on its side (%s, %s)" % (shown and (shown.w, shown.h), scene and (scene.w, scene.h))):
+        shown.rows(), scene.rows()
+        points = [(x, y) for x in range(9, scene.w, 67) for y in range(9, scene.h, 59)]
+        agree = sum(1 for (x, y) in points if all(abs(a - b) <= LEVELS for a, b in zip(scene.rgba(x, y)[:3], shown.rgba(y, scene.w - 1 - x)[:3])))
+        # The pointer is drawn into the turned frame (no cursor plane), not into the scene: a few points off.
+        c.check(agree >= 0.97 * len(points), "turned 90: the display shows the scene turned a quarter (%d of %d points)" % (agree, len(points)))
+    desk.ctl("output-set", name, "--transform", "normal")
+    k.compare("13-upright", "upright again")
+
+
+def steps(desk, k, c, card, w, h, log):
+    """The scenario on a lit monitor of `w`×`h`."""
+    # The frame statistics of the whole run, told at the end (pace_line).
+    desk.ctl("profile", "on", "--whole")
+    first = k.compare("1-start", "desktop at start")
+    c.check(first is not None and lit(first) > 1000, "the display shows a desktop, not black (frames flipped)")
+
+    desk.ctl("pointer", int(w / 2), int(h / 2))
+    middle = k.compare("2-pointer", "pointer in the middle")
+    desk.ctl("pointer", int(w / 4), int(h / 3))
+    moved = k.compare("3-pointer-moved", "pointer moved on")
+    if middle and moved:
+        tiles, _ = differing_tiles(middle, moved)
+        c.check(bool(tiles), "the cursor moved on the display")
+    k.shot_in_flight("3b-in-flight", "screenshots while a frame is on its way")
+
+    if os.path.exists(FILES):
+        # Mesa's EGL in the window finds no driver for the display's card
+        # (vkms has no render node) and tries zink next. Without a Vulkan
+        # driver that try failed at once and it went on to llvmpipe; with
+        # lavapipe in the image (scripts/ci-packages, for Remote Navision's
+        # client) the window stayed in it and never drew a frame. Straight
+        # to llvmpipe, where it ended up before lavapipe came in.
+        files = desk.spawn([FILES], env={"LIBGL_ALWAYS_SOFTWARE": "1"}, log="nova-files.log")
+        win = drawn(desk, "nova-files", files)
+        if c.check(win is not None, "a window opened (nova-files)"):
+            k.compare("4-window", "a window")
+            # Down over the Dock: the Dock is drawn over windows.
+            desk.ctl("move", win["id"], int(w / 4), int(h - 200))
+            k.compare("5-window-over-dock", "a window under the Dock")
+    else:
+        print("  skip  windows: nova-files is not built (%s)" % FILES)
+
+    if os.path.exists(PLANE):
+        planes(desk, k, c, card, w, h, log)
+    else:
+        print("  skip  overlay plane: plane_client is not built (%s)" % PLANE)
+
+    desk.ctl("workspace", 2)
+    k.compare("6-desk-2", "another desktop")
+    desk.ctl("workspace", 1)
+    k.compare("7-desk-1", "back on the first desktop")
+
+    name = (desk.ctl_json("outputs") or [{}])[0].get("name")
+    first = (desk.ctl_json("outputs") or [{}])[0].get("scale", 1.0)
+    turned(desk, k, c, name)
+    for i, scale in enumerate((first + 0.5, first + 0.25, first)):
+        r = desk.ctl("output-set", name, "--scale", scale)
+        c.check(r.returncode == 0, "scale %.0f %%: taken%s" % (scale * 100, "" if r.returncode == 0 else ": " + (r.stderr or r.stdout).strip()))
+        desk.settle()
+        wins = desk.windows()
+        if len(wins) < 2:
+            print("  skip  a window moving over another: %d windows" % len(wins))
+        else:
+            top = wins[-1]
+            for m in range(MOTIONS):
+                desk.ctl("move", top["id"], int(w / 2 + (m % 10) * 8), int(h / 4))
+                time.sleep(MOTION_PAUSE)
+        k.compare("11-scale-%d-%d" % (i, scale * 100), "scale %.0f %%, a window moved over the others" % (scale * 100))
+    pace_line(desk, c)
+    c.check(desk.alive(), "nova-comp still runs")
+    errors = [l for l in log().splitlines() if " ERROR " in l]
+    for line in errors[:10]:
+        print("        " + line[:300])
+    c.check(not errors, "no errors in nova-comp's log")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

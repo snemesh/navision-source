@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""«Песочница»: a NovaOS of a session's own, for checks and measurements
+that must not touch the desktop on the monitor (`docs/SANDBOX.md`).
+
+    scripts/nova-sandbox start NAME [--build DIR] [--size WxH] [--scale S]
+                                    [--gpu-profile] [--no-widgets] [--fresh] [--hours H]
+                                    [--no-agents] [--user-bus]
+    scripts/nova-sandbox run NAME -- COMMAND...
+    scripts/nova-sandbox env NAME          (eval "$(scripts/nova-sandbox env NAME)")
+    scripts/nova-sandbox restart NAME [start's flags]
+    scripts/nova-sandbox stop NAME | stop --all
+    scripts/nova-sandbox status [NAME]     (list, without NAME)
+    scripts/nova-sandbox log NAME [-n LINES]
+    scripts/nova-sandbox agents NAME restart|stop|log
+
+A sandbox is a headless `nova-comp` of a build (`--build`, a worktree's
+target/release; else this checkout's) on the GPU, with a short runtime
+folder of its own under /tmp and its own config, state and data homes in
+~/.local/state/nova-sandbox/NAME/home: the user's compositor, its
+services (nova-agentd, nova-voxd, nova-sysd) and its settings never see
+it. It runs as the user unit nova-sandbox-NAME (systemd-run --user), so
+it outlives the shell that started it and is ended after `--hours` (4) if
+nobody stops it. Restart, break or kill it at will: the user keeps working.
+
+Beside the compositor a sandbox has a session bus of its own
+(nova-sandbox-NAME-bus, at RUNTIME/bus, its accessibility bus under
+RUNTIME/at-spi: `ui_tree` and `ui_find` of its agents see its windows and
+no others) and its own Помощник service (nova-sandbox-NAME-agents, the
+build's nova-agentd: a chat opened in the copy runs there). `--user-bus`
+keeps the caller's session bus instead (a check that needs the user's
+keyring); `--no-agents` starts no nova-agentd. Its standard folders
+(Pictures, Documents, …) are in its home, so a screenshot taken in it never
+lands in the user's.
+
+`run` gives COMMAND the sandbox's environment (WAYLAND_DISPLAY,
+XDG_RUNTIME_DIR, NOVA_SANDBOX, …): `nova-ctl` reaches the sandbox, an app
+opens in it, and the `--live` checks (`scripts/live_desk.py`) measure it
+instead of the monitor, with the sandbox's build for their apps.
+
+`--gpu-profile` sets NOVA_PROFILE_GPU=1 (frames wait for their GPU work,
+as check-hitch and bench-scenes run headless). `--fresh` drops the homes
+first (settings, state); a restart keeps them otherwise. The default size
+is the user's monitor, 4K at ×1.5, given as logical 2560x1440.
+
+NAME: letters, digits and '-', at most 24 (the Wayland socket path is
+limited to 108 bytes).
+"""
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "nova-sandbox")
+# The user's monitor (memory «GPU bench»: headless --size is logical).
+SIZE, SCALE = "2560x1440", "1.5"
+HOURS = 4.0
+# A cold nova-comp answers in ~0.3 s; a busy machine (13 builds at once)
+# took several seconds. A start fails early when the unit is gone.
+START_WAIT = 30.0
+STOP_WAIT = 10.0
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,23}$")
+# dbus-daemon makes its socket within milliseconds; a second or two on a
+# loaded machine. Past this the start fails and says so (no copy on the
+# user's bus by accident).
+BUS_WAIT = 10.0
+# One gdbus call to the copy's own bus (turning accessibility on starts
+# at-spi-bus-launcher there): answers at once; past this the copy runs
+# without it and the start says so.
+GDBUS_WAIT = 10
+# Who commits in a copy when the user's git names nobody: plainly the copy.
+SANDBOX_GIT = ("NovaOS sandbox", "sandbox@localhost")
+# The standard folders of a copy, as nova-paths' user_dirs::STANDARD names
+# them on disk.
+USER_DIRS = (("DESKTOP", "Desktop"), ("DOWNLOAD", "Downloads"), ("TEMPLATES", "Templates"), ("PUBLICSHARE", "Public"),
+             ("DOCUMENTS", "Documents"), ("MUSIC", "Music"), ("PICTURES", "Pictures"), ("VIDEOS", "Videos"))
+# What the sandbox must not inherit from the shell: the user's compositor.
+DROP = ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "NO_AT_BRIDGE", "WAYLAND_SOCKET", "AT_SPI_BUS_ADDRESS")
+# Passed into the unit from the caller (systemd-run starts with a bare environment).
+KEEP = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "DBUS_SESSION_BUS_ADDRESS", "RUST_LOG", "RUST_BACKTRACE", "NOVA_SOFTWARE_RENDER")
+
+
+def check_name(name):
+    if not NAME_RE.match(name or ""):
+        raise SystemExit("bad sandbox name %r: letters, digits and '-', at most 24" % name)
+    return name
+
+
+def unit(name, part=""):
+    """The user unit of a sandbox's compositor, or of its `bus` or `agents`."""
+    return "nova-sandbox-%s" % name + ("-" + part if part else "")
+
+
+def paths(name):
+    """Where a sandbox keeps its things."""
+    d = os.path.join(STATE, name)
+    home = os.path.join(d, "home")
+    return {
+        "dir": d,
+        "home": home,
+        "config": os.path.join(home, "config"),
+        "state": os.path.join(home, "state"),
+        "data": os.path.join(home, "data"),
+        "claude": os.path.join(home, "claude"),
+        "codex": os.path.join(home, "codex"),
+        "runtime": "/tmp/ns.%s" % name,
+        "bus": "/tmp/ns.%s/bus" % name,
+        "log": os.path.join(d, "nova-comp.log"),
+        "agents_log": os.path.join(d, "nova-agentd.log"),
+        "info": os.path.join(d, "sandbox.json"),
+    }
+
+
+def socket_name(name):
+    return "wayland-sb-%s" % name
+
+
+def sandbox_env(name, build, base=None, user_bus=False):
+    """The environment of the sandbox and of every program run in it: its
+    own session bus unless `user_bus`."""
+    p = paths(name)
+    env = dict(os.environ if base is None else base)
+    for var in DROP:
+        env.pop(var, None)
+    if not user_bus:
+        env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=%s" % p["bus"]
+    env.update(
+        XDG_RUNTIME_DIR=p["runtime"],
+        XDG_CONFIG_HOME=p["config"],
+        XDG_STATE_HOME=p["state"],
+        XDG_DATA_HOME=p["data"],
+        CLAUDE_CONFIG_DIR=p["claude"],
+        CODEX_HOME=p["codex"],
+        NOVA_WAYLAND_SOCKET=socket_name(name),
+        WAYLAND_DISPLAY=socket_name(name),
+        NOVA_SANDBOX=name,
+        # Its agents' home: `~` of a chat in the copy is the copy's (#704).
+        NOVA_SANDBOX_HOME=p["home"],
+        NOVA_SANDBOX_BUILD=build,
+        NOVA_COMP=os.path.join(build, "nova-comp"),
+        NOVA_CTL=os.path.join(build, "nova-ctl"),
+    )
+    return env
+
+
+# The CLIs' folders in the sandbox: what of the user's own is linked in —
+# the login only, so a subscription works and nothing else is shared.
+CLI_LOGINS = (("claude", ".claude", ".credentials.json"), ("codex", ".codex", "auth.json"))
+
+
+def cli_folders(p):
+    """Each CLI's folder of the sandbox, with the user's login linked in."""
+    home = os.path.expanduser("~")
+    for key, user, login in CLI_LOGINS:
+        os.makedirs(p[key], exist_ok=True)
+        target, link = os.path.join(home, user, login), os.path.join(p[key], login)
+        if os.path.exists(target) and not os.path.lexists(link):
+            os.symlink(target, link)
+
+
+def user_dirs(p):
+    """The copy's `user-dirs.dirs`: its standard folders in its own home,
+    written each start (nova-comp would otherwise add `$HOME/Pictures`, the
+    user's own, and screenshots would go there)."""
+    lines = ["# The standard folders of this sandbox copy, written by scripts/nova-sandbox.\n"]
+    for key, disk in USER_DIRS:
+        folder = os.path.join(p["home"], disk)
+        os.makedirs(folder, exist_ok=True)
+        lines.append('XDG_%s_DIR="%s"\n' % (key, folder))
+    with open(os.path.join(p["config"], "user-dirs.dirs"), "w") as f:
+        f.writelines(lines)
+
+
+def git_identity(p, read=None):
+    """The copy's `~/.gitconfig` (a caged agent's `~` is the copy's home):
+    the user's name and e-mail, else the copy's own (`SANDBOX_GIT`: a
+    user without a global identity, as on the build server), so an agent's first
+    commit there does not stop at «Author identity unknown». Written once;
+    the copy's own edits stay."""
+    path = os.path.join(p["home"], ".gitconfig")
+    if os.path.exists(path):
+        return
+    def user_value(key):
+        r = subprocess.run(["git", "config", "--global", key], capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    read = read or user_value
+    name, email = read("user.name") or SANDBOX_GIT[0], read("user.email") or SANDBOX_GIT[1]
+    with open(path, "w") as f:
+        f.write("[user]\n\tname = %s\n\temail = %s\n" % (name, email))
+    print("  git in the copy commits as %s <%s> (%s)" % (name, email, path))
+
+
+def systemd_run(name, part, setenv, argv, hours, log=None, about=""):
+    """Start one user unit of the sandbox; its error ends the start."""
+    cmd = ["systemd-run", "--user", "--quiet", "--collect", "--unit", unit(name, part),
+           "--description", "NovaOS sandbox %s%s%s" % (name, " " + part if part else "", " (%s)" % about if about else ""),
+           "-p", "RuntimeMaxSec=%ds" % int(hours * 3600)]
+    if log:
+        cmd += ["-p", "StandardOutput=truncate:%s" % log, "-p", "StandardError=inherit"]
+    # A sandbox yields to the user's desktop for CPU and IO.
+    cmd += ["-p", "Nice=5", "-p", "IOSchedulingClass=idle", *setenv, "--", *argv]
+    subprocess.run(["systemctl", "--user", "reset-failed", unit(name, part) + ".service"], capture_output=True)
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit("systemd-run %s failed: %s" % (unit(name, part), r.stderr.strip() or r.stdout.strip()))
+
+
+def start_bus(name, p, setenv, hours):
+    """The copy's own session bus at RUNTIME/bus; accessibility on, so its
+    at-spi-bus-launcher (with the copy's XDG_RUNTIME_DIR: never the user's
+    `/run/user/…/at-spi`, #679) puts the accessibility bus in RUNTIME/at-spi
+    before any agent's cage looks for it."""
+    daemon = shutil.which("dbus-daemon")
+    if not daemon:
+        raise SystemExit("dbus-daemon is missing: install dbus, or start with --user-bus")
+    systemd_run(name, "bus", setenv, [daemon, "--session", "--nofork", "--nopidfile", "--address=unix:path=%s" % p["bus"]], hours)
+    until = time.time() + BUS_WAIT
+    while not os.path.exists(p["bus"]):
+        if time.time() > until or not running(name, "bus"):
+            stop_unit(name)
+            raise SystemExit("the session bus of sandbox %s did not come up in %.0f s (journalctl --user -u %s)" % (name, BUS_WAIT, unit(name, "bus")))
+        time.sleep(0.05)
+    gdbus = shutil.which("gdbus")
+    if not gdbus:
+        print("gdbus is missing: accessibility stays off in sandbox %s (ui_tree will not see its windows)" % name)
+        return
+    env = {"DBUS_SESSION_BUS_ADDRESS": "unix:path=%s" % p["bus"], "XDG_RUNTIME_DIR": p["runtime"], "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    call = [gdbus, "call", "--session", "--timeout", str(GDBUS_WAIT), "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus"]
+    for argv in (call + ["--method", "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", "IsEnabled", "<true>"],
+                 call + ["--method", "org.a11y.Bus.GetAddress"]):
+        try:
+            r = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=GDBUS_WAIT + 5)
+        except subprocess.TimeoutExpired:
+            r = None
+        if r is None or r.returncode != 0:
+            why = "no answer in %d s" % GDBUS_WAIT if r is None else (r.stderr.strip() or r.stdout.strip())
+            print("accessibility of sandbox %s is off (%s): ui_tree will not see its windows" % (name, why))
+            return
+
+
+def start_agents(name, build, env, hours):
+    """The copy's own nova-agentd: chats opened in it run here, with its
+    homes and its runtime folder, never in the user's service."""
+    agentd = os.path.join(build, "nova-agentd")
+    if not os.access(agentd, os.X_OK):
+        print("no nova-agentd in %s: Помощник of sandbox %s has no service (cargo build --release -p nova-agentd)" % (build, name))
+        return False
+    env = dict(env)
+    # The agent CLIs install into ~/.local/bin, which the user manager's
+    # PATH lacks (as scripts/nova-agentd).
+    env["PATH"] = os.pathsep.join([os.path.expanduser("~/.local/bin"), build, env.get("PATH", "/usr/bin:/bin")])
+    if os.environ.get("CLAUDE_CODE_TMPDIR"):
+        env["CLAUDE_CODE_TMPDIR"] = os.environ["CLAUDE_CODE_TMPDIR"]
+    setenv = []
+    for k, v in sorted(env.items()):
+        setenv += ["--setenv", "%s=%s" % (k, v)]
+    systemd_run(name, "agents", setenv, [agentd], hours, log=paths(name)["agents_log"])
+    return True
+
+
+def read_info(name):
+    try:
+        with open(paths(name)["info"]) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def running(name, part=""):
+    r = subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit(name, part) + ".service"])
+    return r.returncode == 0
+
+
+def build_gone(info):
+    """The copy's build folder is gone (its worktree removed, #884): the
+    compositor may run on from the deleted file, but there is no nova-ctl
+    to reach it with and nothing to restart it from."""
+    build = (info or {}).get("build")
+    return bool(build) and not os.access(os.path.join(build, "nova-ctl"), os.X_OK)
+
+
+def gone_hint(name, build):
+    return "the build of sandbox %s is gone (%s): scripts/nova-sandbox stop %s, or restart %s --build DIR" % (name, build, name, name)
+
+
+def ctl(name, build, *args, timeout=5, user_bus=False):
+    try:
+        env = sandbox_env(name, build, user_bus=user_bus)
+        return subprocess.run([os.path.join(build, "nova-ctl"), *args], env=env, capture_output=True, text=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
+def answers(name, build, user_bus=False):
+    r = ctl(name, build, "version", user_bus=user_bus)
+    return r is not None and r.returncode == 0
+
+
+def start(args):
+    name = check_name(args.name)
+    build = os.path.abspath(args.build or os.path.join(TARGET, "release"))
+    comp = os.path.join(build, "nova-comp")
+    for binary in ("nova-comp", "nova-ctl"):
+        if not os.access(os.path.join(build, binary), os.X_OK):
+            raise SystemExit("%s/%s is not built: cargo build --release --workspace --bins" % (build, binary))
+    if running(name):
+        raise SystemExit("sandbox %s runs already (restart or stop it)" % name)
+    # What a crashed start may have left: its bus or service.
+    stop_unit(name)
+    p = paths(name)
+    if args.fresh and os.path.isdir(p["home"]):
+        shutil.rmtree(p["home"])
+    for d in ("config", "state", "data"):
+        os.makedirs(p[d], exist_ok=True)
+    cli_folders(p)
+    user_dirs(p)
+    git_identity(p)
+    os.makedirs(os.path.join(p["config"], "nova"), exist_ok=True)
+    settings = os.path.join(p["config"], "nova", "settings.json")
+    if not os.path.exists(settings):
+        with open(settings, "w") as f:
+            json.dump({"theme": "light", "dust": False}, f)
+    shutil.rmtree(p["runtime"], ignore_errors=True)
+    os.makedirs(p["runtime"], mode=0o700)
+    os.chmod(p["runtime"], 0o700)
+
+    # systemd-run starts with a bare environment: the sandbox's own
+    # variables and a few of the caller's, nothing of the user's desktop.
+    env = {k: os.environ[k] for k in KEEP if k in os.environ}
+    env.update(sandbox_env(name, build, base={}, user_bus=args.user_bus))
+    agents_env = dict(env)
+    env.pop("WAYLAND_DISPLAY")  # the compositor makes it, it does not join it
+    if args.gpu_profile:
+        env["NOVA_PROFILE_GPU"] = "1"
+    setenv = []
+    for k, v in sorted(env.items()):
+        setenv += ["--setenv", "%s=%s" % (k, v)]
+    if not args.user_bus:
+        start_bus(name, p, setenv, args.hours)
+    argv = [comp, "--backend", "headless", "--size", args.size, "--scale", str(args.scale)]
+    # The build's own terminal (scripts/nova-term of its worktree, with
+    # nova-keeper sessions and tabs), as on the monitor; without it the
+    # compositor starts plain foot.
+    term = os.path.normpath(os.path.join(build, "..", "..", "scripts", "nova-term"))
+    if os.access(term, os.X_OK):
+        argv += ["--terminal", term]
+    # «Мониторинг»'s widgets, as on the monitor (from the sandbox's own
+    # ~/.config/nova/monitor-widgets.json; none saved: the process ends at
+    # once), so a restart of the sandbox starts them again.
+    if not args.no_widgets:
+        argv += ["--widgets"]
+    systemd_run(name, "", setenv, argv, args.hours, log=p["log"], about=build)
+    info = {"name": name, "build": build, "size": args.size, "scale": str(args.scale), "gpu_profile": bool(args.gpu_profile),
+            "no_widgets": bool(args.no_widgets), "no_agents": bool(args.no_agents), "user_bus": bool(args.user_bus),
+            "hours": args.hours, "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "socket": socket_name(name), "runtime": p["runtime"]}
+    with open(p["info"], "w") as f:
+        json.dump(info, f, indent=1)
+    until = time.time() + START_WAIT
+    while time.time() < until:
+        if answers(name, build, args.user_bus):
+            gpu = renderer(p["log"])
+            print("sandbox %s is up: %s at %s ×%s, %s" % (name, build, args.size, args.scale, gpu))
+            print("  bus: %s" % ("the caller's (--user-bus)" if args.user_bus else p["bus"]))
+            if not args.no_agents and start_agents(name, build, agents_env, args.hours):
+                print("  Помощник's service: %s (log %s)" % (unit(name, "agents"), p["agents_log"]))
+            print("  scripts/nova-sandbox run %s -- nova-ctl windows" % name)
+            print("  log: %s" % p["log"])
+            return 0
+        if not running(name):
+            break
+        time.sleep(0.1)
+    tail = log_tail(p["log"], 20)
+    stop_unit(name)
+    raise SystemExit("sandbox %s did not start; its log:\n%s" % (name, tail))
+
+
+def renderer(log):
+    """What the sandbox draws on, from its log: the render node, or llvmpipe."""
+    try:
+        with open(log, errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return "renderer unknown"
+    text = ANSI_RE.sub("", text)  # tracing colours its fields: node\x1b[0m\x1b[2m=\x1b[0m/dev/…
+    m = re.search(r"headless GPU renderer ready.*?node=(\S+)", text)
+    if m:
+        return "GPU " + m.group(1)
+    if "headless software renderer ready" in text:
+        return "software (llvmpipe): GPU numbers mean nothing here"
+    return "renderer unknown"
+
+
+def log_tail(path, n):
+    try:
+        with open(path, errors="replace") as f:
+            return "".join(f.readlines()[-n:])
+    except OSError:
+        return "(no log)"
+
+
+def stop_unit(name):
+    """Its service first (its sessions are saved), the compositor, then the bus."""
+    for part in ("agents", "", "bus"):
+        subprocess.run(["systemctl", "--user", "stop", unit(name, part) + ".service"], capture_output=True, timeout=STOP_WAIT + 20)
+    shutil.rmtree(paths(name)["runtime"], ignore_errors=True)
+
+
+def stop(args):
+    names = known() if args.all else [check_name(args.name)] if args.name else None
+    if names is None:
+        raise SystemExit("stop NAME, or stop --all")
+    for name in names:
+        was = running(name)
+        stop_unit(name)
+        print("sandbox %s %s" % (name, "stopped" if was else "was not running"))
+    return 0
+
+
+def restart(args):
+    name = check_name(args.name)
+    info = read_info(name) or {}
+    args.build = args.build or info.get("build")
+    if not args.size_given:
+        args.size = info.get("size", SIZE)
+    if not args.scale_given:
+        args.scale = info.get("scale", SCALE)
+    args.gpu_profile = args.gpu_profile or info.get("gpu_profile", False)
+    args.no_widgets = args.no_widgets or info.get("no_widgets", False)
+    args.no_agents = args.no_agents or info.get("no_agents", False)
+    args.user_bus = args.user_bus or info.get("user_bus", False)
+    # Refused before the copy is stopped: a restart from a gone build would
+    # only end it.
+    if build_gone({"build": args.build}):
+        raise SystemExit(gone_hint(name, args.build))
+    if running(name):
+        stop_unit(name)
+    return start(args)
+
+
+def known():
+    try:
+        return sorted(n for n in os.listdir(STATE) if NAME_RE.match(n) and os.path.isdir(os.path.join(STATE, n)))
+    except OSError:
+        return []
+
+
+def status(args):
+    names = [check_name(args.name)] if args.name else known()
+    if not names:
+        print("no sandboxes")
+        return 0
+    gone = []
+    for name in names:
+        info = read_info(name) or {}
+        up = running(name)
+        state = state_of(info, up, lambda: answers(name, info["build"], info.get("user_bus", False)), lambda: running(name, "agents"))
+        if up and build_gone(info):
+            gone.append((name, info["build"]))
+        print("%-24s %-22s %s %s×%s %s" % (name, state, info.get("build", "?"), info.get("size", "?"), info.get("scale", "?"), info.get("started", "")))
+    for name, build in gone:
+        print("  %s" % gone_hint(name, build))
+    return 0
+
+
+def state_of(info, up, answering, agents_up):
+    """One copy's line in `status`: `answering` and `agents_up` ask the copy
+    only when it runs, and never through a build that is gone."""
+    if not up:
+        return "stopped"
+    if build_gone(info):
+        state = "running, build gone"
+    elif info.get("build") and not answering():
+        state = "running, not answering"
+    else:
+        state = "running"
+    if not info.get("no_agents") and not agents_up():
+        state += ", no Помощник service"
+    return state
+
+
+def need_running(name):
+    info = read_info(name)
+    if not info or not running(name):
+        raise SystemExit("sandbox %s is not running: scripts/nova-sandbox start %s" % (name, name))
+    if build_gone(info):
+        raise SystemExit(gone_hint(name, info["build"]))
+    return info
+
+
+def env_cmd(args):
+    name = check_name(args.name)
+    info = need_running(name)
+    env = sandbox_env(name, info["build"], base={}, user_bus=info.get("user_bus", False))
+    for var in DROP:
+        print("unset %s" % var)
+    for k, v in sorted(env.items()):
+        print("export %s=%s" % (k, shlex.quote(v)))
+    return 0
+
+
+def run(args):
+    name = check_name(args.name)
+    info = need_running(name)
+    cmd = list(args.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        raise SystemExit("run NAME -- COMMAND...")
+    env = sandbox_env(name, info["build"], user_bus=info.get("user_bus", False))
+    # The build's own binaries first: `nova-ctl` is the sandbox's.
+    env["PATH"] = info["build"] + os.pathsep + env.get("PATH", "")
+    p = subprocess.Popen(cmd, env=env)
+    try:
+        return p.wait()
+    except KeyboardInterrupt:
+        p.send_signal(signal.SIGINT)
+        return p.wait()
+
+
+def log(args):
+    name = check_name(args.name)
+    sys.stdout.write(log_tail(paths(name)["log"], args.n))
+    return 0
+
+
+def agents(args):
+    """The copy's Помощник service: `restart` (a new nova-agentd build, or
+    what a check needs: sessions go on where they were), `stop`, `log`."""
+    name = check_name(args.name)
+    p = paths(name)
+    if args.action == "log":
+        sys.stdout.write(log_tail(p["agents_log"], args.n))
+        return 0
+    info = need_running(name)
+    subprocess.run(["systemctl", "--user", "stop", unit(name, "agents") + ".service"], capture_output=True, timeout=STOP_WAIT + 20)
+    if args.action == "stop":
+        print("Помощник's service of sandbox %s stopped" % name)
+        return 0
+    base = {k: os.environ[k] for k in KEEP if k in os.environ}
+    env = sandbox_env(name, info["build"], base=base, user_bus=info.get("user_bus", False))
+    if not start_agents(name, info["build"], env, info.get("hours", HOURS)):
+        return 1
+    print("Помощник's service of sandbox %s restarted (log %s)" % (name, p["agents_log"]))
+    return 0
+
+
+def parser():
+    ap = argparse.ArgumentParser(prog="nova-sandbox", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for cmd in ("start", "restart"):
+        s = sub.add_parser(cmd)
+        s.add_argument("name")
+        s.add_argument("--build", help="a folder with nova-comp and nova-ctl (a worktree's target/release)")
+        s.add_argument("--size", default=None)
+        s.add_argument("--scale", default=None)
+        s.add_argument("--gpu-profile", action="store_true")
+        s.add_argument("--no-widgets", action="store_true", help="without «Мониторинг»'s desktop widgets")
+        s.add_argument("--fresh", action="store_true")
+        s.add_argument("--hours", type=float, default=HOURS)
+        s.add_argument("--no-agents", action="store_true", help="no nova-agentd of its own")
+        s.add_argument("--user-bus", action="store_true", help="the caller's session bus instead of its own (the user's keyring)")
+    s = sub.add_parser("stop")
+    s.add_argument("name", nargs="?")
+    s.add_argument("--all", action="store_true")
+    for cmd in ("status", "list"):
+        sub.add_parser(cmd).add_argument("name", nargs="?")
+    sub.add_parser("env").add_argument("name")
+    s = sub.add_parser("run")
+    s.add_argument("name")
+    s.add_argument("command", nargs=argparse.REMAINDER)
+    s = sub.add_parser("log")
+    s.add_argument("name")
+    s.add_argument("-n", type=int, default=40)
+    s = sub.add_parser("agents")
+    s.add_argument("name")
+    s.add_argument("action", choices=("restart", "stop", "log"))
+    s.add_argument("-n", type=int, default=40)
+    return ap
+
+
+def main(argv):
+    args = parser().parse_args(argv)
+    if args.cmd in ("start", "restart"):
+        args.size_given, args.scale_given = args.size is not None, args.scale is not None
+        args.size = args.size or SIZE
+        args.scale = args.scale or SCALE
+        return start(args) if args.cmd == "start" else restart(args)
+    return {"stop": stop, "status": status, "list": status, "env": env_cmd, "run": run, "log": log, "agents": agents}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

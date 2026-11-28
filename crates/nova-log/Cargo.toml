@@ -1,0 +1,12 @@
+[package]
+name = "nova-log"
+description = "Where a NovaOS program's log goes: stderr, filtered by the program's variable or its default"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

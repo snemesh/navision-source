@@ -1,0 +1,19 @@
+[package]
+name = "nova-frame-protocol"
+description = "nova-frame-v1: a NovaOS app's body runs under the compositor's title strip, the way Finder's toolbar is its title bar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+client = ["dep:wayland-client"]
+server = ["dep:wayland-server"]
+
+[dependencies]
+wayland-backend = "0.3"
+wayland-scanner = "0.31"
+wayland-client = { version = "0.31", optional = true }
+wayland-server = { version = "0.31", optional = true }
+
+[lints]
+workspace = true

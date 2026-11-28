@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that ⇧⊞4 leaves what the pointer was over as it was, as macOS's
+⇧⌘4 does, against a headless NovaOS of its own: a window under the pointer
+hears neither a leave nor motion while the picker is open and gets the
+pointer back once it closes; a magnified dock stays magnified however the
+crosshair moves, and shrinks back after; a program's open menu (an xdg popup
+holding the pointer) stays open under the picker and is in the picture.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example pointer_client
+    scripts/check-shot-hover [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/). Needs a GPU render
+node.
+"""
+
+import glob
+import os
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, Checks, Desk, Png, need, wait_for  # noqa: E402
+
+CLIENT = os.path.join(RELEASE, "examples", "pointer_client")
+ESC = 1
+# Long enough for a motion the window should not hear to have come.
+QUIET = 0.4
+
+
+def heard(path):
+    with open(path) as f:
+        return [line.split()[0] for line in f if line.strip()]
+
+
+def dock_tops(d):
+    hits = d.ctl_json("hits") or []
+    return sorted(h["w"] for h in hits if h.get("role") == "button" and h["y"] > 800 and h["w"] == h["h"])
+
+
+def red(rgba):
+    r, g, b = rgba[:3]
+    return r > 180 and g < 80 and b < 80
+
+
+def shots(folder):
+    return sorted(glob.glob(os.path.join(folder, "*.png")), key=os.path.getmtime)
+
+
+def esc(d):
+    d.ctl("keyboard", "+%d" % ESC, "-%d" % ESC)
+    d.settle()
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-shot-hover-")
+    os.makedirs(out, exist_ok=True)
+    need(CLIENT, "pointer_client")
+    c = Checks()
+    folder = os.path.join(out, "shots")
+    os.makedirs(folder, exist_ok=True)
+    settings = {"theme": "light", "dust": False, "magnify": {"on": True, "size": 1.0},
+                "screenshots": {"folder": folder, "thumbnail": False, "editor": False}}
+    log = os.path.join(out, "client.txt")
+    with Desk("shothover", out, size=(1600, 1000), settings=settings) as d:
+        d.spawn([CLIENT, "--size", "700x500"], log="client.txt")
+        w = d.wait_window(lambda w: w.get("app_id") == "nova-pointer-client", alive=d.alive)
+        if not w:
+            raise SystemExit("the client showed no window")
+        d.ctl("move", w["id"], 200, 100)
+        d.settle()
+        d.ctl("pointer", 500, 300)
+        c.check(wait_for(lambda: "enter" in heard(log)), "the window has the pointer")
+        seen = len(heard(log))
+        d.ctl("shot", "area")
+        d.settle()
+        d.ctl("pointer", 1400, 700)
+        d.ctl("pointer", 450, 250)
+        time.sleep(QUIET)
+        new = heard(log)[seen:]
+        c.check("leave" not in new, "the picker open, the window keeps the pointer: %s" % new)
+        c.check("motion" not in new, "and hears nothing of the crosshair: %s" % new)
+        esc(d)
+        new = heard(log)[seen:]
+        c.check(wait_for(lambda: "enter" in heard(log)[seen:]), "closed, it enters again and sets its cursor: %s" % new)
+
+        # A picked capture: the hold ends with it, nothing stays frozen.
+        seen = len(heard(log))
+        d.ctl("shot", "area")
+        d.settle()
+        d.ctl("pointer", 300, 200, "--press")
+        d.ctl("pointer", 600, 400)
+        d.ctl("pointer", 600, 400, "--release")
+        c.check(wait_for(lambda: "enter" in heard(log)[seen:]), "picked and taken, the window gets the pointer back: %s" % heard(log)[seen:])
+        c.check(wait_for(lambda: "motion" in heard(log)[-1:] or d.ctl("pointer", 610, 410).returncode == 0 and "motion" in heard(log)[seen:]), "and hears it move")
+
+        d.ctl("pointer", 1400, 200)
+        d.settle()
+        rest = dock_tops(d)
+        c.check(len(rest) >= 2, "the dock is in the hit map: %d" % len(rest))
+        y = 1000 - 12 - 36
+        d.ctl("pointer", 800, y)
+        d.settle()
+        grown = dock_tops(d)
+        c.check(grown != rest, "over the dock it magnifies")
+        d.ctl("shot", "area")
+        d.settle()
+        d.ctl("pointer", 1400, 200)
+        d.settle()
+        c.check(dock_tops(d) == grown, "the picker open and the crosshair gone, the dock stays magnified")
+        esc(d)
+        c.check(wait_for(lambda: dock_tops(d) == rest), "closed, it shrinks back")
+
+        # A program's menu holds the pointer (an xdg popup's grab), as
+        # Chrome's or a GTK one does: ⇧⊞4 takes it as it is seen, open.
+        menu_log = os.path.join(out, "menu-client.txt")
+        d.spawn([CLIENT, "--size", "600x400", "--app-id", "nova-menu-client", "--menu"], log="menu-client.txt")
+        m = d.wait_window(lambda w: w.get("app_id") == "nova-menu-client", alive=d.alive)
+        c.check(m is not None, "the menu client showed its window")
+        if m:
+            d.ctl("move", m["id"], 300, 150)
+            d.settle()
+            d.ctl("pointer", 400, 250)
+            d.ctl("pointer", 400, 250, "--press")
+            d.ctl("pointer", 400, 250, "--release")
+            c.check(wait_for(lambda: "menu" in heard(menu_log)), "a press opens its menu: %s" % heard(menu_log)[-3:])
+            d.settle()
+            before = len(shots(folder))
+            seen = len(heard(menu_log))
+            d.ctl("shot", "area")
+            d.settle()
+            time.sleep(QUIET)
+            c.check(heard(menu_log).count("menu") == 1, "the picker open, the menu stays open: %s" % heard(menu_log)[-3:])
+            # Its grab gone, the keyboard would go back to the window, and
+            # Chrome and GTK close their menus on that.
+            c.check("focus" not in heard(menu_log)[seen:], "and keeps the keyboard: %s" % heard(menu_log)[seen:])
+            # Out from its top left, past the menu (200×120 at the pointer).
+            d.ctl("pointer", 380, 230, "--press")
+            d.ctl("pointer", 640, 400)
+            d.ctl("pointer", 640, 400, "--release")
+            c.check(wait_for(lambda: len(shots(folder)) > before), "the area is taken into a file")
+            new = shots(folder)[before:]
+            if new:
+                png = Png(new[-1])
+                c.check(red(png.rgba(png.w // 2, png.h // 2)), "and the menu is in it: %s" % (png.rgba(png.w // 2, png.h // 2),))
+            c.check(heard(menu_log).count("menu") == 1, "taken, the menu is still open: %s" % heard(menu_log)[-3:])
+            d.ctl("pointer", 1400, 900, "--press")
+            d.ctl("pointer", 1400, 900, "--release")
+            c.check(wait_for(lambda: "done" in [l for l in open(menu_log).read().split()]), "a press elsewhere closes it, as always")
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

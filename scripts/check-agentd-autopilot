@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check a dispatcher's «Автопилот» against a real service
+(`crates/nova-agentd/src/hub/autopilot.rs`, `docs/system-brain/autopilot.md`):
+a nova-agentd of this checkout on a socket and state of its own (never the
+user's), a dispatcher on `scripts/fake-acp-agent` that calls its real tools
+(`nova-dispatch`, started as its child), and a task of it that asks leave
+for a command. Through the service's sockets and the dispatcher's tools:
+
+- off (as made): the dispatcher's door and a task's door refuse the switch
+  and a task's mode, the dispatcher's door refuses the task's card whatever the
+  user said to the dispatcher, and the dispatcher has no `task_mode` tool;
+- the user turns it on by their own door: the list says so, its journal says
+  who turned it, and it hears at once of the card that already waits;
+- on: its agent starts again with the tools of its mode; `answer_task`
+  allows the card with nobody asked, and the decision is written in the
+  dispatcher's journal and in the task's; `task_mode` sets the task's mode,
+  never freer than the dispatcher's own; the switch itself, the
+  dispatcher's own mode and erasing stay refused;
+- over a restart of the service the autopilot is still on;
+- the user turns it off: the door is as it was, and the journal says so.
+
+    cargo build -p nova-agentd -p nova-mcp
+    scripts/check-agentd-autopilot [--bin DIR] [OUT_DIR]
+
+DIR: where the binaries are (the newer of target/debug and target/release).
+Needs python3 only: no GPU, no display, no subscription. Exit 0 passed, 1 failed.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from check_agent_env import agent_env  # noqa: E402
+import headless_wait  # noqa: E402
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_script(name):
+    """A script without the .py suffix as a module (its helpers, not its main)."""
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(SCRIPTS, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+# The service's link, a journal followed and the step's limit: those of check-brain-acp.
+acp = load_script("check-brain-acp")
+Fail, Link, Watch, kind, STEP, FAKE = acp.Fail, acp.Link, acp.Watch, acp.kind, acp.STEP, acp.FAKE
+
+
+class Follow(Watch):
+    """A session's journal from now on: attached after every entry it
+    holds, so only what comes next is read."""
+
+    def __init__(self, path, sid):
+        self.link = Link(path)
+        self.sid, self.seen, self.backlog = sid, [], []
+        msg = self.link.ask({"op": "attach", "id": sid, "after": 1 << 40})
+        while msg.get("kind") != "attached":
+            msg = self.link.next()
+
+
+def item_of(path, sid, what, test):
+    """The first item of session `sid`'s journal, read from its start, that
+    passes `test`: waited for as the service writes it, at most a step."""
+    link = Link(path)
+    link.f.write(json.dumps({"op": "attach", "id": sid, "after": 0}) + "\n")
+    link.f.flush()
+    # The link gives up after a step of the service's silence; an entry that comes is read.
+    try:
+        while True:
+            msg = link.next()
+            if msg.get("kind") == "entry" and test(msg["entry"]["item"]):
+                return msg["entry"]["item"]
+    except Fail as e:
+        raise Fail("%s: not in session %d's journal (%s)" % (what, sid, e))
+
+
+def note(test):
+    """A journal item that is an autopilot's note passing `test`."""
+    return lambda item: item.get("type") == "autopilot" and test(item["note"])
+
+
+def main():
+    args = sys.argv[1:]
+    checks, failed = [], []
+
+    def check(name, ok, detail=""):
+        checks.append((name, ok, detail))
+        print(("ok    " if ok else "FAIL  ") + name + ("" if ok else ": " + str(detail)), flush=True)
+        if not ok:
+            failed.append(name)
+
+    try:
+        bin_dir = acp.bins(args)
+    except Fail as e:
+        print(e)
+        return 1
+    if not os.path.exists(os.path.join(bin_dir, "nova-dispatch")):
+        print("build first: cargo build -p nova-agentd -p nova-mcp (no nova-dispatch in %s)" % bin_dir)
+        return 1
+    out = args[0] if args else tempfile.mkdtemp(prefix="check-agentd-autopilot-")
+    os.makedirs(out, exist_ok=True)
+    # A short private folder: a socket path has 108 bytes at most.
+    run = tempfile.mkdtemp(prefix="nap-", dir="/tmp")
+    os.chmod(run, 0o700)
+    home = tempfile.mkdtemp(prefix="check-agentd-autopilot-home-")
+    config, state, work = (os.path.join(home, d) for d in ("config", "state", "work"))
+    for d in (os.path.join(config, "nova"), state, work):
+        os.makedirs(d)
+    # The fake agent writes its log in a folder of the check's home: in the
+    # cage (nova_cage) the home's own files are read-only (#845), and so is
+    # /tmp when the home lies in it.
+    os.makedirs(os.path.join(home, "log"))
+    log = os.path.join(home, "log", "fake-acp.log")
+    open(log, "w").close()
+    agents = {"github": "off", "agents": [
+        {"id": "fake-acp", "label": "Fake ACP", "command": shutil.which("python3"), "args": [FAKE], "env": {"FAKE_ACP_LOG": log},
+         "modes": {"auto": "yolo"}},
+    ]}
+    with open(os.path.join(config, "nova", "agents.json"), "w") as f:
+        json.dump(agents, f)
+    env = dict(os.environ, NOVA_SANDBOX=acp.CAGED, HOME=home, XDG_CONFIG_HOME=config, XDG_STATE_HOME=state, NOVA_AGENT_SOCKET=os.path.join(run, "agent.sock"))
+    sock = env["NOVA_AGENT_SOCKET"]
+    door = os.path.join(run, "dispatch", "agent.sock")
+    task_door = os.path.join(run, "tasks", "agent.sock")
+    agents_dir = os.path.join(state, "agents")
+    service_log = open(os.path.join(out, "agentd.log"), "w")
+    service = None
+
+    def start():
+        # The socket of the service before it may still be there: waiting for the path would connect to a dead one.
+        if os.path.exists(sock):
+            os.unlink(sock)
+        s = subprocess.Popen([os.path.join(bin_dir, "nova-agentd"), "--socket", sock, "--state", agents_dir],
+                             env=agent_env(env, home), stdout=service_log, stderr=subprocess.STDOUT)
+        try:
+            headless_wait.until(lambda: os.path.exists(sock), "nova-agentd's socket", waiting_on=(s,))
+        except headless_wait.Stuck as e:
+            raise Fail("nova-agentd did not start (%s): see %s/agentd.log" % (e, out))
+        return s
+
+    def stop(s):
+        s.send_signal(signal.SIGTERM)
+        try:
+            s.wait(STEP)
+        except subprocess.TimeoutExpired:
+            s.kill()
+            s.wait()
+
+    try:
+        service = start()
+        link = Link(sock)
+        # In «Спрашивать»: its tasks ask leave for a command, as a person's would.
+        d = link.ask({"op": "dispatcher", "provider": "fake-acp", "autonomy": "ask"})["id"]
+
+        def info(sid):
+            return next(s for s in Link(sock).ask({"op": "list"})["sessions"] if s["id"] == sid)
+
+        def tool(name, args=None):
+            """The dispatcher calls its tool `name`: what the tool said."""
+            watch = Follow(sock, d)
+            link.ask({"op": "say", "id": d, "text": "tool dispatch %s %s" % (name, json.dumps(args or {}, ensure_ascii=False))})
+            watch.until("%s by the dispatcher" % name, kind("turn_finished"))
+            return watch.text()
+
+        def refused(reply):
+            return reply.get("kind") == "error" and "dispatcher's door" in reply.get("message", "")
+
+        said = tool("start_task", {"task": "run make test", "cwd": work})
+        found = re.search(r"Started task (\d+)", said)
+        check("the dispatcher starts a task", found is not None, said)
+        task = int(found.group(1)) if found else -1
+        card = Watch(sock, task).until("the task's card", kind("approval"))
+        check("the task asks leave for its command", "make test" in json.dumps(card), card)
+
+        # Off, as made.
+        check("made off", not info(d).get("autopilot"), info(d))
+        check("off: the dispatcher's door refuses the switch", refused(Link(door).ask({"op": "autopilot", "id": d, "on": True})))
+        by_task = Link(task_door).ask({"op": "autopilot", "id": d, "on": True})
+        check("off: a task's door refuses the switch", by_task.get("kind") == "error", by_task)
+        # Off, the card is the user's alone (#1782, `hub/users_answer`): a word to the dispatcher answers nothing.
+        event = (card.get("item") or card).get("event", {})
+        answer = {"op": "answer", "id": task, "approval": event.get("data", {}).get("id", ""), "decision": "allow"}
+        link.ask({"op": "say", "id": d, "text": "проверь заодно, как выбираются модели"})
+        unasked = Link(door).ask(answer)
+        check("off: a word of the user's to the dispatcher does not let it answer the card",
+              refused(unasked) and "Автопилот" in unasked.get("message", ""), unasked)
+        mode = {"op": "configure", "id": task, "model": None, "autonomy": "plan"}
+        check("off: a task's mode is the user's", refused(Link(door).ask(mode)))
+        said = tool("task_mode", {"id": task, "mode": "plan"})
+        check("off: the dispatcher has no task_mode tool", said.startswith("tool error"), said)
+        check("…and is still off", not info(d).get("autopilot"))
+
+        # The user turns it on. The dispatcher was told of the card when it came; told again now.
+        heard = Follow(sock, d)
+        check("the user turns it on", link.ask({"op": "autopilot", "id": d, "on": True}).get("kind") == "ok")
+        now = info(d)
+        check("…the list says so", now.get("autopilot") is True, now)
+        item_of(sock, d, "the note that the user turned it on", note(lambda n: n == {"note": "turned", "on": True}))
+        check("…its journal says who turned it", True)
+        told = item_of(sock, d, "the updates after the switch", lambda i: i.get("type") == "user" and i.get("source") and "Автопилот" in i.get("text", ""))
+        check("…and it hears at once of the card that waits", ("%d" % task) in told["text"], told)
+        heard.until("the dispatcher's turn over the updates", kind("turn_finished"))
+
+        # On: its own decisions, written down.
+        check("on: the switch is still not its own", refused(Link(door).ask({"op": "autopilot", "id": d, "on": False})))
+        done = Follow(sock, task)
+        said = tool("answer_task", {"id": task, "decision": "allow"})
+        check("on: answer_task allows the card with nobody asked", "allowed" in said and not said.startswith("tool error"), said)
+        done.until("the task's turn after the answer", kind("turn_finished"))
+        check("…and the task ran its command", "ran: make test" in done.text(), done.text())
+        allowed = lambda n: n.get("note") == "did" and n.get("session") == task and n.get("act", {}).get("kind") == "permission"
+        mine = item_of(sock, d, "the decision in the dispatcher's journal", note(allowed))["note"]
+        its = item_of(sock, task, "the decision in the task's journal", note(allowed))["note"]
+        check("…the decision is written in both journals", mine == its and mine["dispatcher"] == d and mine["act"].get("decision") == "allow", (mine, its))
+        check("…with what it was about", "make test" in mine.get("about", ""), mine)
+        said = tool("task_mode", {"id": task, "mode": "plan"})
+        check("on: task_mode sets the task's mode", "mode plan" in said and info(task)["autonomy"] == "plan", (said, info(task)))
+        item_of(sock, task, "the mode in the task's journal", note(lambda n: n.get("act") == {"kind": "mode", "mode": "plan"}))
+        said = tool("task_mode", {"id": task, "mode": "auto"})
+        check("…never freer than the dispatcher's own", said.startswith("tool error") and info(task)["autonomy"] == "plan", said)
+        check("on: its own mode stays the user's", refused(Link(door).ask({"op": "configure", "id": d, "model": None, "autonomy": "auto"})))
+        check("on: erasing stays the user's", refused(Link(door).ask({"op": "delete", "id": task})))
+
+        # Kept over a restart of the service.
+        stop(service)
+        service = start()
+        link = Link(sock)
+        check("still on after the service's restart", info(d).get("autopilot") is True, info(d))
+
+        # Off again.
+        check("the user turns it off", link.ask({"op": "autopilot", "id": d, "on": False}).get("kind") == "ok")
+        check("…the list says so", not info(d).get("autopilot"), info(d))
+        check("off again: a task's mode is the user's", refused(Link(door).ask({"op": "configure", "id": task, "model": None, "autonomy": "ask"})))
+        item_of(sock, d, "the note that the user turned it off", note(lambda n: n == {"note": "turned", "on": False}))
+        check("…and the journal says who turned it off", True)
+    except (Fail, StopIteration, KeyError, subprocess.TimeoutExpired, OSError, ValueError) as e:
+        check("ran to the end", False, repr(e))
+    finally:
+        if service:
+            stop(service)
+        shutil.rmtree(run, ignore_errors=True)
+        if os.path.exists(log):
+            shutil.copy(log, os.path.join(out, "fake-acp.log"))
+        shutil.rmtree(home, ignore_errors=True)
+    with open(os.path.join(out, "report.md"), "w") as f:
+        f.write("# check-agentd-autopilot\n\n" + "\n".join("- %s %s%s" % ("✓" if ok else "✗", n, "" if ok else ": " + str(d)) for n, ok, d in checks) + "\n")
+    print("%d checks, %d failed; %s/report.md" % (len(checks), len(failed), out))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

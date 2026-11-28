@@ -1,0 +1,93 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Install or update NovaOS on this Ubuntu 26.04 machine with one command
+# (docs/INSTALL.md). It downloads the newest release CI built from main (the
+# GitHub Release `latest-main`, scripts/pack-release), checks its sum and
+# runs its scripts/install-system as root, which sets up everything else.
+# Published beside the release as install.sh:
+#
+#   gh release download latest-main -R snemesh/navision -p install.sh -O - | sh
+#   curl -fsSL https://github.com/snemesh/navision/releases/download/latest-main/install.sh | sh   (public repository)
+#   sh get-novaos [--file ARCHIVE] [install-system options…]
+#
+# A private repository needs a sign-in: `gh auth login` once, or a token
+# with read access in GITHUB_TOKEN. --file installs an archive already at
+# hand (copied from another machine) without downloading anything. Options
+# it does not know go to install-system: --login, --no-extras, --user…
+set -eu
+
+REPO=${NOVA_REPO:-snemesh/navision}
+# Use anonymous release downloads by default.
+PUBLIC=${NOVA_PUBLIC:-1}
+TAG=${NOVA_TAG:-latest-main}
+ASSET="novaos-$(uname -m).tar.gz"
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'NovaOS: %s\n' "$*" >&2; exit 1; }
+
+file=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --file) [ $# -ge 2 ] || die "--file: какой архив?"; file=$2; shift 2 ;;
+        *) break ;;
+    esac
+done
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# One asset of the release into $tmp: gh when it is signed in, else the API
+# with GITHUB_TOKEN, else the public download link.
+fetch() {
+    if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+        gh release download "$TAG" -R "$REPO" -p "$1" -D "$tmp" --clobber
+        return
+    fi
+    token=${GITHUB_TOKEN:-${GH_TOKEN:-}}
+    if [ -n "$token" ]; then
+        id=$(curl -fsSL -H "Authorization: Bearer $token" "https://api.github.com/repos/$REPO/releases/tags/$TAG" \
+            | python3 -c 'import json, sys; print(next(a["id"] for a in json.load(sys.stdin)["assets"] if a["name"] == sys.argv[1]))' "$1") \
+            || return 1
+        curl -fSL --progress-bar -H "Authorization: Bearer $token" -H "Accept: application/octet-stream" \
+            -o "$tmp/$1" "https://api.github.com/repos/$REPO/releases/assets/$id"
+        return
+    fi
+    curl -fSL --progress-bar -o "$tmp/$1" "https://github.com/$REPO/releases/download/$TAG/$1"
+}
+
+if [ -n "$file" ]; then
+    [ -f "$file" ] || die "нет файла $file"
+    cp "$file" "$tmp/$ASSET"
+    if [ -f "$file.sha256" ]; then cp "$file.sha256" "$tmp/$ASSET.sha256"; fi
+else
+    command -v curl >/dev/null 2>&1 || die "нужен curl: sudo apt install curl"
+    say "Скачиваю NovaOS ($REPO, $TAG)…"
+    if ! fetch "$ASSET.sha256" || ! fetch "$ASSET"; then
+        [ "$PUBLIC" = 0 ] || die "не скачалось ($REPO, $TAG): проверьте сеть и повторите. Без сети здесь: скачайте $ASSET и install.sh
+  на другой машине (https://github.com/$REPO/releases/tag/$TAG) и запустите sh install.sh --file $ASSET"
+        die "не скачалось. Репозиторий закрытый? Войдите: gh auth login (или GITHUB_TOKEN=…), либо соберите из исходников:
+  git clone https://github.com/$REPO && sudo NovaOS/scripts/install-system --build"
+    fi
+fi
+if [ -f "$tmp/$ASSET.sha256" ]; then
+    (cd "$tmp" && sha256sum --quiet -c "$ASSET.sha256") || die "архив повреждён: сумма не сходится"
+else
+    say "Суммы нет рядом с архивом: проверяю только его содержимое."
+fi
+
+# Root unpacks the installer into a folder of its own, from a copy of its
+# own: nothing the user's programs can change runs as root.
+run=sudo
+[ "$(id -u)" -ne 0 ] || run=
+# shellcheck disable=SC2016 # expanded by the root shell
+$run sh -c '
+    set -eu
+    d=$(mktemp -d)
+    trap "rm -rf \"\$d\"" EXIT
+    cp "$1" "$d/release.tar.gz"
+    shift
+    tar -C "$d" --no-same-owner -xzf "$d/release.tar.gz" --wildcards "novaos-*/scripts/*" "novaos-*/packages"
+    set -- "$d"/novaos-*/scripts/install-system --archive "$d/release.tar.gz" "$@"
+    "$@"
+' sh "$tmp/$ASSET" "$@"

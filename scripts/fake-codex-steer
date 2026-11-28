@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""A stand-in for `codex app-server` (0.164) that does what the real one
+does to a message put into its running turn (`turn/steer`), as recorded on
+2026-11-15 (#1684): the agent message it was streaming is given up — no
+`item/completed` ever comes for it — and the answer starts over as another
+message once the steered one is in. `scripts/check-codex-dropped` runs a
+nova-agentd on it.
+
+Each turn streams FRAGMENT and waits; a steer makes it start over with
+ANSWER and complete. `codex login status` says it is signed in.
+"""
+
+import json
+import sys
+
+FRAGMENT = "Проверю, почему в рев"
+ANSWER = "Это разные задачи с одинаковым началом названия."
+
+
+def out(msg):
+    sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main():
+    if sys.argv[1:3] == ["login", "status"]:
+        print("Logged in using ChatGPT")
+        return 0
+    if sys.argv[1:2] != ["app-server"]:
+        return 0
+    turns, running = 0, None
+    for line in sys.stdin:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        mid, method, p = msg.get("id"), msg.get("method"), msg.get("params") or {}
+        ok = lambda result: out({"jsonrpc": "2.0", "id": mid, "result": result})  # noqa: E731
+        if method in ("thread/start", "thread/resume"):
+            ok({"thread": {"id": p.get("threadId") or "th-fake"}, "model": "m", "cwd": p.get("cwd")})
+        elif method == "turn/start":
+            turns += 1
+            running = (p.get("threadId"), "t%d" % turns)
+            thread, turn = running
+            ok({"turn": {"id": turn}})
+            out({"method": "turn/started", "params": {"threadId": thread, "turn": {"id": turn}}})
+            item = {"type": "agentMessage", "id": "m%da" % turns, "text": "", "phase": "commentary"}
+            out({"method": "item/started", "params": {"threadId": thread, "turnId": turn, "item": item}})
+            out({"method": "item/agentMessage/delta", "params": {"threadId": thread, "turnId": turn, "itemId": item["id"], "delta": FRAGMENT}})
+        elif method == "turn/steer" and running:
+            thread, turn = running
+            ok({"turnId": turn})
+            steered = {"type": "userMessage", "id": "u%d" % turns, "content": p.get("input", [])}
+            out({"method": "item/started", "params": {"threadId": thread, "turnId": turn, "item": steered}})
+            out({"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "item": steered}})
+            again = {"type": "agentMessage", "id": "m%db" % turns, "text": "", "phase": "final_answer"}
+            out({"method": "item/started", "params": {"threadId": thread, "turnId": turn, "item": again}})
+            out({"method": "item/agentMessage/delta", "params": {"threadId": thread, "turnId": turn, "itemId": again["id"], "delta": ANSWER}})
+            out({"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "item": dict(again, text=ANSWER)}})
+            out({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": turn, "status": "completed"}}})
+            running = None
+        elif mid is not None and method:
+            ok({})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check «Голос NovaOS» through the control socket of a headless NovaOS
+whose one voice service is `nova-voxd --fake` (`NOVA_VOXD`): a silent voice
+and a scripted microphone, so nothing is played, recorded or sent anywhere.
+
+What is checked: `speak` answers with an id and its `speech_started` /
+`speech_ended` reach a subscriber; a conversation's open answer cuts off a
+notification and takes appended text; `stop_speech` silences everything;
+agents are refused when Settings → Голос does not let them speak; `voices`
+and `speech_status` answer; `listen` gives the listening client the user's
+phrases (`heard`), what is being said (`hearing`), the voice beginning and
+ending (`voice`), the microphone's level
+(`level`) and its state, one client at a time, and ends with its client;
+`nova-ctl say --wait` and `nova-ctl voices` work. The service starts on
+demand and is stopped once idle (`NOVA_VOXD_LINGER_MS`).
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-voxd
+    scripts/check-speech
+
+The binaries come from $CARGO_TARGET_DIR (else target/).
+"""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+VOXD = os.path.join(TARGET, "release", "nova-voxd")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+LINGER_MS = 1500
+CONF = tempfile.mkdtemp(prefix="speech-conf-")
+os.makedirs(os.path.join(CONF, "config", "nova"))
+os.makedirs(os.path.join(CONF, "state"))
+with open(os.path.join(CONF, "config", "nova", "settings.json"), "w") as f:
+    json.dump({"dust": False, "motion": False, "theme": "light", "speech": {"engine": "soniox", "voice": "Kirill", "agents": False}}, f)
+FAKE = os.path.join(CONF, "nova-voxd")
+with open(FAKE, "w") as f:
+    f.write("#!/bin/sh\nexec %s --fake \"$@\"\n" % VOXD)
+os.chmod(FAKE, 0o755)
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Conn:
+    """A connection to the control socket that keeps the events it reads."""
+
+    def __init__(self, path):
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.settimeout(10)
+        self.s.connect(path)
+        self.buf = b""
+        self.events = []
+
+    def line(self):
+        while b"\n" not in self.buf:
+            chunk = self.s.recv(1 << 16)
+            if not chunk:
+                raise EOFError("the compositor closed the connection")
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(line)
+
+    def ask(self, req):
+        self.s.sendall((json.dumps(req) + "\n").encode())
+        while True:
+            msg = self.line()
+            if msg.get("kind") == "event":
+                self.events.append(msg["event"])
+            else:
+                return msg
+
+    def wait(self, pred, timeout=10):
+        """The first event (kept or new) for which `pred` holds."""
+        until = time.time() + timeout
+        while True:
+            for i, e in enumerate(self.events):
+                if pred(e):
+                    return self.events.pop(i)
+            left = until - time.time()
+            if left <= 0:
+                return None
+            self.s.settimeout(left)
+            try:
+                msg = self.line()
+            except (socket.timeout, EOFError):
+                return None
+            finally:
+                self.s.settimeout(10)
+            if msg.get("kind") == "event":
+                self.events.append(msg["event"])
+
+    def close(self):
+        self.s.close()
+
+
+def of(kind, utterance=None, **fields):
+    def pred(e):
+        if e.get("type") != kind or (utterance is not None and e.get("utterance") != utterance):
+            return False
+        return all(e.get(k) == v for k, v in fields.items())
+    return pred
+
+
+class Run:
+    def __init__(self):
+        self.socket = "wayland-speechcheck-%d" % os.getpid()
+        env = dict(os.environ)
+        env.pop("NOVA_COMP_SOCKET", None)
+        env.pop("WAYLAND_DISPLAY", None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(CONF, "config"), XDG_STATE_HOME=os.path.join(CONF, "state"),
+                   NOVA_VOXD=FAKE, NOVA_VOXD_LINGER_MS=str(LINGER_MS), NOVA_FAKE_KEYS="soniox")
+        self.log = tempfile.NamedTemporaryFile(prefix="speech-", suffix=".log", delete=False)
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "1280x800", "--scale", "1"], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.sock = os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket)
+        self.env = dict(env, NOVA_COMP_SOCKET=self.sock)
+        until = time.time() + 15
+        while not os.path.exists(self.sock):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+
+    def voxd(self):
+        p = subprocess.run(["pgrep", "-P", str(self.comp.pid), "-x", "nova-voxd"], capture_output=True, text=True)
+        return [int(pid) for pid in p.stdout.split()]
+
+    def ctl(self, *args):
+        p = subprocess.run([CTL, *args], env=self.env, capture_output=True, text=True, timeout=30)
+        return p.returncode, p.stdout + p.stderr
+
+    def finish(self):
+        self.comp.terminate()
+        try:
+            self.comp.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.comp.kill()
+
+
+def main():
+    r = Run()
+    try:
+        # The startup key check starts the service; with nothing to do it goes.
+        time.sleep(LINGER_MS / 1000 + 1.5)
+        check(r.voxd() == [], "no voice service while nothing is said")
+
+        sub = Conn(r.sock)
+        check(sub.ask({"op": "subscribe"}) == {"kind": "ok"}, "subscribed")
+        reply = sub.ask({"op": "speak", "text": "Проверка голоса"})
+        check(reply.get("kind") == "speech" and isinstance(reply.get("utterance"), int), "speak answers with an id: %s" % reply)
+        first = reply.get("utterance")
+        check(len(r.voxd()) == 1, "the voice service started on demand")
+        check(sub.wait(of("speech_started", first)) is not None, "speech_started reaches the subscriber")
+        check(sub.wait(of("speech_ended", first, reason="done")) is not None, "speech_ended done")
+
+        # A conversation's open answer cuts a notification off and takes more text.
+        talk = Conn(r.sock)
+        note = talk.ask({"op": "speak", "text": "уведомление " * 60, "priority": "notification"})["utterance"]
+        check(sub.wait(of("speech_started", note)) is not None, "a notification is read")
+        answer = talk.ask({"op": "speak", "text": "Сейчас", "priority": "conversation", "more": True})
+        answer = answer.get("utterance")
+        check(sub.wait(of("speech_ended", note, reason="cut")) is not None, "the conversation's answer cuts it off")
+        check(sub.wait(of("speech_started", answer)) is not None, "the open answer is heard while it is written")
+        more = talk.ask({"op": "speak", "text": " посмотрю.", "utterance": answer})
+        check(more == {"kind": "speech", "utterance": answer}, "text appended to it")
+        check(sub.wait(of("speech_ended", answer, reason="done")) is not None, "and it ends after its last piece")
+        late = talk.ask({"op": "speak", "text": "поздно", "utterance": answer})
+        check(late.get("kind") == "error", "a closed speech takes nothing more")
+
+        # Stop everything; agents may not speak here.
+        a = talk.ask({"op": "speak", "text": "раз " * 80})["utterance"]
+        b = talk.ask({"op": "speak", "text": "два"})["utterance"]
+        sub.wait(of("speech_started", a))
+        check(talk.ask({"op": "stop_speech"}) == {"kind": "ok"}, "stop_speech")
+        check(sub.wait(of("speech_ended", a, reason="stopped")) is not None and sub.wait(of("speech_ended", b, reason="stopped")) is not None, "every speech stopped")
+        refused = talk.ask({"op": "speak", "text": "Тест прошёл", "agent": True})
+        check(refused.get("kind") == "error" and "Агентам" in refused.get("message", ""), "an agent is refused when agents may not speak")
+
+        status = talk.ask({"op": "speech_status"})
+        check(status.get("kind") == "speech_status" and status.get("engine") == "soniox" and status.get("voice") == "Kirill" and status.get("agents") is False, "speech_status: %s" % status)
+        voices = talk.ask({"op": "voices"})
+        check(voices.get("kind") == "voices" and voices.get("current") == "Kirill" and any(v["id"] == "Andrei" for v in voices.get("voices", [])), "voices")
+
+        # The conversation's microphone: phrases to the listener alone.
+        check(talk.ask({"op": "listen", "on": True}) == {"kind": "ok"}, "listen on")
+        check(talk.wait(of("listening", state="on")) is not None, "the listener hears it is on")
+        heard = talk.wait(of("heard"))
+        check(heard is not None and heard.get("text"), "a phrase comes to the listener: %s" % heard)
+        check(sub.wait(of("listening", state="on"), timeout=1) is not None, "subscribers hear its state")
+        check(sub.wait(of("heard"), timeout=1) is None, "but not the user's words")
+        hearing = talk.wait(of("hearing"))
+        check(hearing is not None and hearing.get("text"), "the phrase being said comes as it is heard: %s" % hearing)
+        voice = talk.wait(of("voice"))
+        check(voice is not None and isinstance(voice.get("on"), bool), "the voice beginning or ending comes to the listener: %s" % voice)
+        level = talk.wait(of("level"))
+        check(level is not None and 0 <= level.get("level", -1) <= 1, "and the microphone's level: %s" % level)
+        check(sub.wait(lambda e: e.get("type") in ("hearing", "level", "voice"), timeout=1) is None, "none goes to subscribers")
+        other = Conn(r.sock)
+        check(other.ask({"op": "listen", "on": True}).get("kind") == "error", "one listener at a time")
+        check(talk.ask({"op": "listen", "on": False}) == {"kind": "ok"} and talk.wait(of("listening", state="off")) is not None, "listen off")
+        check(other.ask({"op": "listen", "on": True}) == {"kind": "ok"}, "another client may listen then")
+        other.close()
+        time.sleep(0.5)
+        check(talk.ask({"op": "speech_status"}).get("listening") == "off", "the listening ends with its client")
+
+        code, out = r.ctl("say", "--wait", "Готово")
+        check(code == 0 and out.strip().isdigit(), "nova-ctl say --wait: %r" % out)
+        code, out = r.ctl("voices")
+        check(code == 0 and "Kirill" in out and "Andrei" in out, "nova-ctl voices")
+        code, out = r.ctl("say", "--agent", "Агент")
+        check(code != 0 and "Агентам" in out, "nova-ctl say --agent is refused here")
+
+        talk.close()
+        sub.close()
+        time.sleep(LINGER_MS / 1000 + 1.5)
+        check(r.voxd() == [], "the voice service stops once idle")
+    finally:
+        r.finish()
+        print("log: %s" % r.log.name)
+
+
+for path in (COMP, CTL, VOXD):
+    if not os.path.exists(path):
+        raise SystemExit("%s is missing: cargo build --release -p nova-comp -p nova-ctl -p nova-voxd" % path)
+main()
+if failures:
+    print("\n%d failed" % len(failures))
+    sys.exit(1)
+print("\nall passed")

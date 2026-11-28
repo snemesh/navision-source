@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Run the rework test plan (`docs/TEST-PLAN.md`) on this checkout and
+compare it with the baseline taken on main before the rework
+(`docs/test-baseline/`): build, `cargo test --workspace`, the timeout
+audit, every `scripts/check-*` one after another, the golden comparisons
+(Settings frames, control socket and MCP surface) and the numbers
+(`bench-scenes`, `bench-copy`). Writes OUT_DIR/report.md: what is green,
+red, skipped, what was red already on main, what turned red (a
+regression), what turned green, and every number next to its baseline.
+
+    scripts/check-rework [--record] [--skip-build] [--only STEPS] [--checks NAMES] [--base REF] [--fresh-base REF] OUT_DIR
+
+STEPS: build,test,timeouts,checks,golden,bench,copy (all by default).
+--record writes the results into docs/test-baseline/ instead of comparing:
+only on main before the rework, or to move the baseline on purpose.
+--base is what the timeout audit diffs against (origin/main); --checks
+runs only the named check-* scripts (comma-separated). --fresh-base REF
+(the final run: `--fresh-base 8cc9539d`, main before the rework) builds REF
+in a temporary worktree and measures it again on the machine as it is now,
+so wall times compare with numbers taken under the same load. A failed
+check is run once more; failed then passed is reported as `flaky`.
+
+A check exits 0 (passed), 77 (skipped: a function not merged yet, missing
+hardware) or anything else (failed). Checks run one at a time: they start
+GPU desktops of their own and several at once on a loaded machine make the
+timing-sensitive ones flaky (memory: check-keeper under load).
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(ROOT, "scripts")
+BASE_DIR = os.path.join(ROOT, "docs", "test-baseline")
+SKIP_CODE = 77
+# Checks that take no OUT_DIR argument.
+NO_OUT = {"check-aec", "check-speech", "check-system", "check-tcb"}
+# Not checks of the product: the orchestrators (this script, check-ci,
+# check-smooth, check-response, check-brain), the diff audit (its own step)
+# and the done rule, which reads a pull request (.github/workflows/done.yml);
+# check-ci-mtimes and check-ci-train test a CI script in a repository of
+# their own and take that script's path, not OUT_DIR (ci.yml runs them by
+# themselves; given OUT_DIR, check-ci-train loaded the folder as its
+# script, run 43140948447); check-docs is `cargo doc` of the packages it is
+# given (ci.yml runs it with what changed; given OUT_DIR it found no package
+# and passed in the night's set having checked nothing, #2626).
+NOT_CHECKS = {"check-rework", "check-ci", "check-timeouts", "check-tcb", "check-smooth", "check-response", "check-brain", "check-settings-v2",
+              "check-done", "check-ci-mtimes", "check-ci-train", "check-docs"}
+# Golden comparisons get their baseline as an argument (their own step).
+GOLDEN = {"check-settings-frames": ["--against", os.path.join(BASE_DIR, "settings-frames")],
+          "check-ipc-surface": ["--against", os.path.join(BASE_DIR, "ipc-surface.json")]}
+# Where recorded golden frames' PNGs live (too big for the repo; the
+# manifest in docs/test-baseline/settings-frames names this folder).
+PNG_STORE = "/srv/scratch/claude-tmp/baseline/settings-frames"
+# A check that hangs would stop the whole run. The longest checks take a few
+# minutes on a loaded machine (check-aec, check-keeper, check-media); one
+# still running after this is hung: it is killed and reported as such.
+CHECK_CEILING = 20 * 60
+METRIC = re.compile(r"^METRIC (\w+)=(\S+)(?: (.*))?$", re.M)
+TEST_RESULT = re.compile(r"test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored")
+FAILED_TEST = re.compile(r"^    (\S+)$", re.M)
+
+# What counts as a regression in the numbers. The GPU's own time (timer
+# queries) is steady to ~10% between runs on this iGPU, so 25% and a
+# floor of 0.2 ms; wall times depend on the load of other sessions and only
+# warn. Idle wakeups of a still scene are ~0: more than 2 per 5 s is a new
+# waker. RSS within 15% and 10 MB is allocator noise.
+GPU_RATIO, GPU_FLOOR_MS = 1.25, 0.2
+WALL_RATIO = 1.5
+WAKEUP_SLACK = 2
+RSS_RATIO, RSS_FLOOR_KB = 1.15, 10 * 1024
+COPY_RATIO = 0.8
+
+
+def sh(argv, log, ceiling=None, cwd=ROOT):
+    """(exit code, seconds, output) of `argv`, its output into `log`."""
+    t0 = time.monotonic()
+    with open(log, "w") as f:
+        p = subprocess.Popen(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            code = p.wait(timeout=ceiling)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, 9)
+            p.wait()
+            f.write("\n[check-rework] still running after %d s: hung, killed\n" % ceiling)
+            code = "hung"
+    with open(log, errors="replace") as f:
+        text = f.read()
+    return code, round(time.monotonic() - t0, 1), text
+
+
+def status(code):
+    return "pass" if code == 0 else "skip" if code == SKIP_CODE else "hung" if code == "hung" else "fail"
+
+
+def why(text):
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    for l in lines:
+        if l.startswith("SKIP:"):
+            return l
+    fails = [l for l in lines if l.startswith("FAIL")]
+    return "; ".join(fails[:3])[:300] if fails else (lines[-1][:300] if lines else "")
+
+
+def step_build(out, res):
+    code, secs, _ = sh(["cargo", "build", "--release", "--workspace", "--bins", "--examples"], os.path.join(out, "build.log"))
+    if code == 0:
+        code, more, _ = sh(["cargo", "build", "--release", "-p", "nova-gtk3-module", "--lib"], os.path.join(out, "build-gtk3.log"))
+        secs += more
+    res["build"] = {"status": status(code), "secs": secs}
+    return code == 0
+
+
+def step_test(out, res):
+    code, secs, text = sh(["cargo", "test", "--workspace", "--no-fail-fast"], os.path.join(out, "test.log"))
+    passed = failed = ignored = 0
+    for m in TEST_RESULT.finditer(text):
+        passed, failed, ignored = passed + int(m.group(2)), failed + int(m.group(3)), ignored + int(m.group(4))
+    names = []
+    for block in re.findall(r"^failures:\n((?:    \S+\n)+)", text, re.M):
+        names += FAILED_TEST.findall(block)
+    res["test"] = {"status": status(code), "secs": secs, "passed": passed, "failed": failed, "ignored": ignored, "failed_tests": sorted(set(names))}
+
+
+def step_timeouts(out, res, base):
+    code, secs, text = sh([os.path.join(SCRIPTS, "check-timeouts"), base, "HEAD"], os.path.join(out, "timeouts.log"))
+    res["timeouts"] = {"status": status(code), "missing": [l.strip() for l in text.splitlines() if "MISSING" in l]}
+
+
+def checks_list():
+    # Files only: a check's folder of helpers (check-remote-app.d) can be
+    # entered, which is what X_OK says of a folder, and is no check.
+    return sorted(n for n in os.listdir(SCRIPTS) if n.startswith("check-") and n not in NOT_CHECKS and n not in GOLDEN
+                  and os.path.isfile(os.path.join(SCRIPTS, n)) and os.access(os.path.join(SCRIPTS, n), os.X_OK))
+
+
+def check_argv(name, out, extra=(), prefix=()):
+    """(argv, its folder) of check `name`; `prefix`: what it runs under
+    (check-ci: a session bus of its own)."""
+    d = os.path.join(out, "checks", name)
+    os.makedirs(d, exist_ok=True)
+    argv = [*prefix, os.path.join(SCRIPTS, name), *extra]
+    if name not in NO_OUT:
+        argv.append(d)
+    return argv, d
+
+
+def check_result(st, secs, text, first):
+    """A check's entry in results.json: its last run's `text`, `first`: why the first one failed."""
+    return {"status": st, "secs": secs, "why": why(text) if st != "pass" else "", "first_failure": first,
+            "load": os.getloadavg()[0], "metrics": {m.group(1): m.group(2) for m in METRIC.finditer(text)}}
+
+
+def run_check(name, out, extra=(), prefix=()):
+    argv, d = check_argv(name, out, extra, prefix)
+    print("  %s" % name, end="", flush=True)
+    code, secs, text = sh(argv, os.path.join(d, "log.txt"), CHECK_CEILING)
+    st = status(code)
+    first = None
+    if st in ("fail", "hung"):
+        # Checks run one at a time, but other sessions may load the machine
+        # (check-keeper, check-segments, check-outputs fail under load with
+        # no bug): a failure counts only if it fails again.
+        first = why(text)
+        code, more, text = sh(argv, os.path.join(d, "log-retry.txt"), CHECK_CEILING)
+        secs += more
+        st = "flaky" if status(code) == "pass" else status(code)
+    print(" … %s (%.0f s)" % (st, secs), flush=True)
+    return check_result(st, secs, text, first)
+
+
+def step_checks(out, res, names=None):
+    res["checks"] = {n: run_check(n, out) for n in checks_list() if names is None or n in names}
+
+
+def step_golden(out, res, record):
+    for name, args in GOLDEN.items():
+        if not os.path.exists(os.path.join(SCRIPTS, name)):
+            continue
+        if record:
+            args = ["--record", args[1]]
+            # The frames' PNGs are ~54 MB: only their hashes go into git.
+            if name == "check-settings-frames":
+                args += ["--pngs-to", PNG_STORE]
+        res.setdefault("checks", {})[name] = run_check(name, out, args)
+
+
+def step_bench(out, res):
+    dest = os.path.join(out, "bench.json")
+    code, secs, _ = sh([os.path.join(SCRIPTS, "bench-scenes"), dest], os.path.join(out, "bench.log"))
+    res["bench_status"] = status(code)
+    if code == 0:
+        with open(dest) as f:
+            res["bench"] = json.load(f)
+
+
+def step_copy(out, res):
+    dest = os.path.join(out, "copy.json")
+    code, secs, _ = sh([os.path.join(SCRIPTS, "bench-copy"), "--json", dest, os.path.join(out, "copy")], os.path.join(out, "copy.log"))
+    res["copy_status"] = status(code)
+    if os.path.exists(dest):
+        with open(dest) as f:
+            res["copy"] = json.load(f)
+
+
+def step_fresh_base(out, ref):
+    """The numbers of `ref` (origin/main before the rework) measured again
+    now, on this machine as it is: wall times from the baseline were taken
+    under another load and only compare with numbers taken next to them.
+    `ref` is built in a temporary worktree (sccache makes it cheap) and
+    measured with this checkout's bench scripts."""
+    wt = os.path.join(out, "fresh-base-src")
+    if not os.path.exists(wt):
+        subprocess.run(["git", "-C", ROOT, "worktree", "add", "--detach", wt, ref], check=True, capture_output=True)
+    code, _, _ = sh(["cargo", "build", "--release", "--workspace", "--bins", "--examples"], os.path.join(out, "fresh-base-build.log"), cwd=wt)
+    if code != 0:
+        return None
+    env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(wt, "target"))
+    dest = os.path.join(out, "fresh-base-bench.json")
+    with open(os.path.join(out, "fresh-base-bench.log"), "w") as f:
+        subprocess.run([os.path.join(SCRIPTS, "bench-scenes"), dest], env=env, stdout=f, stderr=subprocess.STDOUT)
+    copy = os.path.join(out, "fresh-base-copy.json")
+    with open(os.path.join(out, "fresh-base-copy.log"), "w") as f:
+        subprocess.run([os.path.join(SCRIPTS, "bench-copy"), "--json", copy, os.path.join(out, "fresh-base-copy")], env=env, stdout=f, stderr=subprocess.STDOUT)
+    subprocess.run(["git", "-C", ROOT, "worktree", "remove", "--force", wt], capture_output=True)
+    got = {}
+    for name, path in (("bench.json", dest), ("copy.json", copy)):
+        if os.path.exists(path):
+            with open(path) as f:
+                got[name] = json.load(f)
+    return got
+
+
+# ---- comparison ----
+
+def load_base():
+    base = {}
+    for name in ("results.json", "bench.json", "copy.json"):
+        p = os.path.join(BASE_DIR, name)
+        if os.path.exists(p):
+            with open(p) as f:
+                base[name] = json.load(f)
+    return base
+
+
+def compare_checks(now, base):
+    rows, regress = [], []
+    was = base.get("checks", {})
+    for name in sorted(set(now) | set(was)):
+        n, b = now.get(name, {}).get("status", "—"), was.get(name, {}).get("status", "—")
+        if n == "flaky":
+            verdict = "нестабильно: прошло со второго раза"
+        elif n == "pass" and b in ("fail", "hung"):
+            verdict = "починено"
+        elif n in ("fail", "hung") and b == "pass":
+            verdict, _ = "**РЕГРЕССИЯ**", regress.append(name)
+        elif n in ("fail", "hung") and b in ("fail", "hung"):
+            verdict = "красное и на main"
+        elif n in ("fail", "hung") and b == "flaky":
+            verdict = "нестабильное и на main: повторить на тихой машине"
+        elif n == "skip" and b == "pass":
+            verdict, _ = "**было зелёное, теперь пропуск**", regress.append(name)
+        elif b == "—":
+            verdict = "новое"
+        else:
+            verdict = ""
+        rows.append("| %s | %s | %s | %s | %s |" % (name, b, n, verdict, now.get(name, {}).get("why", "").replace("|", "/")[:160]))
+    return rows, regress
+
+
+def cmp_num(label, b, n, ratio, floor, lower_is_better=True):
+    if b is None or n is None:
+        return None
+    worse = n > b * ratio and n - b > floor if lower_is_better else n < b * ratio
+    return "| %s | %s | %s | %+.0f%% | %s |" % (label, b, n, (n - b) * 100.0 / b if b else 0, "**хуже**" if worse else ""), worse
+
+
+def compare_bench(now, base):
+    rows, worse = [], []
+    for scene, passes in now.get("bench", {}).items():
+        for p, m in passes.items():
+            bm = base.get("bench", {}).get(scene, {}).get(p, {})
+            r = cmp_num("bench %s %s gpu ms" % (scene, p), bm.get("gpu_ms"), m.get("gpu_ms"), GPU_RATIO, GPU_FLOOR_MS)
+            if r:
+                rows.append(r[0])
+                if r[1]:
+                    worse.append(r[0])
+            r = cmp_num("bench %s %s build ms" % (scene, p), bm.get("build_ms"), m.get("build_ms"), WALL_RATIO, 0.05)
+            if r:
+                rows.append(r[0])
+    for scene, r in now.get("live", {}).items():
+        br = base.get("live", {}).get(scene, {})
+        s, bs = r.get("stats") or {}, br.get("stats") or {}
+        c = cmp_num("live %s wakeups/5 s" % scene, bs.get("wakeups"), s.get("wakeups"), 1.2, WAKEUP_SLACK)
+        if c:
+            rows.append(c[0])
+            if c[1]:
+                worse.append(c[0])
+        c = cmp_num("live %s RSS kB" % scene, br.get("rss_kb"), r.get("rss_kb"), RSS_RATIO, RSS_FLOOR_KB)
+        if c:
+            rows.append(c[0])
+            if c[1]:
+                worse.append(c[0])
+        c = cmp_num("live %s CPU ticks/5 s" % scene, br.get("cpu_ticks_5s"), r.get("cpu_ticks_5s"), 1.5, 5)
+        if c:
+            rows.append(c[0])
+    for app, r in now.get("apps", {}).items():
+        br = base.get("apps", {}).get(app, {})
+        for key, ratio, floor in (("first_frame_ms", WALL_RATIO, 30), ("rss_kb", RSS_RATIO, RSS_FLOOR_KB)):
+            c = cmp_num("%s %s" % (app, key), br.get(key), r.get(key), ratio, floor)
+            if c:
+                rows.append(c[0])
+                if c[1] and key == "rss_kb":
+                    worse.append(c[0])
+    return rows, worse
+
+
+def report(out, res, base):
+    lines = ["# Прогон плана переработки", "", "Коммит `%s`, %s, нагрузка %s." % (
+        subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip(),
+        time.strftime("%Y-%m-%d %H:%M"), " / ".join("%.0f" % x for x in os.getloadavg())), ""]
+    if "build" in res:
+        lines += ["Сборка: **%s** (%.0f с)." % (res["build"]["status"], res["build"]["secs"]), ""]
+    t, bt = res.get("test"), base.get("results.json", {}).get("test")
+    if t:
+        lines += ["## cargo test", "", "Прошло %d, упало %d, пропущено %d (на main: %s)." % (
+            t["passed"], t["failed"], t["ignored"], "%d / %d / %d" % (bt["passed"], bt["failed"], bt["ignored"]) if bt else "нет данных"), ""]
+        known = set((bt or {}).get("failed_tests", [])) | set((bt or {}).get("flaky_tests", []))
+        new_fail = sorted(set(t["failed_tests"]) - known)
+        if new_fail:
+            lines += ["**Новые падения:** " + ", ".join("`%s`" % n for n in new_fail), ""]
+    if "timeouts" in res:
+        lines += ["## Таймауты в диффе", "", "%s; без причины: %d." % (res["timeouts"]["status"], len(res["timeouts"]["missing"]))]
+        lines += ["- `%s`" % m for m in res["timeouts"]["missing"]] + [""]
+    regress = []
+    if "checks" in res:
+        rows, regress = compare_checks(res["checks"], base.get("results.json", {}))
+        lines += ["## Сценарии", "", "| check | main | сейчас | итог | почему |", "|---|---|---|---|---|", *rows, ""]
+    worse = []
+    if "bench" in res:
+        rows, worse = compare_bench(res["bench"], base.get("bench.json", {}))
+        lines += ["## Замеры", "", "| что | main | сейчас | разница | |", "|---|---|---|---|---|", *rows, ""]
+    if "copy" in res and base.get("copy.json"):
+        bc, c = base["copy.json"], res["copy"]
+        r = cmp_num("копия в «Файлах», МБ/с", bc.get("files_mb_s"), c.get("files_mb_s"), COPY_RATIO, 0, lower_is_better=False)
+        if r:
+            lines += ["| что | main | сейчас | разница | |", "|---|---|---|---|---|", r[0], ""]
+            if r[1]:
+                worse.append(r[0])
+    lines += ["## Итог", ""]
+    lines += ["Регрессии сценариев: " + (", ".join(regress) if regress else "нет"),
+              "Хуже по замерам: %d" % len(worse), ""]
+    with open(os.path.join(out, "report.md"), "w") as f:
+        f.write("\n".join(lines))
+    bt = base.get("results.json", {}).get("test") or {}
+    known = set(bt.get("failed_tests", [])) | set(bt.get("flaky_tests", []))
+    return not regress and not worse and not (set(res.get("test", {}).get("failed_tests", [])) - known)
+
+
+def main():
+    args = sys.argv[1:]
+    record, skip_build, only, base_ref, names, fresh = False, False, None, "origin/main", None, None
+    while args and args[0].startswith("--"):
+        flag = args.pop(0)
+        if flag == "--record":
+            record = True
+        elif flag == "--skip-build":
+            skip_build = True
+        elif flag == "--only":
+            only = set(args.pop(0).split(","))
+        elif flag == "--base":
+            base_ref = args.pop(0)
+        elif flag == "--fresh-base":
+            fresh = args.pop(0)
+        elif flag == "--checks":
+            names = set(args.pop(0).split(","))
+    if len(args) != 1:
+        raise SystemExit(__doc__)
+    out = os.path.abspath(args[0])
+    os.makedirs(out, exist_ok=True)
+    want = lambda s: only is None or s in only  # noqa: E731
+    res = {"meta": {"date": time.strftime("%Y-%m-%d %H:%M"), "load": os.getloadavg()}}
+    if want("build") and not skip_build:
+        print("build", flush=True)
+        if not step_build(out, res):
+            raise SystemExit("build failed, see %s/build.log" % out)
+    if want("test"):
+        print("cargo test", flush=True)
+        step_test(out, res)
+    if want("timeouts") and not record:
+        step_timeouts(out, res, base_ref)
+    if want("checks"):
+        print("checks", flush=True)
+        step_checks(out, res, names)
+    if want("golden"):
+        print("golden", flush=True)
+        step_golden(out, res, record)
+    if want("bench"):
+        print("bench", flush=True)
+        step_bench(out, res)
+    if want("copy"):
+        print("copy", flush=True)
+        step_copy(out, res)
+    with open(os.path.join(out, "results.json"), "w") as f:
+        json.dump({k: v for k, v in res.items() if k not in ("bench", "copy")}, f, indent=1, ensure_ascii=False)
+    if record:
+        os.makedirs(BASE_DIR, exist_ok=True)
+        # Steps can be recorded in separate runs (--only): results.json
+        # keeps what this run did not redo.
+        path = os.path.join(BASE_DIR, "results.json")
+        kept = {}
+        if os.path.exists(path):
+            with open(path) as f:
+                kept = json.load(f)
+        for k, v in res.items():
+            if k not in ("bench", "copy", "meta"):
+                if k == "checks":
+                    kept.setdefault("checks", {}).update(v)
+                else:
+                    kept[k] = v
+        kept.setdefault("meta", {})[",".join(sorted(only)) if only else "all"] = res["meta"]
+        with open(path, "w") as f:
+            json.dump(kept, f, indent=1, ensure_ascii=False)
+        for name, part in (("bench.json", res.get("bench")), ("copy.json", res.get("copy"))):
+            if part:
+                with open(os.path.join(BASE_DIR, name), "w") as f:
+                    json.dump(part, f, indent=1, ensure_ascii=False)
+        print("baseline written to %s" % BASE_DIR)
+        return
+    base = load_base()
+    if fresh:
+        # Numbers of the base measured again right now: wall times compare
+        # with these; checks and tests still compare with the recorded ones.
+        print("fresh base: %s" % fresh, flush=True)
+        base.update(step_fresh_base(out, fresh) or {})
+    ok = report(out, res, base)
+    print("report: %s" % os.path.join(out, "report.md"))
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

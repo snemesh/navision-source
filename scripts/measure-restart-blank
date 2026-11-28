@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Measure the dark pause of a NovaOS restart on the real monitor
+(docs/adr/0001-screen-stays-on-restart.md): how many full modesets the
+restart makes — each one is the monitor losing and catching the signal —
+and how long passed between the old compositor's last frame and the new
+one's first.
+
+    scripts/measure-restart-blank [--mode off|on|both] [--runs N] [--yes]
+
+With --runs 10 it is also a leak check: the GPU memory in use (VRAM + GTT)
+is read after each restart.
+
+After each restart it also checks the new compositor is alive on its seat:
+it has input devices open and was not left paused («session paused» with no
+«session resumed» after it — 2026-10-27 live: the seat holder paused it on
+logind's late «gone» signals, the screen froze and input died). With
+--watch SECONDS it then follows the log that long for a pause that does
+not come back, and checks the input devices again at the end.
+
+It RESTARTS NovaOS on the monitor, N times per mode: run it only with the
+user's consent, from a terminal that survives a restart (SSH, nova-keeper).
+It needs sudo: the kernel's KMS debug messages (`drm.debug`) are turned on
+for the measurement and put back after it.
+
+--mode off   keep-mode off (`~/.config/nova/keep-mode-off`): every monitor gets a modeset;
+--mode on    keep-mode on (the default), no modeset expected;
+--mode both  (default) off first, then on — the comparison.
+The switch-off file is put back as it was. A session started with
+NOVA_KEEP_MODE set ignores the file: the script says so and measures what
+the variable chose.
+
+What it reads:
+- `dmesg` with drm.debug = KMS|ATOMIC: «[CRTC:…] mode changed / active
+  changed / enable changed», what `drm_atomic_helper_check_modeset` says
+  when a commit is a full modeset — the fbcon console's restore and our own.
+  Only a check followed by «committing» of the same state counts: the
+  compositor's TEST_ONLY checks print the same lines and change nothing.
+  Kernel times are taken from a mark this script writes to /dev/kmsg as it
+  asks for the restart (dmesg's wall-clock times drift after a suspend);
+- `~/.local/state/nova/nova-comp.log`, followed with `tail -F` (nova-hold
+  starts it afresh on each run, keeping the run before as
+  `nova-comp.prev.log`, read after the restart): «restart: the last frame on screen» and
+  «restarting NovaOS» of the old compositor, «keep-mode: …» (with the seat:
+  nova-hold or logind) and the «first frame» phase of the new one.
+
+keep-mode on is the whole of ADR-0001's variant (в): the compositor takes a
+monitor in its mode as it is, and nova-hold holds the seat so that the console
+never gets the GPU between two compositors. nova-hold reads the flag before
+each start, so the first restart after turning it on is still logind's (the
+seat is taken as that compositor goes): look at the later runs.
+
+The first restart after an install is made by the old build, which cannot
+leave its frame: with --runs 2 or more, look at the later runs.
+"""
+
+import argparse
+import datetime as dt
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LOG = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "nova" / "nova-comp.log"
+# The run before, kept by nova-hold as it starts the next: the old
+# compositor's last lines, which `tail -F` can miss when the new run starts
+# the log afresh right after them.
+PREV_LOG = LOG.with_name("nova-comp.prev.log")
+# keep-mode is on unless this file is there.
+OFF = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "nova" / "keep-mode-off"
+DRM_DEBUG = Path("/sys/module/drm/parameters/debug")
+# DRM_UT_KMS | DRM_UT_ATOMIC: the modeset checks print under ATOMIC on new
+# kernels and under KMS on older ones.
+DEBUG_BITS = 0x04 | 0x10
+# How long to wait for the new compositor's first frame. It comes in
+# ~0.3 s; a cold disk or a loaded machine takes seconds. Two minutes is far
+# past any healthy start: one that has not drawn by then crash-loops (nova-hold
+# gives up after three crashes) — the run is reported as not finished, the
+# user sees the console, and the debug level is put back all the same.
+FIRST_FRAME_WAIT = 120.0
+# After the first frame: the new compositor may still bring a monitor to its
+# settings (mode, variable refresh) and turn off what it does not use. Two
+# seconds hold those commits; a modeset later than that is not the restart's.
+SETTLE = 2.0
+# Between runs: the session's own start (programs reopening) is over, so
+# the next run measures a restart, not a start under load.
+BETWEEN = 5.0
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+NOVA_TIME = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+)Z")
+DMESG_TIME = re.compile(r"^\[\s*(\d+\.\d+)\]")
+MODESET = re.compile(r"\[CRTC:(\d+):([^\]]+)\] (mode|active|enable|connectors) changed")
+CHECKING = re.compile(r"checking (\S+)")
+COMMITTING = re.compile(r"committing (\S+)")
+MARK = "nova-measure: restart asked"
+
+
+def nova_stamp(line):
+    m = NOVA_TIME.match(line)
+    if not m:
+        return None
+    return dt.datetime.fromisoformat(m.group(1)).replace(tzinfo=dt.timezone.utc).timestamp()
+
+
+def dmesg_stamp(line):
+    """Seconds since boot, as the kernel stamped the line."""
+    m = DMESG_TIME.match(line)
+    return float(m.group(1)) if m else None
+
+
+def real_modesets(kernel):
+    """(kernel time, what changed) of each full modeset that was committed:
+    a check with «… changed» lines, then «committing» of the same state."""
+    out = []
+    state, changes = None, []
+    for line in kernel:
+        m = CHECKING.search(line)
+        if m:
+            state, changes = m.group(1), []
+            continue
+        m = MODESET.search(line)
+        if m and state is not None:
+            changes.append(f"CRTC {m.group(1)} {m.group(3)}")
+            continue
+        m = COMMITTING.search(line)
+        if m and m.group(1) == state and changes:
+            out.append((dmesg_stamp(line), ", ".join(sorted(set(changes)))))
+            state, changes = None, []
+    return out
+
+
+def gpu_memory():
+    """VRAM + GTT the GPU has in use, in MiB (amdgpu), or None. A restart
+    that leaves an old compositor's buffers behind grows it run after run."""
+    total = 0
+    found = False
+    for card in Path("/sys/class/drm").glob("card[0-9]*"):
+        for name in ("mem_info_vram_used", "mem_info_gtt_used"):
+            try:
+                total += int((card / "device" / name).read_text())
+                found = True
+            except (OSError, ValueError):
+                pass
+    return total / (1 << 20) if found else None
+
+
+def compositor_pid():
+    """The newest nova-comp of this user on the monitor (`--backend udev`),
+    not a headless check's or a «Стенд»'s."""
+    out = subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", "nova-comp"], capture_output=True, text=True).stdout.split()
+    on_monitor = []
+    for pid in map(int, out):
+        try:
+            args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if b"--backend" in args and args[args.index(b"--backend") + 1:][:1] == [b"udev"]:
+            on_monitor.append(pid)
+    return max(on_monitor) if on_monitor else None
+
+
+def input_devices(pid):
+    """How many /dev/input devices `pid` has open: none on a paused seat."""
+    count = 0
+    try:
+        for fd in Path(f"/proc/{pid}/fd").iterdir():
+            try:
+                if os.readlink(fd).startswith("/dev/input/"):
+                    count += 1
+            except OSError:
+                pass
+    except OSError:
+        return None
+    return count
+
+
+def left_paused(lines):
+    """The session was paused and not resumed after it, in these log lines."""
+    paused = False
+    for line in lines:
+        if "session paused" in line:
+            paused = True
+        elif "session resumed" in line:
+            paused = False
+    return paused
+
+
+def alive(lines):
+    """(alive, what was seen) of the running compositor."""
+    pid = compositor_pid()
+    inputs = input_devices(pid) if pid else None
+    paused = left_paused(lines)
+    ok = bool(inputs) and not paused
+    return ok, f"ввод: {inputs if inputs is not None else '—'} устройств, пауза без возврата: {'ДА' if paused else 'нет'}"
+
+
+def nova_ctl():
+    for path in (shutil.which("nova-ctl"), ROOT / "target/release/nova-ctl", "/usr/lib/novaos/bin/nova-ctl"):
+        if path and Path(path).is_file() and os.access(path, os.X_OK):
+            return str(path)
+    sys.exit("nova-ctl not found: build it (cargo build --release -p nova-ctl)")
+
+
+def session_variable():
+    """NOVA_KEEP_MODE of the running compositor, if it has one."""
+    try:
+        pids = subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", "nova-comp"], capture_output=True, text=True).stdout.split()
+    except FileNotFoundError:
+        return None
+    for pid in pids:
+        try:
+            env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        for item in env:
+            if item.startswith(b"NOVA_KEEP_MODE="):
+                return item.split(b"=", 1)[1].decode()
+    return None
+
+
+class Lines:
+    """A child's output, line by line, as it comes (no polling)."""
+
+    def __init__(self, argv):
+        self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+
+    def take(self, until):
+        """Lines that come before the deadline `until` (time.time())."""
+        out = []
+        while True:
+            left = until - time.time()
+            if left <= 0:
+                return out
+            ready, _, _ = select.select([self.proc.stdout], [], [], left)
+            if not ready:
+                return out
+            line = self.proc.stdout.readline()
+            if not line:
+                return out
+            out.append(ANSI.sub("", line.rstrip("\n")))
+
+    def stop(self):
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=5)  # tail and dmesg end at once on SIGTERM
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+def run_once(ctl, label):
+    dmesg = Lines(["sudo", "dmesg", "--follow", "--time-format=raw"])
+    log = Lines(["tail", "-n", "0", "-F", str(LOG)])
+    # Both followers have attached and dmesg has printed its backlog.
+    dmesg.take(time.time() + 0.5)
+    log.take(time.time() + 0.2)
+    memory_before = gpu_memory()
+    asked = time.time()
+    subprocess.run(["sudo", "tee", "/dev/kmsg"], input=MARK + "\n", stdout=subprocess.DEVNULL, text=True)
+    subprocess.run([ctl, "restart", "now"], capture_output=True, text=True)
+    nova, kernel = [], []
+    first = None
+    deadline = asked + FIRST_FRAME_WAIT
+    while first is None and time.time() < deadline:
+        lines = log.take(min(deadline, time.time() + 0.5))
+        nova += lines
+        kernel += dmesg.take(time.time() + 0.01)
+        for line in lines:
+            if "first frame" in line and "startup" in line and "nova_comp" in line:
+                first = nova_stamp(line)
+    if first is not None:
+        end = time.time() + SETTLE
+        nova += log.take(end)
+    new_run = list(nova)
+    kernel += dmesg.take(time.time() + 0.3)
+    dmesg.stop()
+    log.stop()
+    # The kernel's lines from the mark on, timed from it.
+    mark = next((i for i, line in enumerate(kernel) if MARK in line), None)
+    zero = dmesg_stamp(kernel[mark]) if mark is not None else None
+    kernel = kernel[mark:] if mark is not None else kernel
+    try:
+        old = [ANSI.sub("", line) for line in PREV_LOG.read_text(errors="replace").splitlines()]
+    except OSError:
+        old = []
+    # Only the old run's own ending: from its last «restart: the last frame» on.
+    ends = [i for i, line in enumerate(old) if "restart: the last frame on screen" in line]
+    nova = old[ends[0]:] + nova if ends else nova
+    result = report(label, asked, first, nova, kernel, zero)
+    result["alive"], seen = alive(new_run)
+    print(f"компоновщик жив:              {'да' if result['alive'] else 'НЕТ'} ({seen})")
+    result["memory"] = gpu_memory()
+    if memory_before is not None and result["memory"] is not None:
+        print(f"память GPU (VRAM+GTT):        {memory_before:.0f} → {result['memory']:.0f} МиБ")
+    return result
+
+
+def report(label, asked, first, nova, kernel, zero):
+    ms = lambda t: f"{(t - asked) * 1000:+.0f} мс" if t is not None else "—"
+    kms = lambda t: f"{(t - zero) * 1000:+.0f} мс" if t is not None and zero is not None else "—"
+    last = None
+    ago = []
+    restarting = None
+    kept, modeset_heads = [], []
+    for line in nova:
+        if "restart: the last frame on screen" in line:
+            t = nova_stamp(line)
+            m = re.search(r"ago_ms=Some\(([\d.]+)\)", line)
+            if t is not None and m:
+                shown = t - float(m.group(1)) / 1000
+                last = shown if last is None else max(last, shown)
+                ago.append(line)
+        elif "restarting NovaOS" in line:
+            restarting = nova_stamp(line)
+        elif "keep-mode: the monitor is kept" in line:
+            kept.append(line)
+        elif "keep-mode:" in line:
+            modeset_heads.append(line)
+    modesets = real_modesets(kernel)
+    print(f"\n== {label} ==")
+    print(f"перезапуск запрошен:          0 мс")
+    print(f"последний кадр старого:       {ms(last)}" + ("" if last else "  (нет строки — старая сборка?)"))
+    print(f"старый вышел (restarting):    {ms(restarting)}")
+    print(f"первый кадр нового:           {ms(first)}" + ("" if first else f"  (не дождались за {FIRST_FRAME_WAIT:.0f} с)"))
+    if last is not None and first is not None:
+        print(f"зазор между кадрами:          {(first - last) * 1000:.0f} мс")
+    print(f"полных modeset'ов:            {len(modesets)}" + ("" if zero is not None else "  (метки в журнале ядра нет: время ядра не сверено)"))
+    for t, what in modesets:
+        print(f"    {kms(t):>10}  {what}")
+    for line in kept + modeset_heads:
+        print("    " + line.split(": ", 1)[-1][:160])
+    return {"label": label, "modesets": len(modesets), "gap_ms": None if last is None or first is None else (first - last) * 1000, "first": first is not None}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--mode", choices=["off", "on", "both"], default="both")
+    ap.add_argument("--runs", type=int, default=3)
+    ap.add_argument("--yes", action="store_true", help="do not ask before restarting NovaOS")
+    ap.add_argument("--watch", type=float, default=0, metavar="SECONDS", help="after the runs, follow the compositor that long for a pause that does not come back")
+    args = ap.parse_args()
+    if not LOG.exists():
+        sys.exit(f"no {LOG}: NovaOS does not run on the monitor here")
+    ctl = nova_ctl()
+    var = session_variable()
+    modes = ["off", "on"] if args.mode == "both" else [args.mode]
+    if var in ("0", "1"):
+        print(f"Сеанс запущен с NOVA_KEEP_MODE={var}: файл не действует, меряем только это.")
+        modes = ["on" if var == "1" else "off"]
+    total = args.runs * len(modes)
+    if not args.yes:
+        answer = input(f"NovaOS на мониторе перезапустится {total} раз(а). Продолжить? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes", "д", "да"):
+            sys.exit("отменено")
+    subprocess.run(["sudo", "-v"], check=True)
+    had_off = OFF.exists()
+    old_debug = subprocess.run(["sudo", "cat", str(DRM_DEBUG)], capture_output=True, text=True, check=True).stdout.strip()
+    results = []
+    try:
+        subprocess.run(["sudo", "tee", str(DRM_DEBUG)], input=str(DEBUG_BITS), stdout=subprocess.DEVNULL, text=True, check=True)
+        for mode in modes:
+            if var not in ("0", "1"):
+                if mode == "off":
+                    OFF.parent.mkdir(parents=True, exist_ok=True)
+                    OFF.touch()
+                elif OFF.exists():
+                    OFF.unlink()
+            for i in range(args.runs):
+                if results:
+                    time.sleep(BETWEEN)
+                results.append(run_once(ctl, f"keep-mode {mode}, перезапуск {i + 1}/{args.runs}"))
+    finally:
+        subprocess.run(["sudo", "tee", str(DRM_DEBUG)], input=old_debug, stdout=subprocess.DEVNULL, text=True)
+        if had_off:
+            OFF.parent.mkdir(parents=True, exist_ok=True)
+            OFF.touch()
+        elif OFF.exists():
+            OFF.unlink()
+    print("\n== итог ==")
+    for r in results:
+        gap = f"{r['gap_ms']:.0f} мс" if r["gap_ms"] is not None else "—"
+        memory = f"{r['memory']:.0f} МиБ" if r.get("memory") is not None else "—"
+        print(f"{r['label']:<36} modeset'ов {r['modesets']:>2}   зазор {gap:>8}   GPU {memory}"
+              + ("" if r["first"] else "   НОВЫЙ НЕ ПОКАЗАЛ КАДР") + ("" if r.get("alive", True) else "   ВВОД МЁРТВ / ПАУЗА"))
+    watched_ok = True
+    if args.watch > 0:
+        print(f"\n== слежу за компоновщиком {args.watch:.0f} с ==")
+        log = Lines(["tail", "-n", "+1", "-F", str(LOG)])
+        lines = log.take(time.time() + args.watch)
+        log.stop()
+        watched_ok, seen = alive(lines)
+        print(f"компоновщик жив:              {'да' if watched_ok else 'НЕТ'} ({seen})")
+    print("Память GPU после перезапусков не должна расти от прогона к прогону: рост на сотни МиБ"
+          " каждый раз — старые буферы не отпущены.")
+    print("\nЦель для keep-mode on: 0 modeset'ов на прогонах 2 и дальше (первый ещё через logind).")
+    return 0 if watched_ok and all(r["first"] and r.get("alive", True) for r in results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# A task's voice (docs/phone/b2-companion.md) against the codec phones and owners already run: `nova-phone` of the
+# contract revision REV (default da70868ca — the release Navision Connect vendors, Vendor/nova-phone-contract/RELEASE.json,
+# «Train: #1953») decodes this tree's retained frames. Every earlier application frame — the mode, the task actions and
+# the activity included — must decode and re-encode byte for byte; the new intent must fail as an unknown operation (an
+# owner of REV ends such a connection before its challenge, so a new phone learns it has no voices there) and its answer
+# as an unknown result tag (a phone of REV never asks for one).
+#   scripts/check-phone-companion-compat [OUT_DIR]       exit 0 passed, 1 failed, 77 skipped (REV not in this clone)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+command -v cargo >/dev/null || export PATH="$HOME/.cargo/bin:$PATH"
+out="${1:-}"
+rev="${NOVA_COMPAT_REV:-da70868ca16a87189ffa56589c50e7caf54186b9}"
+full="$(git rev-parse --verify -q "$rev^{commit}")" || { echo "SKIP: contract revision $rev is not in this clone"; exit 77; }
+probe="$(scripts/phone_media_compat/probe "$full")"
+# NAME-CASE FRAME for every positive frame: the earlier vectors by their file (manage's, activity's as theirs), the new as «companion».
+frames() { python3 -c '
+import json, sys
+for path in sys.argv[1:]:
+    name = path.rsplit("/", 2)[1] if path.endswith("/vectors.json") and "/d1_artifact/" not in path else path.rsplit("/", 1)[1].removesuffix(".json")
+    for v in json.load(open(path))["positive"]:
+        print("%s-%d %s" % (name, v["case"], v["frame"]))' crates/nova-phone/tests/d1_artifact/{vectors,media_vectors,placement_vectors}.json \
+    crates/nova-phone/tests/d1_artifact/{capture_vectors,targets_vectors,decision_vectors}.json crates/nova-phone/tests/manage/vectors.json \
+    crates/nova-phone/tests/activity/vectors.json crates/nova-phone/tests/companion/vectors.json; }
+got="$(frames | "$probe")"
+[ -n "$out" ] && { mkdir -p "$out"; printf '%s\n' "$got" > "$out/verdicts.txt"; }
+failed=0
+want() { # NAME VERDICT
+    local line; line="$(printf '%s\n' "$got" | awk -v n="$1" '$1 == n')"
+    if [ "$line" = "$1 $2" ]; then echo "  ok    $1: $2"; else echo "  FAIL  $1: want $2, got '${line#"$1 "}'"; failed=1; fi
+}
+echo "contract $full against this tree's frames:"
+earlier="$(printf '%s\n' "$got" | awk '$1 !~ /^companion-/')"
+broken="$(printf '%s\n' "$earlier" | awk '$2 != "ok"')"
+if [ -n "$broken" ]; then printf '  FAIL  an earlier frame changed meaning:\n%s\n' "$broken"; failed=1; fi
+echo "  ok    $(printf '%s\n' "$earlier" | awk '$2 == "ok"' | wc -l) earlier frames decode and re-encode as before"
+[ "$(printf '%s\n' "$earlier" | awk '$1 ~ /^activity-/' | wc -l)" -eq 13 ] || { echo "  FAIL  the 13 frames of the activity expected"; failed=1; }
+# The new frames, in the order of tests/companion/vectors.rs `documents()`.
+want companion-0 "err:unknown operation"
+want companion-1 "err:result tag"
+[ "$(printf '%s\n' "$got" | awk '$1 ~ /^companion-/' | wc -l)" -eq 2 ] || { echo "  FAIL  2 new frames expected"; failed=1; }
+[ "$failed" = 0 ] && echo passed || echo failed
+exit "$failed"

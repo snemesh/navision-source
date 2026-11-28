@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="nova_frame_v1">
+  <copyright>
+    SPDX-License-Identifier: FSL-1.1-ALv2
+  </copyright>
+
+  <interface name="nova_frame_manager_v1" version="2">
+    <description summary="NovaOS's frame around a toplevel, shared with the client">
+      NovaOS draws the frame of a window that asks for server-side
+      decorations: its glass, a title strip with the window's name and the
+      minimize, maximize and close controls, the resize band and the
+      shadow. A client that has a toolbar of its own can take the title
+      strip instead: its surface then runs under the strip and gets the
+      whole frame, NovaOS still draws the glass behind it, the controls
+      over it and the band and shadow around it, and the client draws the
+      window's name and starts moves (xdg_toplevel.move) from the empty
+      parts of the strip.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="unbind the manager">
+        Frames made with it stay.
+      </description>
+    </request>
+
+    <request name="get_frame">
+      <description summary="the frame of a toplevel's surface">
+        The surface must be an xdg_toplevel's. Nothing changes until
+        set_strip.
+      </description>
+      <arg name="id" type="new_id" interface="nova_frame_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+
+    <event name="quality" since="2">
+      <description summary="how much of the look this GPU carries">
+        NovaOS steps its look down when its frames miss their vblank and
+        back up after a long run on time, and its apps draw theirs the
+        same: 0 everything; 1 glass that does not follow the wallpaper's
+        drift; 2 glass without its blur, a matte fill of its colour; 3 that
+        and nothing moving on its own. A level a client does not know is
+        the cheapest it knows. Sent once on bind and whenever it changes.
+      </description>
+      <arg name="level" type="uint"/>
+    </event>
+  </interface>
+
+  <interface name="nova_frame_v1" version="1">
+    <description summary="a toplevel's frame, its title strip the client's"/>
+
+    <request name="destroy" type="destructor">
+      <description summary="back to NovaOS's own title strip">
+        The window gets NovaOS's title strip again, and a configure with
+        the size of the body under it.
+      </description>
+    </request>
+
+    <request name="set_strip">
+      <description summary="take the title strip">
+        The top height logical px of the surface are the window's title
+        strip: NovaOS centres its controls in it, on the right, and leaves
+        the rest to the client. While the window uses server-side
+        decorations, the next configure is for the whole frame. 0 gives the
+        strip back, as destroy does.
+      </description>
+      <arg name="height" type="uint" summary="logical px"/>
+    </request>
+
+    <event name="controls">
+      <description summary="where NovaOS's controls are">
+        The right width logical px of the strip hold NovaOS's controls,
+        with their margins; the client leaves them empty. Sent in reply to
+        set_strip and whenever it changes, before the configure it applies
+        to.
+      </description>
+      <arg name="width" type="uint" summary="logical px"/>
+    </event>
+  </interface>
+</protocol>

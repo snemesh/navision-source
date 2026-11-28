@@ -1,0 +1,53 @@
+# GitHub events to Помощник on build-node (docs/system-brain/own-llm.md,
+# «Задачи по событию»): a repeating task may run when CI fails on main, a pull
+# request opens or an issue gets a label, instead of by the clock. GitHub
+# cannot reach build-node (no public address), so build-node's own runner
+# takes the event and hands its payload to nova-agentd
+# (`nova-ctl agent event`), which runs the tasks waiting for it.
+#
+# The job runs main's copy of this file (workflow_run, pull_request_target and
+# issues always do) and checks nothing out: a pull request's code never runs
+# on this machine, only its title and text travel, and the tasks are told they
+# are untrusted. The job has no token (permissions: {}).
+#
+# One runner takes one job at a time: an event waits while an install builds
+# or waits out a game (docs/AUTO-INSTALL.md). With no install pending it goes
+# at once, game or not, as a task's run by the clock does.
+name: Events to Помощник
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  pull_request_target:
+    # labeled: the merge train took a pull request off (train-red,
+    # train-conflict, docs/TRAIN.md); it goes back to the chat that made it.
+    types: [opened, reopened, ready_for_review, labeled]
+  issues:
+    types: [opened, labeled]
+
+permissions: {}
+
+jobs:
+  tell:
+    # CI that passed, or ran for a pull request, is no event: no job for it.
+    if: >-
+      github.repository == 'snemesh/navision-source' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.event == 'push' &&
+        contains(fromJSON('["failure","timed_out","startup_failure"]'), github.event.workflow_run.conclusion))) &&
+      (github.event_name != 'pull_request_target' || github.event.action != 'labeled' ||
+       contains(fromJSON('["train-red","train-conflict"]'), github.event.label.name))
+    runs-on: [self-hosted, linux, novaos-install]
+    # Handing an event over takes a second; one that has not in this time
+    # found nova-agentd stuck, and the event is better lost than the runner
+    # held from the next install.
+    timeout-minutes: 5
+    steps:
+      - name: Tell nova-agentd
+        run: |
+          ctl=/usr/lib/novaos/current/target/release/nova-ctl
+          # Not told is no failure of the repository: a warning on the run.
+          "$ctl" agent event "$GITHUB_EVENT_NAME" "$GITHUB_EVENT_PATH" ||
+              echo "::warning title=Помощник не получил событие::nova-ctl agent event $GITHUB_EVENT_NAME failed (nova-agentd not running?)"

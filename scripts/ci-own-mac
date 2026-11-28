@@ -1,0 +1,45 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# A job of remote.yml on the user's Mac (docs/CI-MAC.md), first step after
+# the checkout. The build lives in CARGO_TARGET_DIR (~/novaos-ci/target, set
+# by the runner's .env), outside the checkout: it stays from job to job, and
+# that is the cache. So:
+# - the build over TARGET_CAP_GB goes whole: the Mac is the user's, and its
+#   disk is theirs first;
+# - the Mac stays awake while the job runs (caffeinate, ended with the job's
+#   worker), and may sleep as the user set it once the job is over.
+#
+#   scripts/ci-own-mac
+set -eu
+
+# A dev and a release build of the client crates are ~10 GB together; three
+# times that leaves room for a toolchain change or two before the cap. A build
+# from nothing takes the Mac's 8 cores ~5 minutes.
+TARGET_CAP_GB=30
+
+target=${CARGO_TARGET_DIR:-}
+if [ -n "$target" ] && [ -d "$target" ]; then
+    kb=$(du -sk "$target" | cut -f1)
+    echo "ci-own-mac: $target is $((kb / 1048576)) GB (cap $TARGET_CAP_GB)"
+    if [ "$kb" -gt $((TARGET_CAP_GB * 1048576)) ]; then
+        echo "ci-own-mac: over the cap, building from nothing"
+        rm -rf "$target"
+    fi
+fi
+
+# The job's worker: the ancestor of this step named Runner.Worker. caffeinate
+# -i holds idle sleep off until it exits, and not a moment longer.
+pid=$$
+while [ "$pid" -gt 1 ]; do
+    case "$(ps -o comm= -p "$pid")" in
+    *Runner.Worker) break ;;
+    esac
+    pid=$(ps -o ppid= -p "$pid" | tr -d ' ')
+done
+if [ "$pid" -gt 1 ]; then
+    nohup caffeinate -i -w "$pid" >/dev/null 2>&1 &
+    echo "ci-own-mac: the Mac stays awake until the job ends (worker $pid)"
+else
+    echo "ci-own-mac: no Runner.Worker above this step; the Mac may sleep as set"
+fi

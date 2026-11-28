@@ -1,0 +1,69 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Lets the control centre show what the computer draws from the mains: the
+# processor's energy meter (RAPL, /sys/class/powercap) is root's alone, and
+# nova-sysd runs as the desktop's user. Run once, as root:
+#
+#   sudo scripts/install-power           give the meter to the user who ran sudo
+#   sudo scripts/install-power remove    give it back to root
+#
+# One udev rule (/etc/udev/rules.d/70-nova-power.rules) hands the packages'
+# energy_uj to that user on every boot; udev is asked to apply it at once.
+# The kernel keeps the meter from other users since the Platypus attack
+# (power read finely enough tells about secrets being computed): only this
+# user's programs get it, no one else's.
+set -eu
+
+RULE=/etc/udev/rules.d/70-nova-power.rules
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Нужны права root: sudo $0 ${1:-}" >&2
+    exit 1
+fi
+
+# Ask udev to look at the meters again.
+retrigger() {
+    udevadm control --reload
+    udevadm trigger --action=add --subsystem-match=powercap
+    udevadm settle
+}
+
+case "${1:-}" in
+    '') ;;
+    remove)
+        rm -f "$RULE"
+        for f in /sys/class/powercap/*/energy_uj; do
+            [ -e "$f" ] && chown root "$f"
+        done
+        retrigger
+        echo "Счётчик энергии снова только у root: ватты в пункте управления не видны."
+        exit 0
+        ;;
+    *) sed -n '8,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+
+USER_NAME="${SUDO_USER:-}"
+if [ -z "$USER_NAME" ] || [ "$USER_NAME" = root ]; then
+    echo "Запустите через sudo от пользователя рабочего стола: sudo $0" >&2
+    exit 1
+fi
+if ! ls /sys/class/powercap/*/energy_uj >/dev/null 2>&1; then
+    echo "У процессора нет счётчика энергии RAPL: ваттам неоткуда взяться." >&2
+    exit 1
+fi
+
+cat > "$RULE" <<EOF
+# NovaOS (scripts/install-power): $USER_NAME reads the processor's energy meter,
+# so the control centre shows the watts the computer draws.
+ACTION=="add", SUBSYSTEM=="powercap", KERNEL=="*-rapl:*", RUN+="/bin/chown $USER_NAME /sys%p/energy_uj"
+EOF
+chmod 0644 "$RULE"
+retrigger
+
+if su "$USER_NAME" -s /bin/sh -c 'cat /sys/class/powercap/*/energy_uj' >/dev/null 2>&1; then
+    echo "Готово: $USER_NAME видит счётчик энергии, ватты появятся в пункте управления."
+else
+    echo "Правило записано ($RULE), но счётчик всё ещё закрыт: проверьте ls -l /sys/class/powercap/*/energy_uj" >&2
+    exit 1
+fi

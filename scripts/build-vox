@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Vox runs in the nova-voxd service next to nova-comp; keep this entry point
+# for existing setups.
+set -eu
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+exec cargo build --release -p nova-comp -p nova-voxd

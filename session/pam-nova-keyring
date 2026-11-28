@@ -1,0 +1,18 @@
+# >>> NovaOS keyring (scripts/install-keyring) >>>
+# The password typed at login unlocks the login keyring, as GDM and SDDM do
+# it (/etc/pam.d/gdm-password, /etc/pam.d/sddm); docs/adr/0002-keyring-login.md.
+# At the end of /etc/pam.d/login: auth comes after common-auth has checked
+# the password, session after common-session (pam_systemd) has set
+# XDG_RUNTIME_DIR, where the keyring's control socket lives. Both optional:
+# a keyring that does not open never keeps anyone from logging in, and
+# NovaOS asks for its password on the desktop then.
+# No auto_start: systemd's gnome-keyring-daemon.socket owns the daemon (the
+# user's manager outlives logins). A daemon PAM started itself would take
+# the control socket from it and could not own the bus name, so it would
+# unlock a keyring nobody reads (2026-10-27).
+# The control socket systemd listens on may have been removed by a stray
+# daemon since the last login: put back first (session/nova-keyring-socket).
+auth     optional  pam_gnome_keyring.so
+session  optional  pam_exec.so quiet /usr/local/libexec/nova-keyring-socket
+session  optional  pam_gnome_keyring.so
+# <<< NovaOS keyring <<<

@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the workspace's dependencies against deny.toml with cargo-deny.
+
+- advisories (RustSec: vulnerabilities, unsound code, yanked versions, unmaintained
+  crates the workspace names itself), bans and sources fail: exit 1;
+- licenses are a report: third-party crates whose license is outside
+  deny.toml's list are printed, the workspace's own crates (FSL-1.1-ALv2,
+  docs/LICENSING.md) are left out, and nothing fails.
+
+Runs in CI on every pull request and push to main (.github/workflows/ci.yml)
+and every night (.github/workflows/deps.yml), where an unchanged Cargo.lock meets
+a new advisory. cargo-deny fetches the advisory database itself (git, network).
+
+    scripts/check-deps              advisories, bans, sources + the licenses report
+    scripts/check-deps --advisories only the advisories (what the night run watches)
+"""
+
+import json
+import subprocess
+import sys
+import os
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def deny(*args, capture=False):
+    cmd = ["cargo", "deny", "--locked", *args]
+    if capture:
+        return subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return subprocess.run(cmd, cwd=ROOT)
+
+
+def workspace_crates():
+    out = subprocess.run(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+                         cwd=ROOT, stdout=subprocess.PIPE, check=True, text=True).stdout
+    return {p["name"] for p in json.loads(out)["packages"]}
+
+
+def licenses_report():
+    """Third-party crates whose license deny.toml does not list; never fails."""
+    ours = workspace_crates()
+    run = deny("--format", "json", "check", "licenses", capture=True)
+    outside = []
+    for line in run.stdout.splitlines():
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        fields = msg.get("fields", {})
+        if msg.get("type") != "diagnostic" or fields.get("code") != "rejected":
+            continue
+        for graph in fields.get("graphs", []):
+            krate = graph.get("Krate", {})
+            if krate.get("name") in ours:
+                continue
+            spans = sorted({label.get("span", "") for label in fields.get("labels", []) if label.get("span")})
+            outside.append(f"{krate.get('name')} {krate.get('version')}: {', '.join(spans) or '?'}")
+    print("check-deps: licenses (a report, not a gate; docs/LICENSING.md)")
+    if outside:
+        for line in sorted(set(outside)):
+            print(f"  outside deny.toml's list: {line}")
+    else:
+        print("  every third-party crate is under a license deny.toml lists")
+
+
+def main():
+    # cargo finds its subcommands in $CARGO_HOME/bin too, which need not be on PATH.
+    if subprocess.run(["cargo", "deny", "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+        print("check-deps: cargo-deny is missing: cargo install cargo-deny --locked", file=sys.stderr)
+        return 2
+    only_advisories = "--advisories" in sys.argv[1:]
+    checks = ["advisories"] if only_advisories else ["advisories", "bans", "sources"]
+    failed = deny("check", *checks).returncode != 0
+    if not only_advisories:
+        licenses_report()
+    if failed:
+        print(f"check-deps: {' '.join(checks)} failed: update the crate (`cargo update -p <crate> --precise <fixed>`),"
+              " or say in deny.toml's [advisories] ignore why it does not reach NovaOS", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

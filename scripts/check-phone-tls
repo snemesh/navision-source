@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Build/run actual TLS kernel-socket fixtures in private HOME/runtime/cwd. Never starts a listener/service."""
+import argparse
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--evidence", type=Path, help="where the logs and the manifest go (default: OUT_DIR, else target/check-phone-tls)")
+    parser.add_argument("out", nargs="?", type=Path, metavar="OUT_DIR", help="as --evidence: the folder scripts/check-ci gives each check")
+    args = parser.parse_args()
+    evidence = (args.evidence or args.out or ROOT / "target/check-phone-tls").resolve()
+    evidence.mkdir(parents=True, exist_ok=True)
+    built = subprocess.run(["cargo", "test", "-j", "4", "-p", "nova-phone", "--test", "tls_owner", "--no-run", "--message-format=json"],
+                           cwd=ROOT, text=True, capture_output=True)
+    artifact = None
+    with (evidence / "build.log").open("w") as log:
+        log.write(built.stderr.rstrip() + "\n")
+        for line in built.stdout.splitlines():
+            message = json.loads(line)
+            if message.get("reason") == "compiler-message":
+                log.write(message["message"].get("rendered", ""))
+            if message.get("reason") == "compiler-artifact" and message.get("executable") and message["target"]["name"] == "tls_owner":
+                artifact = Path(message["executable"])
+    assert built.returncode == 0 and artifact, "TLS test build failed; see build.log"
+    private = Path(tempfile.mkdtemp(prefix="phone-tls-"))
+    for name in ["home", "runtime", "config", "state", "tmp", "work"]:
+        (private / name).mkdir(mode=0o700)
+    env = {"HOME": str(private / "home"), "XDG_RUNTIME_DIR": str(private / "runtime"),
+           "XDG_CONFIG_HOME": str(private / "config"), "XDG_STATE_HOME": str(private / "state"), "TMPDIR": str(private / "tmp"),
+           "PATH": os.defpath, "LANG": "C.UTF-8", "RUST_BACKTRACE": "1"}
+    result = subprocess.run([str(artifact), "--test-threads=4", "--nocapture"], cwd=private / "work", env=env,
+                            text=True, capture_output=True)
+    (evidence / "tls.log").write_text((result.stdout + result.stderr).rstrip() + "\n")
+    assert result.returncode == 0, "TLS checks failed; see tls.log"
+    metadata = [json.loads(line.removeprefix("TLS_FIXTURE_METADATA ")) for line in result.stdout.splitlines()
+                if line.startswith("TLS_FIXTURE_METADATA ")]
+    assert len(metadata) == 1 and metadata[0]["public_fixture_keys_only"]
+    files = ["Cargo.lock", "crates/nova-phone/Cargo.toml", "crates/nova-phone/tests/tls_owner.rs", "scripts/check-phone-tls"]
+    files += [str(p.relative_to(ROOT)) for p in sorted((ROOT / "crates/nova-phone/tests/tls_owner").glob("*.rs"))]
+    summary = re.search(r"test result: ok\. (\d+) passed; 0 failed", result.stdout)
+    assert summary, "test result missing"
+    manifest = {"tests_passed": int(summary.group(1)), "production_release": False, "canonical_freeze": False, "vendor": "4b454aa79",
+                "actual_tls": True, "listeners": 0, "separate_relay_process": False,
+                "application_owner_proof": False, "public_fixture": metadata[0], "private_runtime": str(private),
+                "binary_sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
+                "source_sha256": {p: hashlib.sha256((ROOT / p).read_bytes()).hexdigest() for p in files}}
+    (evidence / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print("PASS: actual TLS sockets, pinned cert policy, local exporters, adversarial peers, lifecycle and explicit unsigned-probe limitation")
+    print("Evidence: " + str(evidence))
+
+
+if __name__ == "__main__":
+    main()

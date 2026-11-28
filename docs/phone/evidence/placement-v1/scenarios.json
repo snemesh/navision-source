@@ -1,0 +1,58 @@
+[
+  {
+    "edge": 256,
+    "height": 192,
+    "png_bytes": 79052,
+    "preview": "preview-256-photo-1600x1200.png",
+    "sha256": "535615abd60014076a670f67c4732a4e9b1f8c11c2622b5159ae438e67998e1a",
+    "source": "photo-1600x1200.png",
+    "source_sha256": "94e30cd1410c41a25d5c55cc891066a8ffafee4ddd342da4e8879f8f7e9b6d31",
+    "width": 256
+  },
+  {
+    "edge": 256,
+    "height": 85,
+    "png_bytes": 32900,
+    "preview": "preview-256-shot-900x300.png",
+    "sha256": "9083387d275a79d876ab47b1b977ca17c17d2ecf3c9cc0656afea847c60b4852",
+    "source": "shot-900x300.png",
+    "source_sha256": "0e8bc7e6a37518493e828484ffce959c04ab1574124bf50323acf7583b34b159",
+    "width": 256
+  },
+  {
+    "edge": 128,
+    "height": 128,
+    "png_bytes": 9702,
+    "preview": "preview-128-tall-300x900.png",
+    "sha256": "bd64455a7e9f78baa74b1178eeb7a2e2309b79a28ebcfb8facf5a7dc3328d29d",
+    "source": "tall-300x900.png",
+    "source_sha256": "bd4c9bf19f455bce0234c2288b25232fbf6f47d277109280f8c5d3c394cb036c",
+    "width": 43
+  },
+  {
+    "edge": 256,
+    "height": 20,
+    "png_bytes": 1097,
+    "preview": "preview-256-small-40x20.png",
+    "sha256": "d129864958560ec4c537f5d03049cb96c9e6d1780ac4d70af8406e4a0336dcd6",
+    "source": "small-40x20.png",
+    "source_sha256": "d129864958560ec4c537f5d03049cb96c9e6d1780ac4d70af8406e4a0336dcd6",
+    "width": 40
+  },
+  {
+    "edge": 64,
+    "height": 64,
+    "png_bytes": 6786,
+    "preview": "preview-64-translucent-600x600.png",
+    "sha256": "932e8cec448b9432773365c2c8d4d601c3ba98b401a3df9d95e0ea6f3c1b821d",
+    "source": "translucent-600x600.png",
+    "source_sha256": "25ec614b662d19b7cc93a3031b2396390f1668962760ce8a1ee4456a46fb6a4d",
+    "width": 64
+  },
+  {
+    "edge": 256,
+    "preview": null,
+    "source": "plan.pdf",
+    "source_sha256": "cc51c02fc36188d65fdaceeff202a29144a1787c7b0e6fe2fe5cad36edd10737"
+  }
+]

@@ -1,0 +1,84 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Check that NovaOS reads its theme again without a restart
+# (crates/nova-comp/src/session/reload.rs, `nova-ctl reload`): a headless NovaOS on
+# a copy of the tokens answers a reload once the theme is in use, a broken
+# tokens file is refused with what is wrong while the theme in use stays,
+# and the compositor keeps answering. Also that its log names the phases of
+# its start (crates/nova-comp/src/session/startup.rs).
+#
+#   cargo build --release -p nova-comp -p nova-ctl
+#   scripts/check-reload
+#
+# The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP
+# and NOVA_CTL name them. Needs a GPU render node.
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
+COMP="${NOVA_COMP:-$TARGET/release/nova-comp}"
+CTL="${NOVA_CTL:-$TARGET/release/nova-ctl}"
+for b in "$COMP" "$CTL"; do
+    [ -x "$b" ] || { echo "not built: $b (cargo build --release -p nova-comp -p nova-ctl)" >&2; exit 1; }
+done
+
+# A runtime folder of its own, short as a socket's path must be.
+T=$(mktemp -d -p "$XDG_RUNTIME_DIR" reload-XXXX)
+pid=
+cleanup() {
+    [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+    rm -rf "$T"
+}
+trap cleanup EXIT
+mkdir -p "$T/config/nova"
+cp "$ROOT/design/tokens.json" "$T/tokens.json"
+export XDG_RUNTIME_DIR="$T" XDG_CONFIG_HOME="$T/config" XDG_STATE_HOME="$T/state" NOVA_WAYLAND_SOCKET=wayland-reload
+export NOVA_COMP_SOCKET="$T/nova/comp-wayland-reload.sock"
+unset WAYLAND_DISPLAY
+"$COMP" --backend headless --size 800x600 --tokens "$T/tokens.json" >"$T/comp.log" 2>&1 &
+pid=$!
+
+failed=0
+ok() { echo "  ok    $1"; }
+bad() { echo "  FAIL  $1${2:+: $2}"; failed=$((failed + 1)); }
+
+# The control socket answers once NovaOS is up; it starts in well under a second.
+n=0
+until "$CTL" version >/dev/null 2>&1; do
+    n=$((n + 1))
+    if [ "$n" -gt 100 ] || ! kill -0 "$pid" 2>/dev/null; then
+        echo "nova-comp did not start; its log:" >&2
+        cat "$T/comp.log" >&2
+        exit 1
+    fi
+    sleep 0.1
+done
+
+if out=$("$CTL" reload 2>&1); then ok "the theme is read again"; else bad "the theme is read again" "$out"; fi
+grep -q "theme and app rules read again" "$T/comp.log" && ok "and says so in its log" || bad "and says so in its log"
+
+echo '{broken' >"$T/tokens.json"
+if out=$("$CTL" reload 2>&1); then
+    bad "a broken tokens file is refused" "it was taken"
+else
+    case "$out" in
+        *"the theme in use stays"*"tokens.json"*) ok "a broken tokens file is refused, saying which and that the theme stays" ;;
+        *) bad "a broken tokens file is refused, saying why" "$out" ;;
+    esac
+fi
+"$CTL" version >/dev/null 2>&1 && ok "NovaOS goes on answering" || bad "NovaOS goes on answering"
+
+# The log as text, without the terminal's colours.
+sed 's/\x1b\[[0-9;]*m//g' "$T/comp.log" >"$T/plain.log"
+for phase in "theme and state" backend "control socket" loop "first frame"; do
+    grep -q "phase=\"$phase\"" "$T/plain.log" && ok "its log times the start's phase «$phase»" || bad "its log times the phase «$phase»"
+done
+
+if [ "$failed" -gt 0 ]; then
+    echo "check-reload: $failed failed; log: $T/comp.log"
+    trap - EXIT
+    kill "$pid" 2>/dev/null || true
+    exit 1
+fi
+echo "check-reload: all passed"

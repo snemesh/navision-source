@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check ACP agents in System Brain headless (`docs/TEST-PLAN.md` § 24.13,
+`docs/SYSTEM-BRAIN.md`, «ACP»): a nova-agentd of this checkout on a socket
+and state of its own (never the user's), `agents.json` in a config folder of
+its own listing `scripts/fake-acp-agent` twice — `fake-acp` and `fake-login`
+(which wants `authenticate` first) — and, through the service's socket:
+
+- `nova-ctl agent status` and `project agents` list both, signed in, with
+  the agent's name and model; `fake-login` is signed in too (its entry
+  names the method), one that wants a sign-in is not (Settings shows its
+  `login`);
+- a chat on `fake-acp`: started on the chosen model (sent as
+  `session/set_config_option`), answered, a command asked about and
+  allowed, a long turn interrupted (`session/cancel`), a mode switched;
+- `fake-login`: the session authenticates once and answers;
+- a project whose dispatcher role is `fake-acp`: its dispatcher runs on
+  it, and its first message opens with the project's instructions.
+
+    cargo build -p nova-agentd -p nova-ctl -p nova-mcp
+    scripts/check-brain-acp [--bin DIR] [OUT_DIR]
+
+DIR: where the binaries are (the newer of target/debug and target/release). Needs
+python3 only: no GPU, no display, no subscription. Exit 0 passed, 1 failed.
+"""
+
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FAKE = os.path.join(ROOT, "scripts", "fake-acp-agent")
+# How long one answer of the service or the fake agent may take. Why: both
+# answer at once (a Python start is 30 ms); the service starts the agent
+# for the first message. A hundred times that covers a loaded build machine.
+# What it cuts: this check, failed with what was seen. Who sees it: the
+# person running it, with the step's name.
+STEP = 30
+
+# `NOVA_SANDBOX` of the service a check starts: its agents keep their cage
+# (nova_root::full) whatever full access this machine has, so a check runs
+# here as it runs in CI, where nothing turns full access on.
+CAGED = "check"
+
+
+class Fail(Exception):
+    pass
+
+
+def bins(args, required=("nova-agentd",)):
+    if "--bin" in args:
+        i = args.index("--bin")
+        if i + 1 >= len(args):
+            raise Fail("--bin needs a directory")
+        d = args[i + 1]
+        del args[i:i + 2]
+        return d
+    target = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+    profiles = (os.path.join(target, p) for p in ("debug", "release"))
+    built = [d for d in profiles if all(os.access(os.path.join(d, name), os.X_OK) for name in required)]
+    if built:
+        # The newer build: the one just made.
+        return max(built, key=lambda d: os.path.getmtime(os.path.join(d, "nova-agentd")))
+    raise Fail("missing build with " + ", ".join(required))
+
+
+class Link:
+    """One connection to the service: requests and what it says."""
+
+    def __init__(self, path):
+        self.s = socket.socket(socket.AF_UNIX)
+        self.s.connect(path)
+        self.s.settimeout(STEP)
+        self.f = self.s.makefile("rw")
+
+    def ask(self, req):
+        self.f.write(json.dumps(req) + "\n")
+        self.f.flush()
+        return self.next()
+
+    def next(self):
+        try:
+            line = self.f.readline()
+        except socket.timeout:
+            raise Fail("the service said nothing in %d s" % STEP)
+        if not line:
+            raise Fail("the service closed the connection")
+        return json.loads(line)
+
+
+class Watch:
+    """A session's journal as it comes."""
+
+    def __init__(self, path, sid):
+        self.link = Link(path)
+        self.sid = sid
+        # The journal read back comes with the attach, in either order: an
+        # entry before «attached» is the journal's, kept for `until` (a
+        # session with entries sent them first, and the watch failed, run
+        # 43140948447).
+        self.backlog = []
+        msg = self.link.ask({"op": "attach", "id": sid, "after": 0})
+        while msg.get("kind") == "entry":
+            self.backlog.append(msg)
+            msg = self.link.next()
+        if msg.get("kind") != "attached":
+            raise Fail("attach: %s" % msg)
+        self.seen = []
+
+    def until(self, what, test):
+        deadline = time.monotonic() + STEP
+        while time.monotonic() < deadline:
+            msg = self.backlog.pop(0) if self.backlog else self.link.next()
+            if msg.get("kind") != "entry":
+                continue
+            item = msg["entry"]["item"]
+            event = item.get("event") if item.get("type") == "agent" else None
+            if event is None:
+                continue
+            self.seen.append(event)
+            if test(event):
+                return event
+            # An agent that ended or failed says nothing more: what it said
+            # is the answer, not 30 s of silence.
+            if event["type"] in ("exited", "error"):
+                raise Fail("%s: the agent %s %s" % (what, event["type"], event.get("data")))
+        raise Fail("%s: not seen in %d s; seen %s" % (what, STEP, [e["type"] for e in self.seen][-12:]))
+
+    def text(self):
+        return "".join(e["data"]["delta"] for e in self.seen if e["type"] == "text")
+
+
+def kind(name):
+    return lambda e: e["type"] == name
+
+
+def main():
+    args = sys.argv[1:]
+    checks, failed = [], []
+
+    def check(name, ok, detail=""):
+        checks.append((name, ok, detail))
+        print(("ok    " if ok else "FAIL  ") + name + ("" if ok else ": " + detail), flush=True)
+        if not ok:
+            failed.append(name)
+
+    try:
+        bin_dir = bins(args)
+    except Fail as e:
+        print(e)
+        return 1
+    out = args[0] if args else tempfile.mkdtemp(prefix="check-brain-acp-")
+    os.makedirs(out, exist_ok=True)
+    # A short private folder: a socket path has 108 bytes at most.
+    run = tempfile.mkdtemp(prefix="nacp-", dir="/tmp")
+    os.chmod(run, 0o700)
+    home = tempfile.mkdtemp(prefix="check-brain-acp-home-")
+    config, state, work = (os.path.join(home, d) for d in ("config", "state", "work"))
+    for d in (os.path.join(config, "nova"), state, work):
+        os.makedirs(d)
+    # In the check's own temporary home: the agents run in their cage
+    # (nova_cage), which writes only to the home and temporary folders, and
+    # OUT_DIR may lie elsewhere (CI's is under the runner's work folder).
+    # Copied to OUT_DIR at the end.
+    log = os.path.join(home, "fake-acp.log")
+    open(log, "w").close()
+    python = shutil.which("python3")
+    agents = {"github": "off", "agents": [
+        {"id": "fake-acp", "label": "Fake ACP", "command": python, "args": [FAKE], "env": {"FAKE_ACP_LOG": log},
+         "modes": {"auto": "yolo"}},
+        {"id": "fake-login", "label": "Fake login", "command": python, "args": [FAKE],
+         "env": {"FAKE_ACP_AUTH": "1"}, "auth": "fake-login", "login": "fake login"},
+        {"id": "fake-out", "label": "Fake out", "command": python, "args": [FAKE],
+         "env": {"FAKE_ACP_AUTH": "1"}, "login": "fake out-login"},
+    ]}
+    with open(os.path.join(config, "nova", "agents.json"), "w") as f:
+        json.dump(agents, f)
+    env = dict(os.environ, XDG_CONFIG_HOME=config, XDG_STATE_HOME=state, NOVA_AGENT_SOCKET=os.path.join(run, "agent.sock"))
+    sock = env["NOVA_AGENT_SOCKET"]
+    service = subprocess.Popen([os.path.join(bin_dir, "nova-agentd"), "--socket", sock, "--state", os.path.join(state, "agents")],
+                               env=env, stdout=open(os.path.join(out, "agentd.log"), "w"), stderr=subprocess.STDOUT)
+    try:
+        deadline = time.monotonic() + STEP
+        while not os.path.exists(sock) and time.monotonic() < deadline and service.poll() is None:
+            time.sleep(0.05)
+        if not os.path.exists(sock):
+            raise Fail("nova-agentd did not start: see %s/agentd.log" % out)
+        ctl = lambda *a: subprocess.run([os.path.join(bin_dir, "nova-ctl"), *a], env=env, capture_output=True, text=True, timeout=STEP).stdout
+
+        status = ctl("agent", "status")
+        check("status: fake-acp signed in with its model", "Fake ACP signed in: fake-acp · FAKE-FAST" in status, status)
+        check("status: an entry naming its method is signed in", "Fake login signed in" in status, status)
+        check("status: one that wants a sign-in is not signed in", "Fake out not signed in" in status, status)
+        roles = ctl("project", "agents")
+        check("project agents: ACP agents are choices", "fake-acp" in roles and "fake-login" in roles and "fake-out" not in roles, roles)
+
+        link = Link(sock)
+        created = link.ask({"op": "create", "provider": "fake-acp", "cwd": work, "model": "fake-smart", "autonomy": "ask"})
+        sid = created["id"]
+        watch = Watch(sock, sid)
+        link.ask({"op": "say", "id": sid, "text": "hello"})
+        started = watch.until("started", kind("started"))
+        watch.until("turn end", kind("turn_finished"))
+        check("chat: answered", watch.text() == "echo: hello", watch.text())
+        sent = [json.loads(l) for l in open(log)]
+        model = [m for m in sent if m.get("method") == "session/set_config_option" and m["params"].get("configId") == "model"]
+        check("chat: the chosen model is set before the message", bool(model) and model[0]["params"]["value"] == "fake-smart"
+              and sent.index(model[0]) < next(i for i, m in enumerate(sent) if m.get("method") == "session/prompt"), str(model))
+        check("chat: started on the agent's own session", started["data"]["session"].startswith("fake-"), str(started))
+
+        watch.seen.clear()
+        link.ask({"op": "say", "id": sid, "text": "run make"})
+        approval = watch.until("approval", kind("approval"))["data"]
+        check("permission: asked about the command", approval["tool"] == {"kind": "command", "command": "make", "cwd": None}, str(approval))
+        link.ask({"op": "answer", "id": sid, "approval": approval["id"], "decision": "allow"})
+        end = watch.until("turn end", kind("turn_finished"))
+        check("permission: allowed, ran and answered", end["data"]["ok"] and watch.text().endswith("ran: make"), str(watch.seen[-4:]))
+
+        watch.seen.clear()
+        link.ask({"op": "say", "id": sid, "text": "sleep"})
+        watch.until("streaming", kind("text"))
+        link.ask({"op": "interrupt", "id": sid})
+        end = watch.until("turn end", kind("turn_finished"))
+        # The user's stop is no error: a turn not finished, with none to tell (#841).
+        check("interrupt: the turn ends stopped, with no error", end["data"] == {"ok": False, "error": None}, str(end))
+        check("interrupt: session/cancel sent", any(m.get("method") == "session/cancel" for m in map(json.loads, open(log))))
+
+        auth = link.ask({"op": "create", "provider": "fake-login", "cwd": work, "model": None, "autonomy": "ask"})["id"]
+        watch2 = Watch(sock, auth)
+        link.ask({"op": "say", "id": auth, "text": "who"})
+        watch2.until("turn end", kind("turn_finished"))
+        check("sign-in: the session authenticates and answers", watch2.text() == "echo: who", str(watch2.seen))
+
+        project = {"id": "", "name": "ACP", "folders": [work], "instructions": "Говори кратко.",
+                   "roles": {"dispatcher": {"provider": "fake-acp"}, "tasks": {"provider": "fake-acp"}}}
+        saved = link.ask({"op": "save_project", "project": project})
+        pid = saved["project"]["id"]
+        disp = link.ask({"op": "dispatcher", "project": pid})["id"]
+        sessions = link.ask({"op": "list"})["sessions"]
+        info = next(s for s in sessions if s["id"] == disp)
+        check("project: the dispatcher runs on its role's ACP agent", info["provider"] == "fake-acp", str(info))
+        open(log, "w").close()
+        watch3 = Watch(sock, disp)
+        link.ask({"op": "say", "id": disp, "text": "hi"})
+        watch3.until("turn end", kind("turn_finished"))
+        prompt = next(m for m in map(json.loads, open(log)) if m.get("method") == "session/prompt")
+        first = prompt["params"]["prompt"][0]["text"]
+        check("project: instructions open the first message", first.startswith("<instructions>") and "Говори кратко." in first, first[:200])
+        new = next(m for m in map(json.loads, open(log)) if m.get("method") == "session/new")
+        names = [s["name"] for s in new["params"]["mcpServers"]]
+        if os.path.exists(os.path.join(bin_dir, "nova-dispatch")):
+            check("project: the dispatcher gets its tools as an MCP server", "dispatch" in names, str(names))
+        check("project: answered", watch3.text() == "echo: hi", watch3.text())
+    except (Fail, StopIteration, KeyError, subprocess.TimeoutExpired, OSError) as e:
+        check("ran to the end", False, repr(e))
+    finally:
+        service.send_signal(signal.SIGTERM)
+        try:
+            service.wait(STEP)
+        except subprocess.TimeoutExpired:
+            service.kill()
+            service.wait()
+        shutil.rmtree(run, ignore_errors=True)
+        if os.path.exists(log):
+            shutil.copy(log, os.path.join(out, "fake-acp.log"))
+        shutil.rmtree(home, ignore_errors=True)
+    with open(os.path.join(out, "report.md"), "w") as f:
+        f.write("# check-brain-acp\n\n" + "\n".join("- %s %s%s" % ("✓" if ok else "✗", n, "" if ok else ": " + d) for n, ok, d in checks) + "\n")
+    print("%d checks, %d failed; %s/report.md" % (len(checks), len(failed), out))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

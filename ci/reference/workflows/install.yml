@@ -1,0 +1,87 @@
+# Merged main installs itself on build-node (docs/AUTO-INSTALL.md): once CI
+# is green on a push to main, build-node's own runner builds and installs that
+# commit with scripts/promote and restarts NovaOS when the release needs it,
+# never during a game (scripts/auto-install).
+#
+# Only main's green CI, or a hand-run from the Actions tab, starts it: a pull
+# request never runs on this runner — it is the machine the user works on, and
+# what it installs runs as root (CLAUDE.md, «Доверенная база»).
+name: Install on build-node
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+# One install at a time; a newer one waits instead of cutting a build off,
+# and of several waiting only the newest is kept.
+concurrency:
+  group: install-build-node
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    if: >-
+      github.repository == 'snemesh/navision-source' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main'))
+    runs-on: [self-hosted, linux, novaos-install]
+    # A game is waited out (scripts/auto-install): an evening of play must
+    # not fail the install. GitHub's own limit for a self-hosted job is 5 days.
+    timeout-minutes: 1440
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # main's scripts run the install, whichever commit went green.
+          ref: main
+          persist-credentials: false
+      - name: Install
+        env:
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: scripts/auto-install ${SHA:+"$SHA"}
+
+  # Smoothness of what was just installed on this machine's own GPU, against
+  # the release measured before (scripts/gpu-hitch, docs/AUTO-INSTALL.md
+  # «Плавность на GPU»): CI's runners draw with llvmpipe and judge no times.
+  # Only merged main runs here, as in the install. Red when the same numbers
+  # are worse in two measures; then an issue with the label `bug` says so.
+  gpu-hitch:
+    needs: install
+    runs-on: [self-hosted, linux, novaos-install]
+    permissions:
+      contents: read
+      issues: write
+    # Three runs of check-hitch take about half an hour, a second measure of
+    # the scenarios that were worse a few minutes more; a game is waited out
+    # first, as in the install.
+    timeout-minutes: 1440
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      # The release is installed: what waits goes as the next batch now, not
+      # after the measure below (~12 minutes, 2026-11-26). The step is
+      # train.yml's, run here because this job holds the one runner; it uses the
+      # user's gh, as there. A step that fails is run again by train.yml when
+      # this run ends.
+      - name: The next batch does not wait for the measure
+        continue-on-error: true
+        # As train.yml's job: a hung git or gh, not a long step.
+        timeout-minutes: 30
+        run: scripts/ci-train step
+      - name: Measure on the GPU
+        env:
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        # Headless NovaOS of its own: nothing of this job speaks to the desk
+        # on the monitor.
+        run: env -u WAYLAND_DISPLAY -u NOVA_COMP_SOCKET -u DISPLAY scripts/gpu-hitch ${SHA:+"$SHA"}

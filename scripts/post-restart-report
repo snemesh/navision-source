@@ -1,0 +1,126 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# A read-only report of a NovaOS restart onto release SHA: started just before
+# the restart is asked for (scripts/auto-install runs it as its own user unit),
+# it waits for the monitor's compositor to end — an update's restart may wait
+# hours for the user to be away, so that wait has no limit and costs nothing
+# (pidwait sleeps on the process) — and for the new one to come, then writes
+# what runs at +90 s and at +10 min into
+# ~/projects/out-live/restart-<sha8>/post-restart.txt, ending with «finished». It reads files, /proc and nova-ctl's answers; it clicks,
+# draws and changes nothing.
+#
+#   scripts/post-restart-report SHA
+#
+# NOVA_REPORT_DIR is where restart-<sha8>/ goes (default ~/projects/out-live).
+set -eu
+
+sha=${1:?usage: post-restart-report SHA}
+short=$(printf '%.8s' "$sha")
+BASE=/usr/lib/novaos
+state="${XDG_STATE_HOME:-$HOME/.local/state}/nova"
+log="$state/nova-comp.log"
+out="${NOVA_REPORT_DIR:-$HOME/projects/out-live}/restart-$short"
+file="$out/post-restart.txt"
+ctl="$BASE/current/target/release/nova-ctl"
+# The monitor's desk, not whichever one the environment names (auto-install).
+export WAYLAND_DISPLAY=wayland-nova
+unset NOVA_COMP_SOCKET
+# How long the new compositor may take to come once the old one has gone: a
+# restart takes seconds; past this the report says the restart never came.
+CHANGE_WAIT=300
+# The two looks: once the desk is up, and once it has run a while.
+FIRST=90
+SECOND=600
+
+mkdir -p "$out"
+exec >"$file" 2>&1
+
+# The compositor on the monitor: the udev backend's. Named by what it is,
+# not by what the others are: a sandbox runs `--backend headless`, which a
+# list of exclusions once missed and took for the new desk (2026-11-03).
+monitor_comp() {
+    pgrep -a -x nova-comp 2>/dev/null | grep -e '--backend udev' | grep -v -e '--greeter' \
+        | awk '{print $1; exit}'
+}
+
+old=$(monitor_comp || true)
+# Lines of the log before the restart: panics and errors after them are new.
+skip=0
+if [ -f "$log" ]; then skip=$(wc -l <"$log"); fi
+echo "restart onto $sha, asked $(date -u +%FT%TZ); old nova-comp ${old:-none}"
+
+# The old one goes when the restart comes, however long it waits.
+if [ -n "$old" ]; then
+    pidfile=$(mktemp)
+    echo "$old" >"$pidfile"
+    pidwait -F "$pidfile" 2>/dev/null || true
+    rm -f "$pidfile"
+    echo "old nova-comp ended $(date -u +%FT%TZ)"
+fi
+
+waited=0
+while :; do
+    new=$(monitor_comp || true)
+    if [ -n "$new" ] && [ "$new" != "$old" ]; then break; fi
+    if [ "$waited" -ge "$CHANGE_WAIT" ]; then
+        echo "no new nova-comp after ${CHANGE_WAIT} s (now: ${new:-none}): the restart did not happen"
+        echo finished
+        exit 0
+    fi
+    sleep 2
+    waited=$((waited + 2))
+done
+echo "new nova-comp $new at $(date -u +%FT%TZ)"
+
+# The log since the restart; a log the restart started anew is read whole.
+since() {
+    [ -f "$log" ] || return 0
+    n=$(wc -l <"$log")
+    if [ "$n" -ge "$skip" ]; then tail -n +"$((skip + 1))" "$log"; else cat "$log"; fi
+}
+
+release() { readlink "/proc/$1/exe" 2>/dev/null | sed -n 's|.*/releases/\([0-9a-f]\{8\}\).*|\1|p'; }
+
+look() {
+    echo
+    echo "== $1 $(date -u +%FT%TZ)"
+    echo "current: $(readlink -f "$BASE/current")"
+    pid=$(monitor_comp || true)
+    if [ -n "$pid" ]; then
+        echo "nova-comp: pid $pid, release $(release "$pid"), since $(ps -o lstart= -p "$pid")"
+    else
+        echo "nova-comp: none on the monitor"
+    fi
+    for p in nova-agentd nova-brain nova-mcp nova-monitor; do
+        pgrep -x "$p" 2>/dev/null | while read -r q; do echo "$p: pid $q, release $(release "$q")"; done
+    done
+    # Root's own services run from /usr/local/libexec, not from the release
+    # (the `separate` rows of scripts/apply-table): an older copy is a merged
+    # fix that does not work (#2450).
+    awk '!/^#/ && $2 == "separate" { print $1 }' "$BASE/current/scripts/apply-table" 2>/dev/null | while read -r p; do
+        [ -f "/usr/local/libexec/$p" ] || continue
+        want=$(awk -v p="target/release/$p" '$2 == p { print $1; exit }' "$BASE/current/SHA256SUMS" 2>/dev/null)
+        have=$(sha256sum <"/usr/local/libexec/$p" 2>/dev/null | cut -d' ' -f1)
+        if [ "$have" = "$want" ]; then is="the release's"; else is="OLDER than the release"; fi
+        echo "$p (root): the copy is $is, the service is $(systemctl is-active "$p.service" 2>/dev/null || true)"
+    done
+    echo "panics: $(since | grep -c 'panicked' || true)"
+    echo "errors and warnings:"
+    since | grep -E ' (ERROR|WARN) ' | tail -20 || true
+    since | grep 'reopening Claude' | tail -1 || true
+    # Claude Desktop runs each of its windows in a scope of its own.
+    echo "Claude Desktop: $(systemctl --user list-units 'app-com.anthropic.Claude*' --state=running --no-legend 2>/dev/null | wc -l)"
+    if [ -x "$ctl" ] && tray=$("$ctl" tray 2>/dev/null); then
+        echo "tray Claude: $(printf '%s\n' "$tray" | grep -ci claude || true)"
+    else
+        echo "tray: compositor did not answer"
+    fi
+}
+
+sleep "$FIRST"
+look "+${FIRST} s"
+sleep "$((SECOND - FIRST))"
+look "+$((SECOND / 60)) min"
+echo
+echo finished

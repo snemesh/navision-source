@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that programs in a NovaOS terminal see the grid the window shows,
+here and over ssh (no GPU, no NovaOS).
+
+bash with session/bashrc runs in a nova-keeper session, as scripts/nova-term
+starts it, with TERM=foot as foot sets it. The terminal of this script plays
+foot: it runs `nova-keeper attach` and its size is the window's grid.
+
+1. A new window: `stty size` and `tput cols` say the grid.
+2. The window changes size (resized, maximized, another scale or font: foot
+   sets its tty's size and the attach client gets SIGWINCH): the programs
+   see the new grid.
+3. Another window takes the session (NovaOS restarted, `nova-term
+   --restore`), at another size: the programs see that one.
+4. ssh: the far side is told a TERM every host knows (xterm-256color), not
+   foot, which macOS and many servers lack (#1310: zsh scrolled one line
+   with "<" and programs took 80 columns). A stand-in `ssh` early on PATH
+   says what it was given.
+5. ssh localhost, when it logs in without a password: the far shell sees
+   the grid and draws with xterm-256color.
+6. A command glued to `;`, `|` or `&&` (`true;echo …`, as a pasted line
+   may be) runs in the shell, not sent to the agent at the prompt (#1325).
+
+    cargo build --release -p nova-keeper
+    scripts/check-term-size
+
+The keeper comes from $CARGO_TARGET_DIR (else target/) unless NOVA_KEEPER
+names it. Sessions live in a folder of their own (NOVA_KEEP_DIR): the
+user's terminals are never touched.
+"""
+
+import fcntl
+import os
+import pty
+import re
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+from headless_wait import Stuck, until  # noqa: E402
+
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+KEEPER = os.environ.get("NOVA_KEEPER") or os.path.join(TARGET, "release", "nova-keeper")
+BASHRC = os.path.join(ROOT, "session", "bashrc")
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def set_size(fd, rows, cols):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+
+class Window:
+    """A terminal of this script showing a session, `rows`×`cols` big."""
+
+    def __init__(self, sid, env, rows, cols):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:
+            # foot sizes its tty before the program reads it, mostly; the
+            # session waits for the size either way.
+            set_size(0, rows, cols)
+            os.execve(KEEPER, [KEEPER, "attach", sid], env)
+        self.lock = threading.Lock()
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        while True:
+            try:
+                r, _, _ = select.select([self.fd], [], [], 1)
+                if r and not os.read(self.fd, 65536):
+                    return
+            except OSError:
+                return
+
+    def resize(self, rows, cols):
+        # As foot does on a new grid: the kernel signals the attach client.
+        set_size(self.fd, rows, cols)
+
+    def type(self, keys):
+        os.write(self.fd, keys.encode())
+
+    def close(self):
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        try:
+            os.waitpid(self.pid, 0)
+        except ChildProcessError:
+            pass
+
+
+def scene():
+    for prog in (KEEPER,):
+        if not os.access(prog, os.X_OK):
+            check(False, f"{prog} is built (cargo build --release -p nova-keeper)")
+            return
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    keep = tempfile.mkdtemp(prefix="ts-", dir=runtime)
+    work = tempfile.mkdtemp(prefix="check-term-size-")
+    # The stand-in ssh: says the TERM and the size the far side would get.
+    fake = os.path.join(work, "bin")
+    os.mkdir(fake)
+    with open(os.path.join(fake, "ssh"), "w") as f:
+        f.write('#!/bin/sh\necho "FAR term=$TERM size=$(stty size)"\n')
+    os.chmod(os.path.join(fake, "ssh"), 0o755)
+    # A runtime folder of its own: a line sent to the agent by mistake finds
+    # no agent of the user's to talk to.
+    run = os.path.join(work, "run")
+    os.mkdir(run, 0o700)
+    env = dict(os.environ, NOVA_KEEP_DIR=keep, TERM="foot", XDG_RUNTIME_DIR=run)
+    env.pop("NOVA_TERM_SESSION", None)
+    sid = None
+    win = None
+    asked = [0]
+
+    def dump():
+        return subprocess.run([KEEPER, "dump", sid], env=env, capture_output=True, text=True).stdout
+
+    def answer(tag):
+        """The line the shell printed for the last `tag` asked."""
+        found = re.findall(r"^%s%d (.*)$" % (tag, asked[0]), dump(), re.M)
+        return found[-1].strip() if found else None
+
+    def ask(tag, command, what):
+        asked[0] += 1
+        win.type(f"echo {tag}{asked[0]} {command}\r")
+        try:
+            return until(lambda: answer(tag), what, waiting_on=())
+        except Stuck as e:
+            check(False, str(e))
+            return None
+
+    def sizes(rows, cols, what):
+        got = ask("SZ", "$(stty size) $(tput cols) $COLUMNS", what)
+        want = f"{rows} {cols} {cols} {cols}"
+        check(got == want, f"{what}: stty size, tput cols, COLUMNS = {got!r}, the grid is {want!r}")
+
+    try:
+        sid = subprocess.run([KEEPER, "new", "--cwd", work, "--", "bash", "--rcfile", BASHRC],
+                             env=env, capture_output=True, text=True, check=True).stdout.strip()
+        win = Window(sid, env, 30, 100)
+        try:
+            until(lambda: "❯" in dump(), "bash with session/bashrc shows its prompt")
+        except Stuck as e:
+            check(False, str(e))
+            return
+        sizes(30, 100, "a new window")
+        win.resize(41, 173)
+        sizes(41, 173, "after the window grew (resize, maximize, another scale)")
+        win.resize(22, 64)
+        sizes(22, 64, "after it shrank")
+        win.close()
+        win = Window(sid, env, 27, 139)
+        sizes(27, 139, "another window took the session (restore after a restart)")
+
+        print("ssh")
+        win.type(f"PATH={fake}:$PATH\r")
+        far = ask("SSH", "$(ssh far.example)", "the stand-in ssh")
+        check(far == "FAR term=xterm-256color size=27 139",
+              f"the far side is told xterm-256color at the grid, not foot: {far!r}")
+        win.type(f"PATH=${{PATH#{fake}:}}\r")
+        local = ask("TERM", "$TERM", "the local TERM")
+        check(local == "foot", f"this terminal keeps foot's own TERM: {local!r}")
+        real_ssh(win, ask)
+
+        print("commands glued to ; | &&")
+        for line in ("true;echo GLUED%d ran", "echo GLUED%d ran|cat", "true&&echo GLUED%d ran"):
+            asked[0] += 1
+            win.type(line % asked[0] + "\r")
+            try:
+                got = until(lambda: answer("GLUED"), f"{line!r} to run")
+            except Stuck as e:
+                got = str(e)
+            check(got == "ran", f"{line % asked[0]!r} runs in the shell, not sent to the agent: {got!r}")
+    except subprocess.CalledProcessError as e:
+        check(False, f"{e.cmd}: {e.stderr}")
+    finally:
+        if sid:
+            subprocess.run([KEEPER, "kill", sid], env=env, capture_output=True)
+        if win:
+            win.close()
+        shutil.rmtree(keep, ignore_errors=True)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def real_ssh(win, ask):
+    """ssh localhost with a pty, where it logs in without a password."""
+    probe = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "localhost", "true"],
+                           capture_output=True, text=True) if shutil.which("ssh") else None
+    if not probe or probe.returncode != 0:
+        print("  skip  ssh localhost: no login without a password here")
+        return
+    far = ask("REAL", "$(ssh -tt -o BatchMode=yes localhost 'echo $TERM $(stty size) $(tput cols)' | tr -d '\\r')",
+              "ssh localhost")
+    check(far == "xterm-256color 27 139 139", f"ssh localhost: the far shell sees the grid, TERM xterm-256color: {far!r}")
+
+
+scene()
+if failures:
+    print(f"\n{len(failures)} failed")
+    sys.exit(1)
+print("\nall ok")

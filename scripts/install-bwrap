@@ -1,0 +1,55 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# The agents' cage on an Ubuntu older than 26.04 (docs/ROOT.md, stage 2):
+# NovaOS's own bubblewrap (scripts/build-bwrap) at a place only root
+# writes, where nova-cage looks for it before /usr/bin/bwrap. Where Ubuntu
+# lets only programs AppArmor names make user namespaces (24.04:
+# kernel.apparmor_restrict_unprivileged_userns=1), an AppArmor profile
+# names it, as 26.04's own bwrap-userns-restrict names /usr/bin/bwrap.
+# Run as root:
+#
+#   install-bwrap            from the installed release (/usr/lib/novaos/current)
+#   install-bwrap remove     take both away
+set -eu
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+BIN=/usr/local/libexec/nova-bwrap
+PROFILE=/etc/apparmor.d/nova-bwrap
+
+[ "$(id -u)" -eq 0 ] || { echo "Нужны права root: sudo $0 ${1:-}" >&2; exit 1; }
+
+case "${1:-}" in
+    '') ;;
+    remove)
+        if [ -e "$PROFILE" ]; then
+            apparmor_parser -R "$PROFILE" 2>/dev/null || true
+            rm -f "$PROFILE"
+        fi
+        rm -f "$BIN"
+        exit 0
+        ;;
+    *) echo "install-bwrap [remove]" >&2; exit 2 ;;
+esac
+
+new="$ROOT/target/release/nova-bwrap"
+[ -x "$new" ] || { echo "в релизе нет nova-bwrap (scripts/build-bwrap)" >&2; exit 1; }
+mkdir -p "$(dirname "$BIN")"
+install -o root -g root -m 755 "$new" "$BIN.new"
+mv -f "$BIN.new" "$BIN"
+
+if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
+    cat >"$PROFILE.new" <<PROFILE
+# NovaOS (scripts/install-bwrap): its own bubblewrap may make user
+# namespaces, as Ubuntu lets /usr/bin/bwrap where it is new enough.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile nova-bwrap $BIN flags=(unconfined) {
+  userns,
+  include if exists <local/nova-bwrap>
+}
+PROFILE
+    mv -f "$PROFILE.new" "$PROFILE"
+    apparmor_parser -r "$PROFILE"
+fi

@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""A sidebar row of Settings pressed stays lit through every frame.
+
+On a headless NovaOS of its own (1920×1080, light, motion on) every frame
+drawn is written (`nova-comp --frames DIR`). The pointer rests on «Обои»
+with «Внешний вид» open, then presses it. From the press until the end
+every frame must show the row shaded (the pointer's) or lit (the open
+one's), never bare: before, the press put the shade out at once while the
+row was lit only when the compositor's model of Обои came, so for the
+frames between it went dark and came back — a blink. «Внешний вид» must be
+put out in the same frame as Обои is lit, not after it: the back and
+forward buttons' plates had the ids of these two rows (`settings-nav-0`,
+`-1`), one element for both, so the row put out was not drawn again and
+kept its plate.
+
+A row is bare when its pixel just inside its left edge is (within
+`SAME`) the sidebar's glass just outside it, at the same height.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-settings-app -p nova-sysd -p nova-voxd --bins
+    scripts/check-settings-blink [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/), NOVA_COMP and
+NOVA_CTL override them. Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1:
+llvmpipe draws so slowly that the press and the model mostly land in one
+frame). The desktop runs in a private XDG_RUNTIME_DIR and config home: the
+desktop on the monitor is never touched.
+"""
+
+import json
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, UI_WAIT, Checks, Desk, need, wait_for  # noqa: E402
+
+APP = os.path.join(RELEASE, "nova-settings")
+SIZE = (1920, 1080)
+SETTINGS = {"theme": "light", "dust": False, "motion": True, "autotile": False}
+# Sections by index (crates/nova-settings/src/lib.rs).
+APPEARANCE, WALLPAPER = 0, 1
+# Channels this close are the same colour: the glass under a bare row and
+# beside it differ by its blur's gradient, a few units at most.
+SAME = 3
+# Frames are this long after the press at most.
+AFTER = 1.5
+
+
+class Conn:
+    def __init__(self, d):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(UI_WAIT)
+        self.sock.connect(os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket))
+        self.file = self.sock.makefile("rb")
+
+    def ask(self, req):
+        self.sock.sendall(json.dumps(req).encode() + b"\n")
+        return json.loads(self.file.readline() or b"null")
+
+
+def row(d, i):
+    def find():
+        try:
+            return next(iter(json.loads(d.ctl("hits", "--json", "Settings(Section(%d))" % i).stdout) or []), None)
+        except json.JSONDecodeError:
+            return None
+    return wait_for(find)
+
+
+def pixel(path, x, y):
+    w = int(os.path.basename(path).rsplit("-", 1)[1].split("x")[0])
+    with open(path, "rb") as f:
+        f.seek((y * w + x) * 4)
+        return tuple(f.read(3))
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="settings-blink-")
+    need(APP, "nova-settings")
+    frames = os.path.join(out, "frames")
+    shutil.rmtree(frames, ignore_errors=True)
+    os.makedirs(frames)
+    checks = Checks()
+    with Desk("sb", out, size=SIZE, settings=dict(SETTINGS), args=("--frames", frames)) as d:
+        Conn(d).ask({"op": "open_settings", "section": "appearance"})
+        checks.check(d.wait_window(lambda w: w.get("app_id") == "nova-settings") is not None, "Settings open")
+        rows = {i: row(d, i) for i in (APPEARANCE, WALLPAPER)}
+        if not all(rows.values()):
+            checks.check(False, "the sidebar's rows are listed: %s" % rows)
+            checks.finish(out)
+        wall = rows[WALLPAPER]
+        # The pointer at the row's right end; the pixels are read at its left.
+        px, py = wall["x"] + wall["w"] - 12, wall["y"] + wall["h"] / 2
+        d.ctl("pointer", str(px), str(py))
+        time.sleep(1.0)
+        before = len(os.listdir(frames))
+        d.click(px, py)
+        time.sleep(AFTER)
+    names = sorted(os.listdir(frames))
+    inside = {i: (int(r["x"] + 4), int(r["y"] + r["h"] / 2)) for i, r in rows.items()}
+    outside = {i: (int(r["x"] - 3), int(r["y"] + r["h"] / 2)) for i, r in rows.items()}
+
+    def lit(path, i):
+        a, b = pixel(path, *inside[i]), pixel(path, *outside[i])
+        return max(abs(p - q) for p, q in zip(a, b)) > SAME
+
+    final = os.path.join(frames, names[-1])
+    # Обои lit as the open one: as the last frame shows it.
+    accent = pixel(final, *inside[WALLPAPER])
+    bare, late = [], []
+    for n in names[max(0, before - 1):]:
+        path = os.path.join(frames, n)
+        if not lit(path, WALLPAPER):
+            bare.append(n)
+        elif pixel(path, *inside[WALLPAPER]) == accent and lit(path, APPEARANCE):
+            late.append(n)
+    checks.check(len(names) > before, "frames came after the press: %d" % (len(names) - before))
+    checks.check(not bare, "«Обои» is never bare after the press: %d bare frames %s" % (len(bare), bare[:5]))
+    checks.check(lit(final, WALLPAPER) and not lit(final, APPEARANCE), "at the end «Обои» is lit and «Внешний вид» put out")
+    checks.check(not late, "«Внешний вид» is put out as «Обои» is lit, not frames after: %s" % late[:5])
+    shutil.rmtree(frames, ignore_errors=True)
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

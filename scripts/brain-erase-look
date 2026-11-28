@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Frames of «Удалить навсегда» in the Помощник on a headless NovaOS with
+`fake_agentd` (never the user's service): a chat's menu with «Удалить
+навсегда…», the card that asks first (its name, what will go, the worktree
+line, «Вернуть будет нельзя.»), the card gone after Esc, the note after the
+card's «Удалить навсегда» (what was kept and why), «Задачи» → «Архив» with
+the button on an archived task and its card, and the search's archived
+line under the pointer with its trash, a right press there opening the card.
+Each in the light and the dark theme.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/brain-erase-look [--themes light,dark] OUT_DIR
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1), dbus-run-session and
+gdbus. Prints what it could not find; the pictures are for the eye.
+"""
+
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import Desk, own_session_bus, wait_for  # noqa: E402
+
+DESK = (1700, 1000)
+WINDOW = (30, 40, 1640, 940)
+
+
+def load_script(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(HERE, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def node(nodes, pred):
+    return next((n for n in nodes if pred(n)), None)
+
+
+def scene(theme, out):
+    from brain_desk import Brain
+    Link = load_script("check-brain-acp").Link
+    home = tempfile.mkdtemp(prefix="brain-erase-")
+    env = {"HOME": home, "NOVA_LANG": "ru"}
+    with Desk("be%d%s" % (os.getpid(), theme[0]), out, size=DESK, settings={"theme": theme, "dust": False}, env=env) as d:
+        b = Brain(d)
+        # Before the window opens: one chat in a worktree, two in the archive.
+        link = Link(b.sock)
+        chats = [s for s in link.ask({"op": "list"}).get("sessions", []) if s.get("role", "chat") == "chat"]
+        tree, gone, found = chats[1], chats[2], chats[3]
+        link.ask({"op": "isolate", "id": tree["id"]})
+        link.ask({"op": "close", "id": gone["id"]})
+        link.ask({"op": "close", "id": found["id"]})
+        if not b.open(["--session", str(chats[0]["id"])]):
+            raise SystemExit("the window did not open")
+        b.place(*WINDOW)
+        win = b.window()["id"]
+
+        def shot(name, pointer=(1500, 950)):
+            d.ctl("pointer", *pointer)
+            d.settle()
+            d.shot("%s-%s" % (name, theme), "--window", win, "--frame")
+
+        def press(pred, what, right=False):
+            n = node(b.nodes(), pred)
+            if n is None:
+                print("  no %s: %s" % (what, [(x.name, x.role) for x in b.nodes()][-40:]))
+                return None
+            if right:
+                d.ctl("pointer", int(n.centre[0]), int(n.centre[1]), "--right-click")
+            else:
+                d.click(*n.centre)
+            d.settle()
+            return n
+
+        def menu_item():
+            press(lambda n: n.name.startswith(tree["title"][:20]), "the chat's row", right=True)
+            b.wait_nodes(lambda ns: any(n.name == "Удалить навсегда…" for n in ns))
+
+        # 1. The chat's menu ends with «Удалить навсегда…».
+        menu_item()
+        shot("e1-menu")
+        # 2. Its card: the name, what will go, the worktree, no undo.
+        press(lambda n: n.name == "Удалить навсегда…", "«Удалить навсегда…»")
+        b.wait_nodes(lambda ns: any(n.name == "Удалить навсегда" for n in ns))
+        shot("e2-card")
+        # 3. Esc leaves it.
+        d.keys("Escape")
+        shot("e3-esc")
+        # 4. The second press: the note says what went and what stayed.
+        menu_item()
+        press(lambda n: n.name == "Удалить навсегда…", "«Удалить навсегда…»")
+        press(lambda n: n.name == "Удалить навсегда" and "button" in n.role, "the card's «Удалить навсегда»")
+        time.sleep(1)
+        shot("e4-deleted")
+        # 5. «Задачи» → «Архив»: the button on an archived task, and its card.
+        if press(lambda n: n.name == "Задачи" and "button" in n.role, "«Задачи»"):
+            time.sleep(1)
+            if press(lambda n: n.name.startswith("Архив"), "«Архив»"):
+                shot("e5-tasks-archive")
+                if press(lambda n: n.name.startswith("Удалить «") and "button" in n.role, "an archived task's «Удалить навсегда…»"):
+                    shot("e6-tasks-card")
+                    d.keys("Escape")
+            d.keys("Escape")
+            d.settle()
+        # 6. The search: the archived line under the pointer shows its trash; a right press opens the card.
+        if press(lambda n: n.name == "Поиск чатов", "the search"):
+            d.type(found["title"][:6])
+            line = b.wait_nodes(lambda ns: any(n.name.startswith("Вернуть") for n in ns))[0]
+            row = node(line, lambda n: n.name.startswith("Вернуть"))
+            if row:
+                at = (int(row.centre[0]), int(row.centre[1]))
+                shot("e7-search-trash", pointer=at)
+                d.ctl("pointer", at[0], at[1], "--right-click")
+                d.settle()
+                shot("e8-search-card")
+            else:
+                print("  no archived line in the search: %s" % [(x.name, x.role) for x in line][-30:])
+
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = args[0] if args else tempfile.mkdtemp(prefix="brain-erase-look-")
+    own_session_bus()
+    for t in themes:
+        scene(t, out)
+    print(out)
+
+
+if __name__ == "__main__":
+    main()

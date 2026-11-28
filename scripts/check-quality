@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""The look steps down on a GPU that cannot keep up, and back up once it
+can (issue #1627, `crates/nova-shell-live/src/quality.rs`,
+`crates/nova-comp/src/frame/quality.rs`, `docs/FRAME-PACING.md` «Уровень
+вида»). On a headless NovaOS of its own (1600×1000, dust and drift off)
+whose first frames are drawn slowly on purpose (`NOVA_SLOW_FRAMES`: each
+takes SLOW_MS longer than the 60 Hz period, as on a weak card), with the
+frame probe (`examples/frame_probe.rs`) animating in a corner all along:
+- before any frame is judged the look is whole (`nova-ctl profile`:
+  `quality` full) and the Dock's glass blurs what is under it;
+- frames that keep missing their vblank step it down level by level to
+  `still`, each step said in the log with its numbers («N of 180 late»);
+- the Dock's glass is then plain: a matte fill, other pixels than the blur;
+- once the load is gone the frames land on time and the look climbs back
+  to `full` (`NOVA_QUALITY_CLIMB`: after CLIMB clean frames instead of the
+  half-minute of motion a live session waits), its glass as it was;
+- with the probe gone NovaOS sleeps: its threads barely switch, and no
+  step is taken without frames.
+
+On the software renderer (CI) only the way down is judged: llvmpipe's
+frames are late without the slowdown too. Headless frames are heard only
+because the check asks
+(`NOVA_QUALITY_HEADLESS=1`); a monitor's frames always are (`backend/udev`).
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example frame_probe
+    scripts/check-quality [OUT_DIR]
+"""
+
+import os
+import re
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, Checks, Desk, judges_time, need, proc_wakeups  # noqa: E402
+
+PROBE = os.environ.get("FRAME_PROBE") or os.path.join(RELEASE, "examples", "frame_probe")
+SIZE = (1600, 1000)
+SETTINGS = {"theme": "light", "dust": False, "motion": False, "autotile": False}
+# How much longer each slowed frame takes: past the 16.7 ms period whatever
+# the frame itself costs, so every one of them lands a vblank late.
+SLOW_MS = 20
+# Slowed frames: the three steps down need three windows of 180 judged
+# frames (`WINDOW`); the rest keeps the look at the bottom for a while.
+SLOW_FRAMES = 700
+# The waits for a level pass this as `quiet`: the slowed frames are a sleep
+# in nova-comp, not work, and the probe costs next to nothing, so the check's
+# processes look idle (`headless_wait.BUSY_SHARE`) while frames go on. The
+# slow phase lasts SLOW_FRAMES × ~37 ms ≈ 26 s; a wait still ends at once
+# when nova-comp or the probe exits.
+WAIT_QUIET = 60.0
+# Clean frames before each step up, for the check (live: CLIMB_FIRST, 1800).
+CLIMB = 120
+# The Dock's glass, a band at the bottom centre of the screen.
+DOCK = (SIZE[0] // 2 - 200, SIZE[1] - 60, SIZE[0] // 2 + 200, SIZE[1] - 20)
+# A channel of a pixel differs when it moved more than this (0–255): the
+# blur and the matte fill differ by tens; the same look, by rounding only.
+CHANNEL = 6
+# Share of the band's pixels that must differ between blur and plain, and
+# may differ between the whole look before and after.
+PLAIN_DIFFERS, SAME_DIFFERS = 0.2, 0.02
+# How long NovaOS is watched with nothing to draw, and the context switches
+# of all its threads allowed meanwhile: a loop polling would switch every
+# frame (120 in 2 s); a sleeping one, a handful.
+QUIET, QUIET_SWITCHES = 2.0, 30
+
+
+def differs(a, b):
+    """Share of the Dock band's pixels that differ between pictures a and b."""
+    x0, y0, x1, y1 = DOCK
+    n = changed = 0
+    for y in range(y0, y1, 2):
+        for x in range(x0, x1, 2):
+            n += 1
+            pa, pb = a.rgba(x, y), b.rgba(x, y)
+            changed += any(abs(pa[c] - pb[c]) > CHANNEL for c in range(3))
+    return changed / max(n, 1)
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-quality-")
+    need(PROBE, "frame_probe")
+    c = Checks()
+    env = {"NOVA_QUALITY_HEADLESS": "1", "NOVA_SLOW_FRAMES": "%dx%d" % (SLOW_MS, SLOW_FRAMES), "NOVA_QUALITY_CLIMB": str(CLIMB)}
+    with Desk("quality", out, size=SIZE, settings=SETTINGS, env=env) as d:
+        def level():
+            return (d.ctl_json("profile") or {}).get("quality")
+
+        probe = d.spawn([PROBE, "--size", "240x180"], log="probe.txt")
+        w = d.wait_window(lambda w: w.get("app_id") == "nova-frame-probe", alive=lambda: d.alive() and probe.poll() is None)
+        if not w:
+            raise SystemExit("the probe showed no window, see " + os.path.join(out, "probe.txt"))
+        d.ctl("move", w["id"], 40, 80, 240, 180)
+        # The Dock with the probe's icon, before a window of frames is judged.
+        whole = d.frame("whole")
+        c.check(level() == "full", "the look starts whole: %s" % level())
+        reached = d.until(lambda: level() == "still", "the look to step down to still", waiting_on=[probe], quiet=WAIT_QUIET)
+        c.check(bool(reached), "frames that miss step the look down to still")
+        plain = d.frame("plain")
+        if whole and plain:
+            share = differs(whole, plain)
+            c.check(share >= PLAIN_DIFFERS, "the Dock's glass is plain: %.0f%% of its pixels differ from the blur (at least %.0f%%)" % (100 * share, 100 * PLAIN_DIFFERS))
+        if judges_time():
+            back = d.until(lambda: level() == "full", "the look to climb back to full", waiting_on=[probe], quiet=WAIT_QUIET)
+            c.check(bool(back), "frames on time again bring the whole look back")
+            again = d.frame("again")
+            if whole and again:
+                share = differs(whole, again)
+                c.check(share <= SAME_DIFFERS, "the Dock's glass blurs again as before: %.1f%% of its pixels differ (at most %.0f%%)" % (100 * share, 100 * SAME_DIFFERS))
+        else:
+            # llvmpipe draws on the runner's CPU: its frames miss without the
+            # slowdown too, and the look rightly stays down.
+            print("  info  the climb back is not judged on the software renderer: its frames are late by themselves")
+        probe.terminate()
+        probe.wait()
+        d.settle()
+        pid = d.comp.pid
+        start = proc_wakeups(pid)
+        time.sleep(QUIET)
+        switches = proc_wakeups(pid) - start
+        c.check(switches <= QUIET_SWITCHES, "NovaOS sleeps with nothing to draw: %d switches in %.0f s (at most %d)" % (switches, QUIET, QUIET_SWITCHES))
+    log = re.sub(r"\x1b\[[0-9;]*m", "", open(d.log_path).read())
+    steps = re.findall(r"quality: frames (?:miss their vblank, the look steps down|land on time again, the look steps up).*", log)
+    for s in steps:
+        print("        " + s[:200])
+    downs = [s for s in steps if "steps down" in s]
+    c.check(len(downs) == 3, "three steps down, each in the log: %d" % len(downs))
+    c.check(all(re.search(r"late=\d+ of=180", s) for s in downs), "each step down says how many of the last 180 frames were late")
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

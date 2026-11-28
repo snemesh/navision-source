@@ -1,0 +1,55 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Game mode for NovaOS: Steam's console interface on its own console beside
+# the desktop, turned on and off from the control centre. Run once, as root:
+#
+#   sudo scripts/install-game-mode           install Steam, gamescope and the game session
+#   sudo scripts/install-game-mode remove    take the game session away (Steam stays)
+#
+# Steam comes from Ubuntu's multiverse (steam-installer, which asks to accept
+# Valve's licence) and needs 32-bit libraries, so the i386 architecture is
+# added. The game session is session/nova-game@.service; the polkit rule lets
+# its user start and stop it without a password.
+set -eu
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+LIB=/usr/local/lib/nova
+UNIT=/etc/systemd/system/nova-game@.service
+RULES=/etc/polkit-1/rules.d/50-nova-game.rules
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Нужны права root: sudo $0 ${1:-}" >&2
+    exit 1
+fi
+user="${SUDO_USER:-}"
+
+case "${1:-}" in
+    '') ;;
+    remove)
+        [ -z "$user" ] || systemctl stop "nova-game@$user.service" 2>/dev/null || true
+        rm -f "$UNIT" "$RULES" "$LIB/nova-game"
+        systemctl daemon-reload
+        echo "Игровой режим убран. Steam и gamescope остались: apt remove steam-installer gamescope"
+        exit 0
+        ;;
+    *) sed -n '7,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+
+if ! dpkg --print-foreign-architectures | grep -qx i386; then
+    dpkg --add-architecture i386
+fi
+apt-get update
+apt-get install -y gamescope steam-installer
+
+install -Dm755 "$ROOT/scripts/nova-game" "$LIB/nova-game"
+install -Dm644 "$ROOT/session/nova-game@.service" "$UNIT"
+install -Dm644 "$ROOT/session/50-nova-game.rules" "$RULES"
+systemctl daemon-reload
+
+echo
+echo "Игровой режим установлен. В NovaOS: пункт управления → кнопка с геймпадом"
+echo "(или Super+G, ⌃⌘G на клавиатуре Apple). В первый раз Steam откроется окном"
+echo "в NovaOS: примите лицензию и войдите. Обратно из Steam — та же клавиша,"
+echo "выключить — выйти из Steam или нажать кнопку ещё раз."
+echo "Застряли: по SSH  systemctl stop nova-game@$user  — экран вернётся в NovaOS."

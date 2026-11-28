@@ -1,0 +1,38 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Runs from PAM (pam_exec, as root) when a console login opens its session,
+# just before pam_gnome_keyring (session/pam-nova-keyring, installed by
+# scripts/install-keyring to /usr/local/libexec/nova-keyring-socket).
+#
+# pam_gnome_keyring unlocks the keyring through the daemon's control socket,
+# $XDG_RUNTIME_DIR/keyring/control, which systemd's gnome-keyring-daemon.socket
+# listens on. The user's manager outlives logins (linger, SSH sessions), and
+# any gnome-keyring-daemon started outside systemd removes that file when it
+# ends (gkd_control_stop); systemd then listens on a path nobody can reach
+# and the login's password unlocks nothing (2026-10-27). So when the file is
+# missing, the socket unit is restarted: systemd puts the file back, and the
+# next line hands it the password. A file that is there is left alone.
+#
+# Never in the way of the login: optional in PAM, quiet, and it gives up on
+# a user manager that does not answer (SOCKET_WAIT).
+[ "${PAM_TYPE:-}" = open_session ] || exit 0
+[ -n "${PAM_USER:-}" ] || exit 0
+uid=$(id -u "$PAM_USER" 2>/dev/null) || exit 0
+[ -S "/run/user/$uid/keyring/control" ] && exit 0
+# No user manager yet (it is pam_systemd's to start): nothing to restart.
+systemctl is-active --quiet "user@$uid.service" || exit 0
+# How long the login waits for the user's manager to restart the socket.
+# Why: the console login itself waits on this line. A socket restart is a
+# few milliseconds of systemd's work; a manager that has not done it in five
+# seconds is stuck, and then the login goes on without it: the keyring stays
+# locked and NovaOS asks for its password on the desktop. Load does not
+# stretch it much: the job is a unit restart, not the daemon's start (that
+# comes later, on the first connection).
+SOCKET_WAIT=5
+if timeout "$SOCKET_WAIT" systemctl --user -M "$PAM_USER@" restart gnome-keyring-daemon.socket; then
+    logger -t nova-keyring-socket "the keyring's control socket was gone; gnome-keyring-daemon.socket restarted for $PAM_USER"
+else
+    logger -t nova-keyring-socket "the keyring's control socket is gone and the user's manager did not restart it within ${SOCKET_WAIT}s"
+fi
+exit 0

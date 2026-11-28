@@ -1,0 +1,19 @@
+[package]
+name = "nova-ipc"
+description = "Control protocol of the NovaOS compositor: JSON lines over a Unix socket, its socket and a blocking client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.23"
+nova-motion.workspace = true
+nova-media = { path = "../nova-media" }
+nova-settings = { path = "../nova-settings" }
+nova-system = { path = "../nova-system" }
+nova-tray = { path = "../nova-tray" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

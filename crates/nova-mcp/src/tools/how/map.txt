@@ -1,0 +1,102 @@
+# The map of how_to: a task in the user's words → the ready call.
+# One task a line: words (Russian and English, comma-separated) | the call | a note.
+# In the call: ON becomes true, or false when the task says to turn something off;
+# N becomes the first number of the task (or stays N: put one in).
+# A new tool or switch of NovaOS → a line here (the tests check every tool and switch named exists).
+
+ночной режим, ночной свет, тёплый экран, теплые цвета, night mode, night light | set_system {"night": ON} |
+wi-fi, вайфай, вай-фай, беспроводная сеть, интернет, wifi | set_system {"wifi": ON} | joining a network is the user's: open_settings {"section": "wifi"}
+bluetooth, блютуз, блютус | set_system {"bluetooth": ON} | off is the user's; connect a paired device: set_system {"connect_device": "<address from system_controls>"}
+имя компьютера bluetooth, имя по блютуз, bluetooth name | set_system {"bluetooth_name": "<имя>"} | as other devices see the computer
+виден по bluetooth, видимость блютуз, обнаруживаемый, bluetooth visible, discoverable | set_system {"bluetooth_visible": ON} | for a few minutes; a device pairing from there is asked of the user
+искать устройства заново, обновить список bluetooth, rescan bluetooth | set_system {"bluetooth_rescan": true} | while Settings → Bluetooth shows
+подключаться автоматически, автоподключение bluetooth, auto-connect | set_system {"auto_connect": "<address from system_controls>"} | turning it off is the user's
+устройства без имени, сначала ближние, bluetooth unnamed devices | change_setting {"action": {"Bluetooth": {"unnamed": "all"}}} | sound_and_input, all or hide; {"Bluetooth": {"near_first": false}} keeps the order found
+громкость, громче, тише, звук погромче, volume, louder, quieter | set_system {"volume": N} | or {"volume_step": 10} / {"volume_step": -10}
+выключить звук, без звука, заглушить звук, mute sound | set_system {"mute": true} |
+включить звук, вернуть звук, unmute | set_system {"mute": false} |
+яркость, ярче, темнее экран, brightness | set_system {"brightness": N} | monitors that answer DDC/CI
+не беспокоить, режим фокуса, уведомления, do not disturb, focus mode | set_system {"dnd": ON} |
+энергосбережение, режим питания, производительность, power profile, battery saver, performance mode | set_system {"power_profile": "balanced"} | saver, balanced or performance
+звуковой выход, наушники, колонки, динамики, sound output, headphones, speakers | set_system {"output": N} | the output's id from system_controls
+микрофон, звуковой вход, записывать с микрофона наушников, microphone, sound input, input device | set_system {"input": N} | the input's id from system_controls; a Bluetooth headset's microphone lowers its sound to the headset mode
+тёмная тема, темная тема, светлая тема, тема оформления, dark mode, light mode, dark theme, light theme | set_look {"theme": "dark"} | light, dark or system
+акцентный цвет, цвет акцента, accent color | set_look {"accent": "indigo"} | indigo, violet, rose, orange, emerald or graphite
+обои, фон рабочего стола, картинка стола, wallpaper, background | set_look {"wallpaper": "aurora"} | dawn, aurora, dusk or night
+прозрачность стекла, стекло, transparency, glass | set_look {"transparency": N} | percent 0–100; blur: {"blur": px}
+размытие, blur | set_look {"blur": N} | pixels
+док, панель приложений, скрывать док, dock, hide dock | set_look {"dock": "auto"} | always, auto or off
+верхняя панель, панель сверху, top bar, menu bar | set_look {"top_bar": "full"} | full or min
+уменьшить прозрачность, без прозрачности, reduce transparency | change_setting {"switch": "reduce_transparency", "on": ON} |
+вид приложений, оформление приложений, app look | change_setting {"switch": "app_look", "on": ON} |
+движение обоев, живые обои, wallpaper motion, animated wallpaper | change_setting {"switch": "wallpaper_motion", "on": ON} |
+пыль на обоях, частицы на обоях, wallpaper dust | change_setting {"switch": "wallpaper_dust", "on": ON} |
+автоматическая плитка, авто плитка, autotile, auto tiling | change_setting {"switch": "autotile", "on": ON} |
+музыка в верхней панели, музыкальная капсула, music bar | change_setting {"switch": "music_bar", "on": ON} |
+увеличение дока, лупа дока, dock magnification, dock magnify | change_setting {"switch": "dock_magnify", "on": ON} | its size: change_setting {"slider": "dock_magnify_size", "value": 0.5}
+естественная прокрутка, натуральная прокрутка, natural scrolling | change_setting {"switch": "natural_scroll", "on": ON} |
+ускорение указателя, ускорение мыши, pointer acceleration, mouse acceleration | change_setting {"switch": "pointer_acceleration", "on": ON} |
+касание для нажатия, тап для клика, tap to click | change_setting {"switch": "tap_to_click", "on": ON} |
+правый клик двумя пальцами, two finger click | change_setting {"switch": "two_finger_click", "on": ON} |
+тачпад при наборе, typing rests trackpad | change_setting {"switch": "typing_rests_trackpad", "on": ON} |
+раскладка мак, mac layout, macos keys | change_setting {"switch": "mac_layout", "on": ON} |
+залипание клавиш, залипающие клавиши, модификаторы по очереди, sticky keys | change_setting {"switch": "sticky_keys", "on": ON} | five Shifts switch it too: sticky_five_shifts
+медленные клавиши, клавиша срабатывает с задержкой, slow keys | change_setting {"switch": "slow_keys", "on": ON} | its delay: {"slider": "slow_keys_delay", "value": 300} (ms)
+случайные повторы, дребезг клавиш, двойные нажатия, bounce keys, key debounce | change_setting {"switch": "bounce_keys", "on": ON} | its interval: {"slider": "bounce_keys_interval", "value": 300} (ms)
+скорость повтора клавиш, повтор клавиш, key repeat rate | change_setting {"slider": "key_repeat_rate", "value": 25} | repeats a second, 2–50
+задержка повтора клавиш, задержка до повтора, key repeat delay | change_setting {"slider": "key_repeat_delay", "value": 200} | ms, 100–1500
+iso клавиша, iso swap | change_setting {"switch": "iso_swap", "on": ON} |
+автоматическая раскладка, автопереключение раскладки, auto layout | change_setting {"switch": "auto_layout", "on": ON} |
+двойной shift, double shift | change_setting {"switch": "double_shift", "on": ON} |
+скриншот в буфер, копировать снимок, screenshot to clipboard | change_setting {"switch": "shot_copy", "on": ON} |
+миниатюра снимка, превью скриншота, screenshot thumbnail | change_setting {"switch": "shot_thumbnail", "on": ON} |
+открывать снимок в разметке, screenshot editor | change_setting {"switch": "shot_editor", "on": ON} |
+курсор на снимке, cursor in screenshots | change_setting {"switch": "shot_cursor", "on": ON} |
+курсор в записи, cursor in recordings | change_setting {"switch": "record_cursor", "on": ON} |
+кадры записи, record frames | change_setting {"switch": "record_frames", "on": ON} |
+мигание курсора терминала, terminal blink | change_setting {"switch": "terminal_blink", "on": ON} |
+звук печати в терминале, terminal typing | change_setting {"switch": "terminal_typing", "on": ON} |
+звуки интерфейса, системные звуки, interface sounds, ui sounds | change_setting {"switch": "sounds", "on": ON} |
+звук наведения, hover sounds | change_setting {"switch": "sounds_hover", "on": ON} |
+звук клавиатуры, typing sounds | change_setting {"switch": "sounds_typing", "on": ON} |
+звук печати агента, typing out sounds | change_setting {"switch": "sounds_typing_out", "on": ON} |
+громкость звуков интерфейса, sounds volume | change_setting {"slider": "sounds_volume", "value": 0.5} | 0 to 1
+скорость указателя, скорость мыши, pointer speed, mouse speed | change_setting {"slider": "pointer_speed", "value": 0.5} | 0 slowest, 0.5 default, 1 fastest
+скорость прокрутки, scroll speed | change_setting {"slider": "scroll_speed", "value": 0.5} | 0 to 1
+скорость речи, speech speed | change_setting {"slider": "speech_speed", "value": 0.5} | 0 to 1
+раскладка клавиатуры, переключить язык, keyboard layout, switch language | change_setting {"layout": "ru"} | by name or badge in settings {"section": "keyboard"}
+открыть настройки, настройки, settings, preferences | open_settings {"section": "appearance"} | appearance, wallpaper, dock, mouse, wifi, bluetooth, keyboard, shortcuts, key_access, assistant, voice, speech, screenshots, monitors, terminal, sounds, accounts
+что в настройках, прочитать настройки, read settings | settings {"section": "appearance"} | the section as data
+что в пункте управления, состояние системы, control centre, system controls | system_controls {} |
+сочетания клавиш, горячие клавиши, хоткеи, keyboard shortcuts, hotkeys | shortcuts {} | change one: set_shortcut
+открыть программу, запустить приложение, launch app, open app, start app | launch_app {"name": "<name>"} | apps lists them
+терминал, консоль, terminal | run {"command": "terminal"} |
+браузер, открыть сайт, перейти на сайт, открыть адрес, browser, open website, go to url | browser_open {"url": "<address>"} | then browser_go, browser_click, browser_fill, browser_read
+открыть папку, файлы, показать папку, open folder, files | open_folder {"path": "~/"} |
+закрыть окно, close window | close_window {"id": N} | windows gives ids
+развернуть окно, максимизировать, maximize window | maximize_window {"id": N} |
+свернуть окно, minimize window | minimize_window {"id": N} |
+полный экран, fullscreen | fullscreen_window {"id": N} |
+переместить окно, двигать окно, размер окна, move window, resize window | set_window_frame {"id": N, "x": 0, "y": 0, "w": 1200, "h": 800} |
+окно на другой стол, окно на другой монитор, move window to desktop | move_window {"id": N, "desktop": 2} |
+плитка, разложить окна, tile windows, tiling | toggle_tiling {} | a layout: set_layout {"layout": "columns"}
+раскладка окон, layout of windows, master stack | set_layout {"layout": "columns"} | columns, master, centered, dwindle, spiral, grid, monocle
+другой рабочий стол, переключить стол, switch desktop | switch_desktop {"desktop": N} |
+какие окна, список окон, windows, list windows | windows {} |
+мониторы, экраны, displays, monitors | outputs {} |
+скриншот, снимок экрана, screenshot | screenshot {} |
+прочитать текст с экрана, распознать текст, ocr, read text | read_text {} |
+записать экран, запись экрана, видео экрана, record screen | record_start {} | the human manner while it records; record_stop ends it
+пауза, играть, следующий трек, музыка, play, pause, next track, music | media_action {"action": "play_pause"} | play, pause, next, previous, volume…
+сказать вслух, озвучить, say aloud, speak | say {"text": "<text>"} |
+удалить программу, uninstall app | remove_app {"name": "<name>"} |
+скрыть программу, hide app | hide_app {"name": "<name>", "hidden": true} |
+перезапустить novaos, перезапуск, restart novaos | restart_novaos {} |
+освободить место, место на диске, free space, disk space | free_space {} |
+удалить чат навсегда, удалить задачу помощника, delete chat forever | delete_chat {} |
+проекты, мои проекты, projects | projects {} |
+нагрузка, память, процессы, состояние машины, system status, cpu, memory | system_status {} |
+трей, значки в трее, tray icons | tray {} |
+нажать кнопку, кнопка в окне, press button, click button | ui_act {"text": "<its words>", "role": "button"} | any element of a window or the chrome by its words or #id
+заполнить поле, ввести текст в поле, fill field, enter text | ui_act {"text": "<the field's label>", "role": "entry", "action": "set_text", "value": "<text>"} |
+режим человека, как человек, по-человечески, human mode, act like a person | work_mode {"mode": "human"} | work_mode {"mode": "work"} returns to work

@@ -1,0 +1,26 @@
+[package]
+name = "nova-report"
+description = "NovaOS's system report («Отчёт о системе»): a snapshot of the hardware, drivers, resources and recent errors in one Markdown file, made on request"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nova-report"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+nova-child = { path = "../nova-child" }
+nova-disks.workspace = true
+nova-monitor.workspace = true
+nova-panic.workspace = true
+nova-paths.workspace = true
+nova-settings.workspace = true
+nova-words.workspace = true
+regex = "1"
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

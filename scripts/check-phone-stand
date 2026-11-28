@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# The P5 verified-peer stand (docs/phone/b2-stand.md): builds the real nova-phoned relay and runs the stand's
+# end-to-end tests — the nova-phone client adapter → TCP → relay → TLS 1.3 → production owner parts → the real Hub
+# actor (World fake agent). 127.0.0.1 only; isolated temporary state; no user state, services or desktop.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cargo build -q -p nova-phoned -p nova-voxd
+target="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+export NOVA_PHONED="$target/debug/nova-phoned"
+# The phone's voice (talk_tests): a real nova-voxd, run with --fake by the test.
+export NOVA_VOXD="$target/debug/nova-voxd"
+cargo test -q -p nova-agentd --bin nova-agentd phone::owner::run -- --ignored --nocapture

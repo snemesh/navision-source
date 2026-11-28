@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check screenshots and screen sharing (wlr-screencopy,
+ext-image-copy-capture, the control socket's `screenshot`) against
+headless NovaOS instances.
+
+Each scenario starts its own `nova-comp --backend headless` on a socket of
+its own (the desktop on the monitor is never touched), captures with the
+test client of `crates/nova-comp/examples/capture.rs`, `nova-ctl` and the
+locker of `examples/shell_client/main.rs`, and compares the captures with the
+compositor's own frame of the same screen, read back from it
+(`nova-ctl scanout`).
+
+Every step waits for the event it needs (a window drawn, a client's line,
+the desk gone quiet, `scripts/headless_wait.py`), never for a time: on a
+loaded runner a capture took seconds where it takes milliseconds here
+(#1091).
+
+    cargo build --release -p nova-comp -p nova-ctl --examples
+    scripts/check-capture [OUT_DIR]
+
+Captures stay in OUT_DIR (a temporary directory by default). The binaries
+come from $CARGO_TARGET_DIR (else target/). Needs foot, and for the dmabuf
+captures a GPU render node or, on the software renderer (a CI runner),
+/dev/udmabuf open to the user: NovaOS then takes dmabufs made of memory
+(NOVA_SOFTWARE_DMABUF, `backend/headless/gpu.rs`), and the copy into one is
+checked as on a GPU.
+"""
+
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import CTL, RELEASE, STILL, Checks, Desk, Stuck, load_png, need  # noqa: E402
+
+CAPTURE = os.path.join(RELEASE, "examples", "capture")
+SHELL = os.path.join(RELEASE, "examples", "shell_client")
+SCALE = 2
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="capture-")
+os.makedirs(OUT, exist_ok=True)
+checks = Checks()
+check = checks.check
+
+
+def desk(name):
+    """A 4K headless NovaOS, still (`theme dark` in the damage scenario
+    must change the screen, and nothing else may), its dmabufs on the
+    software renderer the test client's udmabufs (on a GPU it changes
+    nothing)."""
+    return Desk("cap-%d-%s" % (os.getpid(), name), os.path.join(OUT, name), size=(1920, 1080), scale=SCALE, settings=STILL,
+                env={"NOVA_SOFTWARE_DMABUF": "1"})
+
+
+def path(d, name):
+    return os.path.join(d.out, name)
+
+
+def last_line(out):
+    return out.strip().splitlines()[-1] if out and out.strip() else "no output"
+
+
+def foot_window(d):
+    """foot's window once it drew itself, or None (a FAIL said why)."""
+    d.spawn(["foot"])
+    try:
+        return d.drawn(lambda w: w["app_id"] == "foot", "foot's window drawn")
+    except Stuck as e:
+        check(False, "foot's window is drawn: %s" % e)
+        return None
+
+
+def ipc(d, req):
+    """One request on the control socket, its reply. No time limit: the
+    compositor answers, or closes the socket when it exits."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket))
+    s.sendall((json.dumps(req) + "\n").encode())
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = s.recv(1 << 20)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    return json.loads(data) if data else {}
+
+
+def compare(a, b, *options):
+    """B matches A (the part of A at --at X,Y), as `capture compare` says."""
+    p = subprocess.run([CAPTURE, "compare", a, b, *options], capture_output=True, text=True)
+    return p.returncode == 0, (p.stdout + p.stderr).strip().splitlines()[0].split(": ", 1)[-1]
+
+
+def near(rgb, hexcolor, tolerance=6):
+    want = ((hexcolor >> 16) & 0xFF, (hexcolor >> 8) & 0xFF, hexcolor & 0xFF)
+    return all(abs(a - b) <= tolerance for a, b in zip(rgb, want))
+
+
+def px(png, x, y):
+    return png.rgba(x, y)[:3]
+
+
+def captures(d, foot):
+    """Every way of capturing the screen, then the compositor's own frame:
+    (the captures of the whole screen, the own frame's path)."""
+    full = {
+        "wlr-shm": [CAPTURE, "wlr", path(d, "wlr-shm.png")],
+        "wlr-dmabuf": [CAPTURE, "wlr", path(d, "wlr-dmabuf.png"), "--dmabuf"],
+        "ext-shm": [CAPTURE, "ext", path(d, "ext-shm.png")],
+        "nova-ctl": [CTL, "screenshot", path(d, "nova-ctl.png")],
+    }
+    for name, argv in full.items():
+        code, out = d.finish(argv, name)
+        check(code == 0, "%s captured (%s)" % (name, last_line(out)))
+    with open(path(d, "nova-ctl-stdout.png"), "wb") as f:
+        # The compositor answers or exits; nova-ctl ends either way.
+        f.write(subprocess.run([CTL, "screenshot", "-"], env=d.env, capture_output=True).stdout)
+    reply = ipc(d, {"op": "screenshot", "region": {"x": 0, "y": 0, "w": 64, "h": 32}})
+    check(reply.get("kind") == "screenshot" and (reply.get("width"), reply.get("height")) == (128, 64) and reply.get("png", "").startswith("iVBOR"),
+          "a region comes back as base64 PNG in the reply (%s)" % {k: v for k, v in reply.items() if k != "png"})
+    region = ["--region", "100,60,640,360"]
+    d.finish([CAPTURE, "wlr", path(d, "wlr-region.png"), *region], "wlr-region")
+    d.finish([CAPTURE, "wlr", path(d, "wlr-dmabuf-region.png"), "--dmabuf", *region], "wlr-dmabuf-region")
+    d.finish([CTL, "screenshot", path(d, "nova-ctl-region.png"), *region], "nova-ctl-region")
+    if foot:
+        code, out = d.finish([CTL, "screenshot", path(d, "window.png"), "--window", str(foot["id"])], "window")
+        check(code == 0, "nova-ctl captured foot's window %s" % out.strip())
+        code, out = d.finish([CTL, "screenshot", path(d, "window-framed.png"), "--window", str(foot["id"]), "--frame"], "window-framed")
+        check(code == 0, "nova-ctl captured foot's window with its frame %s" % out.strip())
+        code, out = d.finish([CAPTURE, "ext", path(d, "ext-window.png"), "--toplevel", "foot"], "ext-window")
+        check(code == 0, "an ext session captured foot's window through its toplevel handle (%s)" % last_line(out))
+    d.frame("own")
+    return list(full) + ["nova-ctl-stdout"], path(d, "own.png")
+
+
+def same_frame():
+    print("one frame, every way of capturing it, against the compositor's own frame")
+    with desk("frame") as d:
+        # Another program's panel: captured as drawn.
+        panel = d.client([SHELL, "layer", "--layer", "overlay", "--anchor", "bottom,right", "--size", "300x150", "--margin", "100", "--color", "3050D0"], "panel")
+        foot = foot_window(d)
+        try:
+            panel.wait_said("layer configure")
+            d.idle()
+        except Stuck as e:
+            check(False, "the desk settles with foot and the panel: %s" % e)
+        # The top bar's clock may turn the minute while the screen is
+        # captured: then the own frame differs from the first captures, and
+        # the round is taken again (the minute turns once in it at most).
+        for attempt in (1, 2):
+            d.frame("before")
+            names, own = captures(d, foot)
+            # As the captures are compared: over glass an edge may round 1 apart.
+            same, why = compare(path(d, "before.png"), own, "--tolerance", "1")
+            if same or attempt == 2:
+                break
+            print("  info  the screen changed while it was captured (%s): again" % why)
+    shot = load_png(path(d, "wlr-shm.png"))
+    if shot:
+        # Near the panel's top left corner, clear of the light marks the test client draws.
+        rgb = px(shot, (1920 - 100 - 300 + 20) * SCALE, (1080 - 100 - 150 + 20) * SCALE)
+        check(near(rgb, 0x3050D0), "the overlay panel is in the capture: %s" % (rgb,))
+    for name in names:
+        # The screen is put together from damaged rects, a capture drawn whole
+        # (it is that, exactly): over glass a rounded corner's edge may round 1 apart.
+        ok, why = compare(own, path(d, name + ".png"), "--tolerance", "1")
+        check(ok, "%s is the compositor's own frame, pixel for pixel: %s" % (name, why))
+    for name in ["wlr-region", "wlr-dmabuf-region", "nova-ctl-region"]:
+        # Elements drawn at another origin: a rounded corner's edge may round 1 apart.
+        ok, why = compare(own, path(d, name + ".png"), "--at", "200,120", "--tolerance", "1")
+        check(ok, "%s is that part of the screen: %s" % (name, why))
+    if foot:
+        f = foot["frame"]
+        at = "%d,%d" % (round(f["x"] * SCALE), round((f["y"] + 44) * SCALE))
+        # On screen the frame rounds the content's corners and the title bar edges it by a shade.
+        ok, why = compare(own, path(d, "window.png"), "--at", at, "--corners", "64", "--tolerance", "1")
+        check(ok, "the window is its content on screen, but for the rounded corners: %s" % why)
+        ok, why = compare(path(d, "window.png"), path(d, "ext-window.png"))
+        check(ok, "nova-ctl and ext-image-copy-capture capture the same window: %s" % why)
+        framed(d, own, f)
+
+
+def framed(d, own, f):
+    """A window with its frame: the frame as on screen, its shadow around
+    it, nothing else (transparent)."""
+    png, screen = load_png(path(d, "window-framed.png")), load_png(own)
+    check(png is not None and screen is not None, "the framed window and the own frame were written")
+    if png is None or screen is None:
+        return
+    fw, fh = round(f["w"] * SCALE), round(f["h"] * SCALE)
+    check(png.w > fw + 40 and png.h > fh + 40, "room for the shadow around the frame: %dx%d for %dx%d" % (png.w, png.h, fw, fh))
+    check(png.rgba(0, 0)[3] == 0, "a corner is transparent: %s" % (png.rgba(0, 0),))
+    cx = png.w // 2
+    top = next((y for y in range(png.h) if png.rgba(cx, y)[3] == 255), None)
+    check(top is not None and (png.w - fw) // 2 > 0, "the frame is opaque")
+    if top is None:
+        return
+    under = png.rgba(cx, top + fh + 20)
+    check(0 < under[3] < 255, "a shadow under the frame: %s" % (under,))
+    for dy in (22, fh // 2):
+        # The title bar's middle, then the content's: as on the screen.
+        on_screen = px(screen, round((f["x"] + f["w"] / 2) * SCALE), round(f["y"] * SCALE) + dy)
+        here = px(png, cx, top + dy)
+        check(near(here, (on_screen[0] << 16) | (on_screen[1] << 8) | on_screen[2], 3), "the frame %d px down is as on screen: %s, %s" % (dy, here, on_screen))
+
+
+def damage():
+    """copy_with_damage, judged by the order of events: the whole output's
+    copy comes after the window moves and before the theme changes; the
+    corner's ignores the move and comes with the theme."""
+    print("copy_with_damage waits for a change in its region")
+    with desk("damage") as d:
+        foot = foot_window(d)
+        if not foot:
+            return
+        try:
+            d.idle()
+            for attempt in (1, 2):
+                whole = d.client([CAPTURE, "wlr", path(d, "whole.png"), "--damage"], "whole-%d" % attempt)
+                corner = d.client([CAPTURE, "wlr", path(d, "corner.png"), "--damage", "--region", "1700,900,200,100"], "corner-%d" % attempt)
+                whole.wait_said("copy_with_damage: armed")
+                corner.wait_said("copy_with_damage: armed")
+                d.idle()
+                if whole.p.poll() is None and corner.p.poll() is None:
+                    break
+                # Something else changed the screen first: the top bar's clock turning the minute.
+                print("  info  a copy came before the window moved (%s): again" % last_line(whole.text()))
+                for c in (whole, corner):
+                    c.p.kill()
+                    c.p.wait()
+            check(whole.p.poll() is None and corner.p.poll() is None, "both copies wait while nothing changes")
+            d.ctl("move", foot["id"], 300, 150)
+            moved = d.until(lambda: whole.p.poll() is not None, "the whole output's copy after the move", waiting_on=[corner.p])
+            check(bool(moved) and "copy_with_damage: ready" in whole.text(), "the whole output's copy came with the window moving (%s)" % last_line(whole.text()))
+            d.idle()
+            check(corner.p.poll() is None, "the corner's copy ignored the move")
+            # From the light theme of the settings: the whole screen changes.
+            d.ctl("theme", "dark")
+            corner.finish()
+        except Stuck as e:
+            check(False, "copy_with_damage: %s" % e)
+            return
+        out = corner.text()
+        check("copy_with_damage: ready" in out, "the corner's copy came with the theme (%s)" % last_line(out))
+        check(re.search(r"damage \[\(0, 0, 400, 200\)\]", out) is not None, "the corner's damage is all of it: %s" % last_line(out))
+
+
+def locked():
+    print("a locked session: the screen shows only the locker, windows are not captured")
+    with desk("locked") as d:
+        foot = foot_window(d)
+        if not foot:
+            return
+        try:
+            d.idle()
+            # Shares foot's window: its first frame now, the second waits for a change — and the lock comes.
+            sharing = d.client([CAPTURE, "ext", path(d, "shared.png"), "--toplevel", "foot", "--frames", "2"], "sharing")
+            sharing.wait_said("frame 0: ready")
+            locker = d.client([SHELL, "lock", "--color", "802080"], "locker")
+            locker.wait_said("locked")
+            d.idle()
+        except Stuck as e:
+            check(False, "the session locks: %s" % e)
+            return
+        check(True, "the locker heard `locked`")
+        shots = {
+            "wlr": [CAPTURE, "wlr", path(d, "wlr.png")],
+            "ext": [CAPTURE, "ext", path(d, "ext.png")],
+            "nova-ctl": [CTL, "screenshot", path(d, "nova-ctl.png")],
+        }
+        for name, argv in shots.items():
+            code, out = d.finish(argv, name)
+            check(code == 0, "%s captured the screen" % name)
+        code, out = d.finish([CTL, "screenshot", path(d, "window.png"), "--window", str(foot["id"])], "window")
+        check(code != 0 and "locked" in out and not os.path.exists(path(d, "window.png")), "nova-ctl may not capture a window: %s" % out.strip())
+        code, out = d.finish([CAPTURE, "ext", path(d, "ext-window.png"), "--toplevel", "foot"], "ext-window")
+        check(code != 0 and "stopped" in out and not os.path.exists(path(d, "ext-window.png")), "an ext window session stops: %s" % last_line(out))
+        try:
+            sharing.finish()
+        except Stuck as e:
+            check(False, "the window shared before the lock: %s" % e)
+        out = sharing.text()
+        check("frame 0: ready" in out and "frame 1 failed: reason 2" in out,
+              "a window shared before the lock: its next frame fails, the session stopped (%s)" % last_line(out))
+        d.frame("own")
+    for name in list(shots) + ["own"]:
+        img = load_png(path(d, name + ".png"))
+        if img is None:
+            check(False, "%s was written" % name)
+            continue
+        grid = [(x, y) for x in range(40, img.w, 380) for y in range(20, img.h, 214)]
+        leaks = [(at, px(img, *at)) for at in grid]
+        leaks = [(at, rgb) for at, rgb in leaks if not (near(rgb, 0x802080) or near(rgb, 0xF0F0F0))]
+        check(not leaks, "%s shows nothing but the lock surface (%d points; leaks: %s)" % (name, len(grid), leaks[:3]))
+
+
+def main():
+    for p, what in ((CAPTURE, "the capture example"), (SHELL, "the shell_client example")):
+        need(p, what)
+    same_frame()
+    damage()
+    locked()
+    checks.finish(OUT)
+
+
+main()

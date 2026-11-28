@@ -1,0 +1,97 @@
+# cargo-deny: what the workspace's dependencies may be (https://embarkstudios.github.io/cargo-deny/).
+#
+# CI (.github/workflows/ci.yml, job «dependencies») runs `scripts/check-deps`:
+# advisories, bans and sources fail the pull request; licenses are only a report.
+# .github/workflows/deps.yml runs the same every night, so a new RustSec
+# advisory against an unchanged Cargo.lock is found too, and opens an issue.
+#
+# Locally: `scripts/check-deps` (cargo-deny from `cargo install cargo-deny --locked`).
+
+[graph]
+# The Mac builds nova-remote-app (docs/REMOTE.md): its crates count too.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+# Vulnerabilities always fail. Unsound code fails wherever it is in the tree.
+unsound = "all"
+# «Unmaintained» fails only for a crate the workspace names itself: one deep in a
+# dependency (no safe upgrade, the upstream has to move) would hold every pull
+# request red. On 2026-11-12 these were transitive: cgmath (vendor/smithay),
+# smartstring (swc via dprint), ttf-parser (fontdb, owned_ttf_parser),
+# zbus_names, zvariant, zvariant_derive (zbus 5).
+unmaintained = "workspace"
+# A yanked version was pulled for a reason: `cargo update -p <crate>`.
+yanked = "deny"
+# Each entry: the advisory, why it does not reach NovaOS, and when to look again.
+ignore = [
+    # cgmath 0.18 (no fixed release, the crate is unmaintained) comes only with
+    # vendor/smithay's GLES renderer, which uses Matrix3 and Vector2/3 and never
+    # calls `swap_columns` (`grep -rn swap_columns vendor/smithay` is empty). Look
+    # again when smithay drops cgmath or vendor/smithay is updated.
+    { id = "RUSTSEC-2026-0197", reason = "cgmath swap_columns: never called; only vendor/smithay's GLES renderer uses cgmath" },
+    # memmap2 0.8 comes only with xkbcommon 0.7 (smithay-client-toolkit 0.19 <- winit,
+    # the remote client's and smithay's winit backend). xkbcommon only maps the
+    # keymap fd (`MmapOptions::map`); the unsound functions are advise_range and
+    # flush_range, which it never calls. Our own memmap2 is 0.9.12, already fixed.
+    # Look again when winit/sctk move to xkbcommon 0.8+.
+    { id = "RUSTSEC-2026-0186", reason = "memmap2 0.8 via xkbcommon 0.7: only MmapOptions::map, never advise_range/flush_range" },
+]
+
+[bans]
+# Two versions of a crate are common in this tree (rustix 0.38 and 1, windows-sys …);
+# `cargo deny check bans` lists them, they do not fail.
+multiple-versions = "allow"
+# The workspace's own crates name each other by path without a version, and
+# cargo-deny counts that as `*` for crates not marked `publish = false`. Nothing is
+# published from here and CI builds with --locked, so a `*` cannot pull an
+# unreviewed version in: allowed.
+wildcards = "allow"
+
+[sources]
+# Only crates.io: no git dependencies and no other registries sneak in.
+# smithay is a path dependency (vendor/smithay), not a source.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[licenses]
+# A report, not a gate. NovaOS itself is under FSL-1.1-ALv2 (LICENSE, docs/LICENSING.md),
+# Apache-2.0 two years after each version: a dependency must allow being linked into a
+# program under other terms, which all below do (GPL-2.0-only is self_cell's second
+# choice beside Apache-2.0; LGPL-2.1-or-later is not used now).
+# scripts/check-deps prints this check and never fails on it. The list is what the
+# tree used on 2026-11-12; a license outside it shows up in the report as new.
+confidence-threshold = 0.9
+unused-allowed-license = "allow"
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "GPL-2.0-only",
+    "ISC",
+    "LGPL-2.1-or-later",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "WTFPL",
+    "Zlib",
+]
+
+[licenses.private]
+# The workspace's own crates are under LICENSE (FSL-1.1-ALv2), not judged here. cargo-deny
+# skips only crates with `publish = false`, which ours do not say: scripts/check-deps
+# leaves them out of its report itself.
+ignore = true

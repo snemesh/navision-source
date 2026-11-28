@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the branch on its way out from the Помощник (`docs/BRAIN-UI.md`,
+«Коммит, PR и CI»; `docs/TEST-PLAN.md` § 24.4) against a headless NovaOS
+with `fake_agentd --forge`, a git repository of its own and a fake `gh`:
+
+- «Коммит» asks the session's agent for the message; its block shows in
+  the pane with «Закоммитить», which commits every change with it — git
+  knows no author here, so the pane offers «Задать автора», fills the form
+  from the signed-in `gh` and «Сохранить и закоммитить» writes the author
+  into this repository only and commits;
+- «Создать PR» asks for the pull request; «Создать PR» on its card makes
+  the branch's push to the repository's own bare `origin` and `gh pr
+  create`; the pane then names «PR #12 · открыт»;
+- the «PR» pane shows the checks and the review; a running check is waited
+  for with `gh pr checks 12 --watch` (once) and read again at its end;
+  «Починить» on the failed one reads its log (`gh run view --log-failed`)
+  and gives it to the agent;
+- «Превью» opens the dev server's page in the browser to the right of the
+  window (the browser is a stand-in: a terminal with a Chrome app id).
+
+Nothing reaches a real repository or GitHub: the remote is a folder, `gh`
+is `scripts/fake-gh` on PATH, `NOVA_AGENT_SOCKET` is dropped. git reads no
+user or system config (`GIT_CONFIG_GLOBAL` is a file of the check's own,
+`GIT_CONFIG_NOSYSTEM`), so it knows no author.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/check-brain-forge [OUT_DIR]
+
+Needs a GPU render node, dbus-run-session, gdbus, git and foot.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import Checks, Desk, metric, own_session_bus, skip, wait_for  # noqa: E402
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+CHANGES = "Изменения"
+# The desk is wide enough for the window with its panes and a page beside it
+# (`preview::place::MIN_WIDTH` 640 px to its right).
+DESK = (2400, 1200)
+WINDOW = (40, 50, 1400, 1000)
+COMMIT_TITLE = "Помощник: коммит и PR над «Изменениями»"
+# Who the fake gh says is signed in (`gh api user`): its profile hides its e-mail.
+AUTHOR = "Check Bot <7+check@users.noreply.github.com>"
+BRANCH = "nova/pr"
+
+c = Checks()
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+
+
+def make_repo(root):
+    """A bare `origin` and a work tree on a branch of its own: a commit
+    over `main` and a change not committed yet."""
+    sh = "\n".join([
+        "set -e",
+        "git init -q --bare origin.git",
+        "git init -q -b main work && cd work",
+        "git remote add origin ../origin.git",
+        # The first commit names its author itself: the repository's config has none.
+        "printf '<h1>site</h1>\\n' > index.html && git add . && git -c user.name=Check -c user.email=check@novaos.dev commit -qm 'Site'",
+        "git push -q origin main && git remote set-head origin main",
+        "printf '<h1>Превью</h1>\\n<p>сессии</p>\\n' > index.html",
+        "printf 'body { color: #222 }\\n' > style.css",
+    ])
+    r = subprocess.run(["sh", "-c", sh], cwd=root, capture_output=True, text=True)
+    if r.returncode != 0:
+        skip("нет git: %s" % r.stderr.strip())
+    return os.path.join(root, "work")
+
+
+def make_bin(root):
+    """`gh` is the fake; the browser is a terminal with a Chrome app id
+    that writes the address it was given."""
+    bin_dir = os.path.join(root, "bin")
+    os.makedirs(bin_dir)
+    os.symlink(os.path.join(SCRIPTS, "fake-gh"), os.path.join(bin_dir, "gh"))
+    browser = os.path.join(bin_dir, "browser")
+    with open(browser, "w") as f:
+        f.write('#!/bin/sh\nprintf "%%s\\n" "$1" >> %s\nexec foot --app-id=chrome-preview sh -c "echo $1; exec sleep 3600"\n' % os.path.join(root, "opened"))
+    os.chmod(browser, 0o755)
+    return bin_dir, browser
+
+
+def button(nodes, label, last=False):
+    """A button by its label (glass buttons are named by what they say);
+    `last`: the lowest of those so named (a card's «Создать PR» under the
+    row's)."""
+    got = sorted((n for n in nodes if n.name == label and "button" in n.role), key=lambda n: n.y)
+    return (got[-1] if last else got[0]) if got else None
+
+
+def starting(nodes, prefix):
+    return next((n for n in nodes if n.name.startswith(prefix) and "button" in n.role), None)
+
+
+def calls(state):
+    try:
+        with open(state + ".calls") as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def main():
+    if shutil.which("foot") is None:
+        skip("нет foot: браузер-заглушка превью")
+    own_session_bus()
+    from brain_desk import Brain, frame  # after the re-run inside its own bus
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="brain-forge-")
+    root = tempfile.mkdtemp(prefix="brain-forge-repo-")
+    work = make_repo(root)
+    bin_dir, browser = make_bin(root)
+    state = os.path.join(root, "gh.json")
+    gitconfig = os.path.join(root, "gitconfig")
+    open(gitconfig, "w").close()
+    env = {"PATH": bin_dir + ":" + os.environ.get("PATH", ""), "FAKE_GH_STATE": state, "NOVA_BROWSER": browser,
+           "GIT_CONFIG_GLOBAL": gitconfig, "GIT_CONFIG_NOSYSTEM": "1", "EMAIL": ""}
+    with Desk("bf%d" % os.getpid(), out, size=DESK, env=env) as d:
+        b = Brain(d, extra=["--forge", root])
+        try:
+            if not b.open(["--session", "10"]):
+                c.check(False, "the Помощник window opens on session 10")
+                c.finish(out)
+            b.place(*WINDOW)
+            nodes = b.nodes()
+            toggle = next((n for n in nodes if n.name == CHANGES and "toggle" in n.role), None)
+            if toggle is None:
+                skip("нет функции — пропуск: нет кнопки «%s» в строке заголовка" % CHANGES)
+            d.click(*toggle.centre)
+
+            print("commit")
+            nodes, ok = b.wait_nodes(lambda ns: button(ns, "Коммит"))
+            if not ok:
+                d.shot("0-no-commit", "--window", b.window()["id"], "--frame")
+                print("  buttons: %s" % [n.name for n in nodes if "button" in n.role])
+                skip("нет функции — пропуск: в «Изменениях» нет «Коммит»")
+            d.shot("1-changes", "--window", b.window()["id"], "--frame")
+            d.click(*button(nodes, "Коммит").centre)
+            nodes, ok = b.wait_nodes(lambda ns: button(ns, "Закоммитить"))
+            c.check(ok, "the agent's message shows with «Закоммитить»")
+            c.check(git(work, "log", "-1", "--format=%s").stdout.strip() == "Site", "nothing committed before the button")
+            d.shot("2-commit-message", "--window", b.window()["id"], "--frame")
+            if ok:
+                d.click(*button(nodes, "Закоммитить").centre)
+                print("author")
+                nodes, ok = b.wait_nodes(lambda ns: button(ns, "Задать автора"))
+                c.check(ok, "a commit without an author offers «Задать автора»")
+                d.shot("2a-no-author", "--window", b.window()["id"], "--frame")
+                if ok:
+                    d.click(*button(nodes, "Задать автора").centre)
+                    nodes, ok = b.wait_nodes(lambda ns: button(ns, "Сохранить и закоммитить"))
+                    c.check(ok, "the form opens with «Сохранить и закоммитить»")
+                    c.check(git(work, "config", "--local", "user.email").stdout.strip() == "", "nothing written before the button")
+                    d.shot("2b-author-form", "--window", b.window()["id"], "--frame")
+                    save = button(nodes, "Сохранить и закоммитить")
+                    if save:
+                        d.click(*save.centre)
+                ok = wait_for(lambda: git(work, "log", "-1", "--format=%s").stdout.strip() == COMMIT_TITLE, alive=d.alive)
+                by = git(work, "log", "-1", "--format=%an <%ae>").stdout.strip()
+                c.check(by == AUTHOR, "committed by the signed-in gh's user: %s" % by)
+                c.check(git(work, "config", "--local", "user.name").stdout.strip() == "Check Bot", "the author is this repository's")
+                c.check(os.path.getsize(gitconfig) == 0, "the user's own config is not touched")
+                c.check(ok, "«Закоммитить» commits with the agent's message: %s" % git(work, "log", "-1", "--format=%s").stdout.strip())
+                c.check(git(work, "status", "--porcelain").stdout.strip() == "", "every change went in")
+
+            print("pull request")
+            nodes, ok = b.wait_nodes(lambda ns: button(ns, "Создать PR"))
+            c.check(ok, "«Создать PR» is there once the work is committed")
+            if ok:
+                d.click(*button(nodes, "Создать PR").centre)
+                nodes, ok = b.wait_nodes(lambda ns: button(ns, "Отмена") and button(ns, "Создать PR"))
+                c.check(ok, "the agent's pull request shows with «Создать PR»")
+                c.check(not any(l.startswith("pr create") for l in calls(state)), "nothing opened before the button")
+                d.shot("3-pr-draft", "--window", b.window()["id"], "--frame")
+                if ok:
+                    d.click(*button(nodes, "Создать PR", last=True).centre)
+                    ok = wait_for(lambda: any(l.startswith("pr create") for l in calls(state)), alive=d.alive)
+                    c.check(ok, "gh pr create is run: %s" % calls(state)[-3:])
+                    pushed = git(work, "ls-remote", "--heads", "origin", BRANCH).stdout.strip()
+                    c.check(bool(pushed), "the branch %s was pushed to origin first" % BRANCH)
+                    c.check(git(work, "branch", "--show-current").stdout.strip() == BRANCH, "work goes on on the new branch")
+            nodes, ok = b.wait_nodes(lambda ns: button(ns, "PR #12 · открыт"))
+            c.check(ok, "the pane names the pull request (PR #12 · открыт)")
+
+            print("checks")
+            if ok:
+                d.click(*button(nodes, "PR #12 · открыт").centre)
+                nodes, ok = b.wait_nodes(lambda ns: button(ns, "Починить"))
+                c.check(ok, "the «PR» pane shows the failed check with «Починить»")
+                ok = wait_for(lambda: sum(1 for l in calls(state) if l.startswith("pr view")) >= 3 and json.load(open(state))["docs"] == "COMPLETED", alive=d.alive)
+                watches = [l for l in calls(state) if l.startswith("pr checks")]
+                c.check(ok and watches == ["pr checks 12 --watch"], "the running check was waited for once, then read again: %s" % watches)
+                d.shot("4-pr-pane", "--window", b.window()["id"], "--frame")
+                fix = button(b.nodes(), "Починить")
+                if fix:
+                    d.click(*fix.centre)
+                    ok = wait_for(lambda: any(l.startswith("run view 7001 --log-failed --job 2") for l in calls(state)), alive=d.alive)
+                    c.check(ok, "«Починить» reads the failed job's log: %s" % calls(state)[-2:])
+                    d.shot("5-fix", "--window", b.window()["id"], "--frame")
+
+            print("preview")
+            nodes = b.nodes()
+            prev = starting(nodes, "Превью · localhost:")
+            c.check(prev is not None, "«Превью» offers the dev server")
+            if prev:
+                d.click(*prev.centre)
+                page = d.wait_window(lambda w: w.get("app_id") == "chrome-preview", alive=d.alive)
+                c.check(page is not None, "the page opens in a browser window")
+                if page:
+                    def placed():
+                        p = d.window(lambda w: w.get("app_id") == "chrome-preview")
+                        return p if p and p["frame"]["x"] >= frame(b.window())[0] + frame(b.window())[2] - 1 else None
+                    p = wait_for(placed, alive=d.alive)
+                    c.check(bool(p), "beside the window, to its right: %s" % (p or d.window(lambda w: w.get("app_id") == "chrome-preview"))["frame"])
+                    with open(os.path.join(root, "opened")) as f:
+                        url = f.read().strip()
+                    c.check(url.startswith("http://localhost:") and prev.name.split("· ")[-1] in url, "the browser was given the server's address: %s" % url)
+                    d.shot("6-preview")
+            c.check(b.p.poll() is None, "nova-brain is alive")
+            metric("brain_forge_gh_calls", len(calls(state)), "count")
+        finally:
+            b.close()
+            shutil.rmtree(root, ignore_errors=True)
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

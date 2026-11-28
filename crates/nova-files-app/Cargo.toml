@@ -1,0 +1,35 @@
+[package]
+name = "nova-files-app"
+description = "NovaOS's file manager window (nova-files): its own Wayland client over the nova-files model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nova-files"
+path = "src/main.rs"
+
+[dependencies]
+nova-log.workspace = true
+nova-paths.workspace = true
+nova-words.workspace = true
+nova-panic.workspace = true
+nova-anim.workspace = true
+nova-app = { path = "../nova-app" }
+nova-edit.workspace = true
+nova-files = { path = "../nova-files" }
+nova-office.workspace = true
+nova-ipc.workspace = true
+nova-launch.workspace = true
+nova-pick = { path = "../nova-pick" }
+nova-paint.workspace = true
+nova-theme.workspace = true
+libc = "0.2"
+tracing.workspace = true
+
+[dev-dependencies]
+# The prints of its windows (`nova_app::prints`), for its tests only.
+nova-app = { path = "../nova-app", features = ["prints"] }
+
+[lints]
+workspace = true

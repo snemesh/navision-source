@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Frames of the queue over the Помощник's composer, on a headless NovaOS
+with `fake_agentd --queue`: a working chat with two messages queued, a
+message typed and queued with Ctrl+Enter (the opposite of the default
+steer), a queued message being edited, a chat whose queue is held since
+it was stopped («Продолжить»), and Settings → Помощник with the choice
+«Во время ответа». Each in the light and the dark theme; the queue's
+buttons, as a screen reader gets them, are printed and checked.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp -p nova-settings-app --bins --example fake_agentd
+    scripts/brain-queue-look [--themes light,dark] OUT_DIR
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1), dbus-run-session
+and gdbus.
+"""
+
+import json
+import os
+import socket
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import UI_WAIT, Checks, Desk, own_session_bus, wait_for  # noqa: E402
+
+DESK = (1700, 1000)
+WINDOW = (30, 40, 1640, 940)
+QUEUE_BUTTONS = ("Изменить", "Отправить сейчас", "Убрать из очереди")
+
+
+def hits(d, what):
+    try:
+        return json.loads(d.ctl("hits", "--json", what).stdout) or []
+    except json.JSONDecodeError:
+        return []
+
+
+def open_settings(d, section):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(UI_WAIT)
+    s.connect(os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket))
+    s.sendall(json.dumps({"op": "open_settings", "section": section}).encode() + b"\n")
+    s.makefile("rb").readline()
+    s.close()
+
+
+def scene(theme, out, checks):
+    from brain_desk import Brain
+    home = tempfile.mkdtemp(prefix="brain-queue-")
+    os.makedirs(os.path.join(home, "projects", "NovaOS"))
+    env = {"HOME": home, "NOVA_LANG": "ru"}
+    with Desk("bq%d%s" % (os.getpid(), theme[0]), out, size=DESK, settings={"theme": theme, "dust": False}, env=env) as d:
+        b = Brain(d, extra=["--queue"])
+        if not b.open(["--session", "22"]):
+            raise SystemExit("the window did not open")
+        b.place(*WINDOW)
+        win = b.window()["id"]
+
+        def shot(name):
+            d.ctl("pointer", 1400, 990)
+            d.settle()
+            d.shot("%s-%s" % (name, theme), "--window", win, "--frame")
+
+        def queued(nodes):
+            return [(n.name, n.value) for n in nodes if n.name in QUEUE_BUTTONS]
+
+        nodes, ok = b.wait_nodes(lambda ns: len(queued(ns)) == 6)
+        print("  %s queue: %s" % (theme, queued(nodes)))
+        checks.check(ok, "%s: two queued messages, each with Изменить · Отправить сейчас · Убрать" % theme)
+        shot("q1-queued")
+
+        d.type("И допиши тест на Ctrl+Enter")
+        shot("q2-typed")
+        d.keys("ctrl+Return")
+        nodes, ok = b.wait_nodes(lambda ns: len(queued(ns)) == 9)
+        checks.check(ok, "%s: Ctrl+Enter queues the message (a third row): %s" % (theme, queued(nodes)))
+        shot("q3-ctrl-enter")
+
+        first = next((n for n in nodes if n.name == "Изменить"), None)
+        if first:
+            d.click(*first.centre)
+            nodes, ok = b.wait_nodes(lambda ns: any(n.value.startswith("После этого") for n in ns if n.role.startswith("text") or "edit" in n.role))
+            checks.check(ok or any("После этого" in n.value for n in nodes), "%s: Изменить puts its text in the composer" % theme)
+            shot("q4-editing")
+            d.keys("Escape")
+
+        held = next((n for n in b.nodes() if n.name.startswith("Раздели window.rs")), None)
+        checks.check(held is not None, "%s: the held chat is in the sidebar" % theme)
+        if held:
+            d.click(*held.centre)
+            nodes, ok = b.wait_nodes(lambda ns: any(n.name == "Продолжить" for n in ns))
+            checks.check(ok, "%s: a held queue offers «Продолжить»" % theme)
+            shot("q5-held")
+
+        open_settings(d, "assistant")
+        sw = d.wait_window(lambda w: w.get("app_id") == "nova-settings")
+        checks.check(sw is not None, "%s: Settings open on Помощник" % theme)
+        if not sw:
+            return
+        d.ctl("pointer", 4, DESK[1] - 4)
+        d.settle()
+        d.shot("q6-settings-%s" % theme, "--window", sw["id"], "--frame")
+        # «В очередь» chosen: kept in settings.json, and the window queues on Enter.
+        queue_seg = wait_for(lambda: next(iter(hits(d, "Follow(1)")), None))
+        checks.check(queue_seg is not None, "%s: «Во время ответа» has its two segments to press" % theme)
+        if not queue_seg:
+            return
+        d.click(queue_seg["x"] + queue_seg["w"] / 2, queue_seg["y"] + queue_seg["h"] / 2)
+        path = os.path.join(d.config, "nova", "settings.json")
+        kept = wait_for(lambda: '"queue_follow": true' in open(path).read() or '"queue_follow":true' in open(path).read(), 10)
+        checks.check(bool(kept), "%s: «В очередь» is kept in settings.json" % theme)
+        d.ctl("close", sw["id"])
+        d.ctl("focus", win)
+        working = next((n for n in b.nodes() if n.name.startswith("Почини тест композера")), None)
+        if working:
+            d.click(*working.centre)
+        b.wait_nodes(lambda ns: len(queued(ns)) == 9)
+        d.type("Потом закоммить")
+        shot("q7-queue-default")
+        d.keys("Return")
+        nodes, ok = b.wait_nodes(lambda ns: len(queued(ns)) == 12)
+        checks.check(ok, "%s: with «В очередь» chosen, Enter queues (a fourth row)" % theme)
+
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = args[0] if args else tempfile.mkdtemp(prefix="brain-queue-look-")
+    own_session_bus()
+    checks = Checks()
+    for t in themes:
+        scene(t, out, checks)
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

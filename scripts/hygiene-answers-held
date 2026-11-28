@@ -1,0 +1,3 @@
+# Tests of nova-brain-app that assert a request under way without holding its answer
+# (scripts/hygiene.d/answers_held.py): the refusal of a missing service lands inside the press (#1348, #1362, #1366).
+# The numbers only go down (scripts/check-hygiene, rule 9; scripts/hygiene.d/answers_held.py).

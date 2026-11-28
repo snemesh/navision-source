@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""What the GPU waits and CPU copies of the monitor path cost the rest of
+NovaOS (#1724 and its follow-up): where the kernel cannot be handed a
+frame's fence (`needs_sync`: legacy KMS, NVIDIA's older drivers), or a
+display takes only buffers of its own (the CPU copy, `backend/udev/copy.rs`),
+nova-comp's main loop waits for the GPU and copies pixels itself. Input,
+clients and the other monitors wait behind that loop.
+
+Two vkms devices stand in for the GPUs, as in `check-multi-gpu`: A draws
+(llvmpipe on its GBM), B only shows A's frames. Three ways of B's frames:
+- `zero-copy`: B takes A's buffers as they are, nothing waits;
+- `cpu-copy`: B made to refuse them (`NOVA_MULTI_GPU_COPY=cpu`), each frame
+  of B waited for and copied on the main thread;
+- `legacy`: both devices driven without atomic KMS (`SMITHAY_USE_LEGACY=1`),
+  no fence for the kernel: every frame waited for;
+- `slow-b`: B's GPU made 100 ms slower (`NOVA_TEST_GPU_SLOW`,
+  `backend/udev/slow_gpu.rs`): each of B's frames waits for it, as on a
+  busy GPU without a fence for the kernel. llvmpipe's own fences are done
+  in a few ms, which hides the cost of a wait on vkms.
+
+In each, both monitors at their biggest mode up to 3840x2160
+(`NOVA_GPU_WAIT_MODE=WxH` another), and:
+1. idle: the loop's round trip (`wl_roundtrip.py`, a `wl_display.sync`
+   every 5 ms) for a few seconds;
+2. load: a frame probe as big as B's monitor redraws on B on every frame
+   callback (B's frames full of damage: the whole picture copied), a
+   small one on A; the round trip again, and what A's probe saw of its
+   own vblanks (missed, latency), and B's copies from nova-comp's log.
+
+Printed as METRIC lines (`gpu_wait.<way>.<what>`). Judged: each way ran
+(both monitors lit, the probes drew, nova-comp lived, the round trips
+came), and in `slow-b` the loop never stood still for B's GPU: no round
+trip as long as the wait B's GPU was made to take. Before the waits went
+to a worker of each monitor (`backend/udev/ready/job.rs`) every one of
+B's frames held the loop that long. The other numbers are printed, not
+judged: llvmpipe on a shared VM draws on the same CPU as the probes, so
+absolute times say little; the ways beside each other say more.
+
+What it cannot see: a real GPU, whose fence time is the GPU's and not the
+CPU's (llvmpipe's threads); a real second GPU's PCIe copy; a GPU that
+hangs (the kernel resets it). Those need the hardware.
+
+    sudo scripts/vkms-pair up        # two vkms devices through configfs
+    cargo build --release -p nova-comp -p nova-ctl --bins --example frame_probe
+    scripts/check-gpu-wait [OUT_DIR]
+    NOVA_GPU_WAIT_WAYS="zero-copy cpu-copy" scripts/check-gpu-wait   # some ways
+
+Never on the user's machine: a vkms card left there is taken by a live
+NovaOS (#1680). On the build server it runs in the CI VM (`docs/CI-VM.md`).
+"""
+
+import glob
+import importlib.machinery
+import importlib.util
+import os
+import re
+import signal
+import statistics
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import RELEASE, Checks, Desk, metric, need, skip, wait_for  # noqa: E402
+import frame_probe as fp  # noqa: E402
+import wl_roundtrip  # noqa: E402
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-gpu-wait-")
+sys.argv[1:2] = [OUT]
+_loader = importlib.machinery.SourceFileLoader("check_multi_gpu", os.path.join(HERE, "check-multi-gpu"))
+_spec = importlib.util.spec_from_loader("check_multi_gpu", _loader)
+mgpu = importlib.util.module_from_spec(_spec)
+_loader.exec_module(mgpu)
+
+PROBE = os.environ.get("FRAME_PROBE") or os.path.join(RELEASE, "examples", "frame_probe")
+# How much slower B's GPU is made in `slow-b`: six 60 Hz periods, a GPU
+# that cannot keep up; far longer than anything llvmpipe makes the loop
+# wait on a busy VM (round trips of 10–60 ms seen), so a loop that waits
+# for B's GPU is told apart for sure (`NOVA_GPU_WAIT_SLOW_MS` another).
+SLOW_MS = int(os.environ.get("NOVA_GPU_WAIT_SLOW_MS", "100"))
+WAYS = (
+    ("zero-copy", {}),
+    ("cpu-copy", {"NOVA_MULTI_GPU_COPY": "cpu"}),
+    ("legacy", {"SMITHAY_USE_LEGACY": "1"}),
+    # B's GPU made slow (`backend/udev/slow_gpu.rs`): each of its frames
+    # waits SLOW_MS for its GPU, as a busy GPU's would.
+    ("slow-b", {"NOVA_TEST_GPU_SLOW": "{b}:%d" % SLOW_MS}),
+)
+# The copies' times are debug lines of copy.rs.
+LOG = {"RUST_LOG": os.environ.get("NOVA_GPU_WAIT_LOG", "info,smithay=warn,nova_comp::backend::udev::copy=debug,nova_comp::backend::udev::ready=debug")}
+BIGGEST = (3840, 2160)
+# Round trips sampled, 5 ms apart: some 4 s idle, 10 s under load.
+IDLE_N = 800
+LOAD_N = 2000
+# Before the load is measured, each probe has shown this many frames on
+# its monitor: their windows opened, moved and drew at their pace.
+WARM_FRAMES = 30
+# A probe draws until it is ended with its desk; this only bounds its life
+# should the check be killed (the probes' own `--for`).
+PROBE_S = 120
+# The whole check, three ways: a request to a nova-comp stuck in a wait
+# would otherwise hold CI until the job's limit with nothing in the log.
+LIMIT = 600
+# nova-comp's debug lines of a copy (copy.rs) and of a GPU wait (ready.rs).
+TIMED = {"copy": re.compile(r"cpu copy rects=\d+ took_ms=([0-9.]+)"), "wait": re.compile(r"gpu wait took_ms=([0-9.]+)")}
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def mode_of(output):
+    """The mode to set: `NOVA_GPU_WAIT_MODE`, else the biggest up to 4K."""
+    want = os.environ.get("NOVA_GPU_WAIT_MODE")
+    if want:
+        w, h = (int(v) for v in want.split("x"))
+        fits = lambda m: (m["width"], m["height"]) == (w, h)  # noqa: E731
+    else:
+        fits = lambda m: m["width"] <= BIGGEST[0] and m["height"] <= BIGGEST[1]  # noqa: E731
+    modes = [m for m in output.get("modes") or [] if fits(m)]
+    if not modes:
+        return None
+    m = max(modes, key=lambda m: (m["width"] * m["height"], m["refresh_mhz"]))
+    return "%dx%d@%d" % (m["width"], m["height"], round(m["refresh_mhz"] / 1000))
+
+
+def outputs(desk, n=2):
+    return wait_for(lambda: (lambda o: o if len(o) >= n else None)(desk.ctl_json("outputs") or []), alive=desk.alive) or []
+
+
+def put(desk, c, title, size, output):
+    """A frame probe of `size` titled `title`, its window moved onto
+    `output` and seen there: a load on the wrong monitor measures nothing.
+    New windows open on the active monitor: it is made `output` first (a
+    window nearly as big as a monitor is not moved across by `move`)."""
+    desk.ctl("output", output["name"])
+    p = desk.spawn([PROBE, "--for", str(PROBE_S), "--size", "%dx%d" % size, "--title", title], log=title + ".txt")
+    win = desk.wait_window(lambda w: w.get("title") == title)
+    if not c.check(win is not None, "the probe %s opened" % title):
+        return p
+    at = (int(output["x"] + 20), int(output["y"] + 40))
+    on = lambda w: w.get("frame", {}).get("x", -1) >= output["x"] and w["frame"]["x"] < output["x"] + output["width"]  # noqa: E731
+    moved = wait_for(lambda: desk.ctl("move", win["id"], *at) and desk.window(lambda w: w["id"] == win["id"] and on(w)), alive=desk.alive)
+    f = (desk.window(lambda w: w["id"] == win["id"]) or {}).get("frame", {})
+    c.check(bool(moved), "the probe %s is on %s (frame %s)" % (title, output["name"], f))
+    return p
+
+
+def timed(log, since, what):
+    """The times (ms) of `what` (`copy`, `wait`) logged after line `since`."""
+    out = []
+    for line in log[since:]:
+        m = TIMED[what].search(line)
+        if m:
+            out.append(float(m.group(1)))
+    return out
+
+
+def connector(card):
+    """The name of `card`'s monitor as nova-comp calls it (`Virtual-3`)."""
+    base = os.path.basename(card)
+    for path in sorted(glob.glob("/sys/class/drm/%s-*" % base)):
+        name = os.path.basename(path)[len(base) + 1:]
+        if not name.startswith("Writeback"):
+            return name
+    return None
+
+
+def save(out, name, rtts):
+    """The round trips as sent: `SENT_NS RTT_MS` a line, for a look at when they were slow."""
+    with open(os.path.join(out, name + ".txt"), "w") as f:
+        f.writelines("%d %.3f\n" % r for r in rtts)
+
+
+def report(way, what, s):
+    for key, value in s.items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            metric("gpu_wait.%s.%s.%s" % (way, what, key), value, "")
+
+
+def run(c, a, b, way, env):
+    out = os.path.join(OUT, way)
+    env = {k: v.replace("{b}", connector(b) or "?") for k, v in env.items()}
+    with Desk("gw-%d" % os.getpid(), out, drm=a, args=("--drm", b), settings=mgpu.SETTINGS, env=dict(LOG, **env)) as desk:
+        read_log = lambda: ANSI.sub("", open(desk.log_path, errors="replace").read()).splitlines()  # noqa: E731
+        lit = outputs(desk)
+        if not c.check(len(lit) == 2, "%s: two monitors lit" % way):
+            return
+        for o in lit:
+            mode = mode_of(o)
+            if mode:
+                r = desk.ctl("output-set", o["name"], "--mode", mode)
+                print("  mode  %s %s%s" % (o["name"], mode, "" if r.returncode == 0 else " refused: " + (r.stderr or r.stdout).strip()[:200]))
+        desk.settle()
+        first, second = sorted(outputs(desk), key=lambda o: o.get("x", 0))
+        print("  %s: A %s %gx%g, B %s %gx%g" % (way, first["name"], first["width"], first["height"], second["name"], second["width"], second["height"]))
+        sock = os.path.join(desk.runtime, desk.socket)
+
+        idle_rtts = wl_roundtrip.sample(sock, IDLE_N)
+        save(out, "idle-rtt", idle_rtts)
+        idle = wl_roundtrip.summary(idle_rtts)
+        c.check(bool(idle), "%s: idle round trips came" % way)
+        if idle:
+            print("  idle  round trip %s" % idle)
+            report(way, "idle_rtt", idle)
+
+        big = (int(second["width"]) - 40, int(second["height"]) - 80)
+        put(desk, c, "load-b", big, second)
+        put(desk, c, "probe-a", (400, 300), first)
+        shown = lambda title: len(fp.read_probe(os.path.join(out, title + ".txt"))[0])  # noqa: E731
+        c.check(bool(wait_for(lambda: min(shown("load-b"), shown("probe-a")) >= WARM_FRAMES, alive=desk.alive)), "%s: both probes draw" % way)
+        since = len(read_log())
+        t0 = time.monotonic_ns()
+        print("  clock realtime-monotonic %d ns" % (time.time_ns() - time.monotonic_ns()))
+        load_rtts = wl_roundtrip.sample(sock, LOAD_N)
+        save(out, "load-rtt", load_rtts)
+        loaded = wl_roundtrip.summary(load_rtts)
+        t1 = time.monotonic_ns()
+        c.check(bool(loaded), "%s: round trips under load came" % way)
+        if loaded:
+            print("  load  round trip %s" % loaded)
+            report(way, "load_rtt", loaded)
+        if way == "slow-b":
+            stood = sum(1 for _, rtt in load_rtts if rtt >= SLOW_MS)
+            c.check(stood == 0, "slow-b: the loop never waited for B's GPU (%d of %d round trips as long as its %d ms)" % (stood, len(load_rtts), SLOW_MS))
+        for title in ("probe-a", "load-b"):
+            shown, dropped = fp.read_probe(os.path.join(out, title + ".txt"))
+            inside = [p for p in shown if t0 <= p[1] <= t1]
+            s = fp.summary(inside, [d for d in dropped if t0 <= d <= t1])
+            if c.check(s is not None, "%s: %s drew during the load" % (way, title)):
+                keep = ("fps", "missed_vblanks", "missed_percent", "worst_gap_ms", "latency_p50_ms", "latency_p95_ms", "latency_max_ms")
+                print("  %-7s %s" % (title, {k: s[k] for k in keep}))
+                report(way, title.replace("-", "_"), {k: s[k] for k in keep})
+        for what in ("copy", "wait"):
+            took = timed(read_log(), since, what)
+            if took:
+                s = {"count": len(took), "median_ms": round(statistics.median(took), 3), "max_ms": round(max(took), 3)}
+                print("  %-5s %s" % (what, s))
+                report(way, what, s)
+            elif (what, way) in (("copy", "cpu-copy"), ("wait", "slow-b")):
+                c.check(False, "%s: B's frames were %s (debug lines of nova-comp)" % (way, "copied" if what == "copy" else "waited for"))
+        c.check(desk.alive(), "%s: nova-comp still runs" % way)
+        errors = [l for l in read_log() if " ERROR " in l]
+        for line in errors[:10]:
+            print("        " + line[:300])
+        c.check(not errors, "%s: no errors in nova-comp's log" % way)
+
+
+def hung(_signum, _frame):
+    raise TimeoutError("check-gpu-wait did not finish in %d s: nova-comp stopped answering" % LIMIT)
+
+
+def main():
+    sys.stdout.reconfigure(line_buffering=True)
+    need(PROBE, "frame_probe")
+    cards = mgpu.vkms_cards()
+    if len(cards) < 2:
+        skip("two vkms cards with writeback wanted, found %s: sudo scripts/vkms-pair up" % (cards or "none"))
+    a, b = cards[:2]
+    for card in (a, b):
+        if not os.access(card, os.R_OK | os.W_OK):
+            skip("cannot open %s: sudo chmod 666 %s (vkms cards only)" % (card, card))
+    chosen = os.environ.get("NOVA_GPU_WAIT_WAYS", "").split()
+    c = Checks()
+    print("draws: %s, shows: %s" % (a, b))
+    signal.signal(signal.SIGALRM, hung)
+    signal.alarm(LIMIT)
+    try:
+        for way, env in WAYS:
+            if chosen and way not in chosen:
+                continue
+            print("— %s" % way)
+            run(c, a, b, way, env)
+    except TimeoutError as err:
+        c.check(False, str(err))
+    finally:
+        signal.alarm(0)
+    return c.finish(OUT)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

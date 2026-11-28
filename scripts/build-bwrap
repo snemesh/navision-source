@@ -1,0 +1,55 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Build NovaOS's bubblewrap (vendor/bubblewrap, 0.11.1) where the system's
+# is too old for the agents' cage: it needs --overlay-src (0.10), which
+# Ubuntu 24.04 (0.9) and 22.04 lack. Where /usr/bin/bwrap has it (26.04)
+# nothing is built and the cage takes the system's.
+#
+#   scripts/build-bwrap     build into $CARGO_TARGET_DIR/bwrap (target/bwrap),
+#                           the program as target/release/nova-bwrap
+#
+# scripts/install-base puts nova-bwrap in the release, scripts/install-bwrap
+# puts it where the cage looks for it. Needs meson, ninja and libcap-dev.
+# Missing tools: says so and exits 0, so a build of the rest goes on.
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
+OUT="$TARGET/bwrap"
+
+if /usr/bin/bwrap --help 2>/dev/null | grep -q -- --overlay-src; then
+    rm -f "$TARGET/release/nova-bwrap"
+    exit 0
+fi
+for tool in meson ninja pkg-config; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "build-bwrap: $tool is not installed; agents run without their cage here" >&2
+        exit 0
+    fi
+done
+if ! pkg-config --exists libcap 2>/dev/null; then
+    echo "build-bwrap: libcap-dev is not installed; agents run without their cage here" >&2
+    exit 0
+fi
+
+if [ ! -f "$OUT/build.ninja" ]; then
+    rm -rf "$OUT"
+    mkdir -p "$TARGET"
+    if ! meson setup "$OUT" "$ROOT/vendor/bubblewrap" --buildtype=release -Dman=disabled -Dtests=false \
+        -Dbash_completion=disabled -Dzsh_completion=disabled -Dselinux=disabled \
+        --wrap-mode=nodownload >"$TARGET/bwrap-setup.log" 2>&1; then
+        tail -40 "$TARGET/bwrap-setup.log" >&2
+        echo "build-bwrap: meson setup failed ($TARGET/bwrap-setup.log)" >&2
+        exit 1
+    fi
+fi
+if ! ninja -C "$OUT" bwrap >"$OUT/build.log" 2>&1; then
+    tail -40 "$OUT/build.log" >&2
+    echo "build-bwrap: bubblewrap did not build ($OUT/build.log)" >&2
+    exit 1
+fi
+mkdir -p "$TARGET/release"
+install -m 755 "$OUT/bwrap" "$TARGET/release/nova-bwrap.new"
+mv -f "$TARGET/release/nova-bwrap.new" "$TARGET/release/nova-bwrap"
+echo "$TARGET/release/nova-bwrap"

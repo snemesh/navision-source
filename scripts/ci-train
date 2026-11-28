@@ -1,0 +1,641 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""The merge train (docs/TRAIN.md): pull requests labelled `train` go to main
+in batches, one batch at a time, and are built and tested only there. While a
+batch is tested, merged and installed, the others wait and pile up; when its
+install is over, all that piled up goes as the next batch, however many. A
+pull request the errors of a red batch point at leaves it and the rest are
+checked again at once; when they point at nobody, the batch is halved until
+the one that broke it is found.
+
+One step looks at GitHub and does the next thing, then ends: no job waits
+for another (train.yml runs it on a label, on the train's checks and on
+each install; install.yml once more when the new release is installed).
+
+    scripts/ci-train step [--dry-run]     do the next thing (print it only)
+    scripts/ci-train status               what the train is doing
+    scripts/ci-train tested SHA           exit 0 when SHA is a batch whose checks passed
+                                          (ci.yml: main need not check it again)
+    scripts/ci-train base                 what a pull request's CI compares with (ci-affected):
+                                          HEAD^1, or for the train's batch moved onto a new
+                                          main, the batch already checked
+
+State lives on GitHub, nowhere else: the labelled pull requests, the open
+pull request of the branch `train` (its body names the batch and the base
+it was made on) and the runs of CI, Headless and the install.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import ci_train_blame as blame  # noqa: E402
+
+REPO = os.environ.get("GITHUB_REPOSITORY", "")
+URL = "https://github.com/" + REPO
+LABEL = "train"
+RED_LABEL = "train-red"
+# A pull request that does not merge with main and the batch leaves with this
+# one: like RED_LABEL, it tells its author (events.yml → nova-agentd) to fix it.
+CONFLICT_LABEL = "train-conflict"
+# A check red on a batch and green when run again on the same commit is
+# flaky: an issue of its own with these labels, nobody's pull request blamed.
+FLAKY_LABELS = ("bug", "flaky")
+# Lines of a failed job's log that name what failed: the table of
+# scripts/check-ci (a check, or a measure of check-hitch, with its verdict
+# in bold) and cargo test's failed tests.
+FLAKY_ROW = re.compile(r"^\| ([\w.:-]+) \|.*\*\*([^*|]+)\*\*")
+FLAKY_TEST = re.compile(r"^test (\S+) \.\.\. FAILED")
+BRANCH = "train"
+# The checks a batch passes. Done (the description) and the others do not hold it.
+GATES = ("CI", "Headless")
+# Remote Navision's check of the batch, on the user's Mac (docs/CI-MAC.md), when
+# the batch changes what it is built from. Its red holds the batch; a Mac that
+# has not taken the job (off, asleep) is not waited for: main's push checks it.
+MAC = "Remote Navision"
+MAC_RED = ("failure", "timed_out", "startup_failure")
+# The checks' files. GitHub that cannot read one makes a failed run named by the
+# file, of the event `push`, with no job: unseen, the batch would wait for ever.
+GATE_FILES = {".github/workflows/ci.yml": "CI", ".github/workflows/headless.yml": "Headless",
+              ".github/workflows/remote.yml": MAC}
+INSTALL = "Install on build-node"
+# The job of install.yml the next batch waits for: it builds on all of the
+# server's threads. The other one measures the installed release on the GPU
+# and checks nothing the next batch depends on.
+INSTALL_JOB = "install"
+# GitHub refuses a title longer than 256 characters: past this, the train's
+# pull request is named by its size (the body lists every number).
+TITLE_MAX = 200
+MARK = re.compile(r"<!-- train (\{.*?\}) -->")
+# The commit that moves a checked batch onto a new main names the batch:
+# CI then checks only what main brought (`base`).
+CHECKED = re.compile(r"^Train-checked: ([0-9a-f]{40})$", re.M)
+# A job that failed in one of these steps, or with no step failed at all (the
+# runner was lost, the job timed out), failed the machine, not the batch: it
+# runs again and blames nobody. A few times at most: a machine broken for good
+# is said in the train's pull request, not retried forever.
+SETUP_STEP = re.compile(r"^(Set up job|Run actions/|Run dtolnay/|On our own machine|On the Mac|User namespaces|Initialize containers)")
+MACHINE_RETRIES = 2
+# A batch red in one of these failed in its code, the same every time: it does
+# not compile, clippy or the code checks refuse it. Run again it is red again,
+# and the retry cost a whole check of the batch (~15 min, 2026-11-11: #1061
+# and main did not compile together, the batch ran twice before it was halved).
+# It is halved at once.
+CODE_STEP = re.compile(r"^(Build$|Build \(|Run cargo clippy|Clippy$|No copies of shared helpers|The doc comments' links)")
+DRY = False
+
+
+def run(*args, check=True, cwd=None):
+    r = subprocess.run(args, capture_output=True, text=True, cwd=cwd)
+    if check and r.returncode:
+        raise SystemExit("%s: %s" % (" ".join(args[:3]), (r.stderr or r.stdout).strip()))
+    return r
+
+
+def gh(*args):
+    return run("gh", *args).stdout
+
+
+def ghj(*args):
+    return json.loads(gh(*args) or "null")
+
+
+def act(what, *args, cwd=None):
+    """Something that changes GitHub: said, and done unless --dry-run."""
+    print("train: " + what, flush=True)
+    if not DRY:
+        return run(*args, cwd=cwd)
+    return None
+
+
+def main_sha():
+    return run("git", "ls-remote", URL, "refs/heads/main").stdout.split()[0]
+
+
+def runs(workflow=None, **query):
+    q = "&".join("%s=%s" % kv for kv in query.items())
+    where = "actions/workflows/%s/runs" % workflow if workflow else "actions/runs"
+    return ghj("api", "repos/%s/%s?per_page=50&%s" % (REPO, where, q))["workflow_runs"]
+
+
+def deploy_busy(sha):
+    """Main's last merge is still being checked or installed: the next batch waits for it."""
+    ci = [r for r in runs(branch="main", event="push", head_sha=sha) if r["name"] == "CI"]
+    if any(r["status"] != "completed" for r in ci):
+        return "CI of main %s runs" % sha[:8]
+    # General history is only one page: service events on this SHA can push
+    # a completed install out of it. Query the workflow's own history instead.
+    inst = [r for r in runs(workflow="install.yml", head_sha=sha) if r["name"] == INSTALL]
+    if any(r["status"] != "completed" and not installed(r["id"]) for r in inst):
+        return "the install of %s runs" % sha[:8]
+    # Green CI starts the install a moment later: until it shows, it is coming.
+    if ci and ci[0]["conclusion"] == "success" and not inst:
+        return "the install of %s is about to start" % sha[:8]
+    return None
+
+
+def installed(run_id):
+    """The release is in place: the run's install job is over (what still runs
+    after it, the GPU's measure, holds no batch)."""
+    jobs = ghj("api", "repos/%s/actions/runs/%d/jobs?per_page=100" % (REPO, run_id))["jobs"]
+    return any(j["name"] == INSTALL_JOB and j["status"] == "completed" for j in jobs)
+
+
+def waiting():
+    """Labelled, open, not drafts: oldest first."""
+    prs = ghj("pr", "list", "-R", REPO, "--label", LABEL, "--state", "open", "--limit", "1000",
+              "--json", "number,isDraft,headRefName,headRefOid,createdAt,title")
+    return sorted((p for p in prs if not p["isDraft"] and p["headRefName"] != BRANCH), key=lambda p: p["createdAt"])
+
+
+def train_pr():
+    prs = ghj("pr", "list", "-R", REPO, "--head", BRANCH, "--state", "open", "--json", "number,body,headRefOid")
+    if not prs:
+        return None, None
+    m = MARK.search(prs[0]["body"] or "")
+    return prs[0], (json.loads(m.group(1)) if m else None)
+
+
+def comment(n, text):
+    act("#%d: %s" % (n, text.splitlines()[0]), "gh", "pr", "comment", str(n), "-R", REPO, "--body", text)
+
+
+def comment_once(n, text):
+    """The comment that sends N back to its author, unless a step that failed
+    later said it already (2026-11-17: #1843 got it six times, once a try)."""
+    said = ghj("api", "repos/%s/issues/%d/comments?per_page=100" % (REPO, n)) or []
+    if any(c.get("body") == text for c in said):
+        print("train: #%d was told already" % n)
+        return
+    comment(n, text)
+
+
+def unlabel(n, why):
+    """N leaves the train with the label WHY (RED_LABEL or CONFLICT_LABEL): the
+    label is what brings the pull request back to its author (events.yml)."""
+    # Only what is still to do: someone may have taken `train` off already
+    # (2026-11-17, #1843: DELETE of a label the pull request no longer had
+    # answered 404, the step failed before closing the batch, and every next
+    # step failed the same way, the train stood). Any other error still fails.
+    has = labels(n)
+    # REST, not `gh pr edit`: that one fails on the sunset Projects (classic) of a pull request.
+    if LABEL in has:
+        act("#%d leaves the train" % n, "gh", "api", "-X", "DELETE", "repos/%s/issues/%d/labels/%s" % (REPO, n, LABEL))
+    else:
+        print("train: #%d has left the train already" % n)
+    if why not in has:
+        act("#%d gets %s" % (n, why), "gh", "api", "-X", "POST", "repos/%s/issues/%d/labels" % (REPO, n), "-f", "labels[]=" + why)
+
+
+def labels(n):
+    """The labels pull request N has now."""
+    return [x["name"] for x in ghj("api", "repos/%s/issues/%d/labels?per_page=100" % (REPO, n))]
+
+
+def edit(n, what, **fields):
+    """A pull request's title or body (REST, as unlabel)."""
+    args = [x for k, v in fields.items() for x in ("-f", "%s=%s" % (k, v))]
+    act(what, "gh", "api", "-X", "PATCH", "repos/%s/pulls/%d" % (REPO, n), *args)
+
+
+def assemble(numbers, base, tries=0, pr=None):
+    """main at BASE and the pull requests merged onto it, pushed as the branch `train`;
+    what does not merge leaves the train. Returns the numbers that went in."""
+    work = tempfile.mkdtemp(prefix="nova-train-")
+    try:
+        return merge_and_push(work, numbers, base, tries, pr)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def merge_and_push(work, numbers, base, tries, pr):
+    url = URL
+    run("git", "init", "-q", work)
+    run("git", "fetch", "-q", url, base, cwd=work)
+    run("git", "checkout", "-q", "-B", BRANCH, "FETCH_HEAD", cwd=work)
+    who = run("git", "log", "-1", "--format=%an\n%ae", "FETCH_HEAD", cwd=work).stdout.split("\n")
+    ident = ["-c", "user.name=" + who[0], "-c", "user.email=" + who[1]]
+    went = []
+    for n in numbers:
+        run("git", "fetch", "-q", url, "refs/pull/%d/head" % n, cwd=work)
+        r = run("git", *ident, "merge", "-q", "--no-ff", "--no-edit", "-m", "Train: #%d" % n, "FETCH_HEAD", check=False, cwd=work)
+        if r.returncode:
+            files = run("git", "diff", "--name-only", "--diff-filter=U", cwd=work).stdout.split()
+            run("git", "merge", "--abort", check=False, cwd=work)
+            if went and run("git", "merge-tree", "--write-tree", base, "FETCH_HEAD", check=False, cwd=work).returncode == 0:
+                # It merges with main, only not with the others: nothing for its author
+                # to do yet. It waits; once they land, it conflicts with main or does not.
+                print("train: #%d does not merge with the batch (%s): it waits for the next one" % (n, ", ".join(files[:6])))
+                continue
+            comment_once(n, "Поезд: не сливается с main и пачкой (%s). Влейте origin/main в ветку и поставьте метку `%s` снова."
+                    % (", ".join(files[:6]) or "конфликт", LABEL))
+            unlabel(n, CONFLICT_LABEL)
+            continue
+        went.append(n)
+    if not went:
+        return []
+    act("push %s with %s on main %s" % (BRANCH, " ".join("#%d" % n for n in went), base[:8]),
+        "git", "push", "-q", "-f", url, "HEAD:refs/heads/" + BRANCH, cwd=work)
+    state = {"prs": went, "base": base, "tries": tries}
+    body = ("Пачка поезда (docs/TRAIN.md): %s поверх main `%s`. Её CI и Headless проверяют всех разом; "
+            "зелёная — main переходит на неё, и PR отмечаются влитыми.\n\n## Как проверено\n"
+            "CI и Headless этого PR на объединённом дереве.\n\n<!-- train %s -->"
+            % (", ".join("#%d" % n for n in went), base[:8], json.dumps(state)))
+    title = "Поезд: " + " ".join("#%d" % n for n in went)
+    if len(title) > TITLE_MAX:
+        title = "Поезд: %d PR, #%d … #%d" % (len(went), went[0], went[-1])
+    if pr:
+        edit(pr["number"], "the train's pull request #%d: %s" % (pr["number"], title), title=title, body=body)
+    else:
+        act("open the train's pull request: " + title, "gh", "pr", "create", "-R", REPO, "--base", "main",
+            "--head", BRANCH, "--title", title, "--body", body)
+    return went
+
+
+def gate_runs(sha):
+    """The newest run of each check for the train's head SHA, one that has a
+    verdict before one that has none. Closing the train's pull request (the
+    batch lands) starts runs of the same commit whose jobs are all skipped;
+    until they are over they say nothing, and main's CI, asking `tested` just
+    then, built the whole workspace again (8 of 18 landings, 2026-11-26)."""
+    got = {}
+    for r in runs(branch=BRANCH, head_sha=sha):
+        if r["name"] in GATE_FILES:
+            r = dict(r, name=GATE_FILES[r["name"]], broken=r["name"])
+        elif r["name"] not in GATES + (MAC,) or r.get("event", "pull_request") != "pull_request":
+            continue
+        have = got.get(r["name"])
+        if not have or (verdictless(have) and not verdictless(r)):
+            got[r["name"]] = r
+    return got
+
+
+def verdictless(r):
+    return r.get("conclusion") in (None, "skipped", "cancelled")
+
+
+def gates(sha, strict=False):
+    """'wait', 'green' or ('red', [failed runs]) for the train's head SHA. STRICT
+    is what main need not check again (`tested`): CI and Headless succeeded, a
+    skipped run is not a check, the Mac's is not asked."""
+    got = gate_runs(sha)
+    remote = got.pop(MAC, None)
+    if strict:
+        remote = None
+    if len(got) < len(GATES) or any(r["status"] != "completed" for r in got.values()):
+        return "wait", []
+    # Run again after its red, it is queued for a moment: that Mac is there.
+    if remote and remote["status"] != "completed" and (remote["status"] == "in_progress" or remote.get("run_attempt", 1) > 1):
+        return "wait", []
+    passed = ("success",) if strict else ("success", "skipped")
+    red = [r for r in got.values() if r["conclusion"] not in passed]
+    if remote and remote.get("conclusion") in MAC_RED:
+        red.append(remote)
+    return ("red", red) if red else ("green", [])
+
+
+def rerun(red, why):
+    for r in red:
+        act("%s: run %s again" % (why, r["name"]), "gh", "run", "rerun", str(r["id"]), "--failed", "-R", REPO)
+
+
+def mark(pr, state):
+    """The batch's state, kept in its pull request's body."""
+    body = MARK.sub(lambda _: "<!-- train %s -->" % json.dumps(state), pr["body"])
+    edit(pr["number"], "mark the batch: %s" % json.dumps(state), body=body)
+
+
+def machine_failed(red):
+    """What failed in every red run's failed jobs, when it is all the machine's
+    (SETUP_STEP, or a job with no failed step); None when a check failed."""
+    seen = []
+    if any(r.get("broken") for r in red):
+        return None
+    for r in red:
+        jobs = ghj("api", "repos/%s/actions/runs/%d/jobs?per_page=100" % (REPO, r["id"]))["jobs"]
+        for j in jobs:
+            if j["conclusion"] not in ("failure", "timed_out", "cancelled"):
+                continue
+            steps = [st["name"] for st in j.get("steps") or [] if st["conclusion"] == "failure"]
+            if any(not SETUP_STEP.match(st) for st in steps):
+                return None
+            seen.append("%s: %s" % (j["name"], ", ".join(steps) or "no step, the runner"))
+    return "; ".join(seen) or None
+
+
+def code_failed(red):
+    """The failed step that says the batch's code is wrong whatever the machine
+    (CODE_STEP), when there is one; None when only checks that can flake failed."""
+    for r in red:
+        if r.get("broken"):
+            return "%s: GitHub cannot read %s" % (r["name"], r["broken"])
+        jobs = ghj("api", "repos/%s/actions/runs/%d/jobs?per_page=100" % (REPO, r["id"]))["jobs"]
+        for j in jobs:
+            if j["conclusion"] != "failure":
+                continue
+            for st in j.get("steps") or []:
+                if st["conclusion"] == "failure" and CODE_STEP.match(st["name"]):
+                    return "%s: %s" % (j["name"], st["name"])
+    return None
+
+
+def culprits(pr, state, red):
+    """{pull request: [places]} the errors of a red batch point at; empty when
+    unsure, and then the batch is halved. More than half of the batch named is
+    no finding either. Of a run not run again only the code's errors
+    (CODE_STEP) are read: its tests may only flake."""
+    try:
+        places = []
+        for r in red:
+            if r.get("broken"):
+                places.append((r["broken"], None, True))  # no job, no log: who changed the file
+                continue
+            jobs = ghj("api", "repos/%s/actions/runs/%d/jobs?per_page=100" % (REPO, r["id"]))["jobs"]
+            for j in jobs:
+                steps = [st["name"] for st in j.get("steps") or [] if st["conclusion"] == "failure"]
+                held = CODE_STEP if r.get("run_attempt", 1) == 1 else None
+                if j["conclusion"] == "failure" and any(held.match(st) if held else not SETUP_STEP.match(st) for st in steps):
+                    places += blame.named(job_log(j["id"]), steps)
+        found = blame.wrote(run, URL, pr["headRefOid"], state["base"], places)
+    except (SystemExit, Exception) as e:
+        # Not knowing who is no reason to stand: halving finds them.
+        print("train: the errors are not traced: %s" % e)
+        return {}
+    found = {n: found[n] for n in state["prs"] if n in found}
+    return found if len(found) <= len(state["prs"]) // 2 else {}
+
+
+def job_log(job_id):
+    return run("gh", "api", "repos/%s/actions/jobs/%d/logs" % (REPO, job_id), check=False).stdout
+
+
+def flaky_in(run_id, attempt):
+    """What failed in attempt ATTEMPT of a run, by what its failed jobs' logs
+    name; a job failed in setup is the machine's and names nothing."""
+    found = []
+    jobs = ghj("api", "repos/%s/actions/runs/%d/attempts/%d/jobs?per_page=100" % (REPO, run_id, attempt))["jobs"]
+    for j in jobs:
+        if j["conclusion"] != "failure":
+            continue
+        steps = [st["name"] for st in j.get("steps") or [] if st["conclusion"] == "failure"]
+        if not steps or all(SETUP_STEP.match(st) for st in steps):
+            continue
+        log = job_log(j["id"])
+        names = []
+        for line in log.splitlines():
+            line = line.split(" ", 1)[-1].strip()  # the time stamp of each line goes
+            m = FLAKY_ROW.match(line) or FLAKY_TEST.match(line)
+            if m and m.group(1) not in names:
+                names.append(m.group(1))
+        found.append((j, names or [j["name"]]))
+    return found
+
+
+def report_flaky(pr, state):
+    """A green batch that was red before on the same commit: what was red is
+    flaky. Each such check gets its issue (or a comment on the one it has),
+    with the red and the green run; nobody's pull request is blamed."""
+    for r in gate_runs(pr["headRefOid"]).values():
+        for attempt in range(1, r.get("run_attempt", 1)):
+            for job, names in flaky_in(r["id"], attempt):
+                red = "%s/attempts/%d" % (r["html_url"], attempt)
+                for name in names:
+                    title = "Флак: %s (%s)" % (name, r["name"])
+                    said = ("Красная на пачке #%d (%s), зелёная на повторе того же коммита `%s`: "
+                            "[красный прогон](%s), задание «%s»; [зелёный](%s)."
+                            % (pr["number"], ", ".join("#%d" % n for n in state["prs"]), pr["headRefOid"][:8],
+                               red, job["name"], r["html_url"]))
+                    known = [i for i in ghj("issue", "list", "-R", REPO, "--state", "open", "--label", "flaky",
+                                            "--search", title, "--json", "number,title") if i["title"] == title]
+                    if known:
+                        act("flaky %s: again on #%d" % (name, known[0]["number"]),
+                            "gh", "issue", "comment", str(known[0]["number"]), "-R", REPO, "--body", "Ещё раз. " + said)
+                        continue
+                    body = (said + "\n\nПоезд повторил упавшие задания и пачка прошла, так что ни один PR не виноват; "
+                            "но каждый такой раз стоит пачке повтора (~10 минут). Как повторить: "
+                            "`scripts/check-ci --only %s` в `scripts/nova-sandbox` или на раннере; "
+                            "сравнить с `docs/test-baseline/ci/`.\n\nЗавёл поезд (`scripts/ci-train`, docs/TRAIN.md)." % name)
+                    act("flaky %s: a new issue" % name, "gh", "issue", "create", "-R", REPO, "--title", title,
+                        "--body", body, *[x for lab in FLAKY_LABELS for x in ("--label", lab)])
+
+
+def refresh(pr, state, head):
+    """The checked batch with main HEAD merged into it, pushed as `train`; its
+    commit names the checked batch, so CI checks only what main brought.
+    False when they do not merge."""
+    work = tempfile.mkdtemp(prefix="nova-train-")
+    try:
+        url = URL
+        run("git", "init", "-q", work)
+        run("git", "fetch", "-q", url, pr["headRefOid"], cwd=work)
+        run("git", "checkout", "-q", "-B", BRANCH, "FETCH_HEAD", cwd=work)
+        run("git", "fetch", "-q", url, head, cwd=work)
+        who = run("git", "log", "-1", "--format=%an\n%ae", "FETCH_HEAD", cwd=work).stdout.split("\n")
+        msg = "Train: main %s into the checked batch\n\nTrain-checked: %s" % (head[:8], pr["headRefOid"])
+        r = run("git", "-c", "user.name=" + who[0], "-c", "user.email=" + who[1], "merge", "-q", "--no-ff",
+                "-m", msg, "FETCH_HEAD", check=False, cwd=work)
+        if r.returncode:
+            print("train: main %s does not merge into the batch, it is made again" % head[:8])
+            return False
+        act("push %s: the checked batch on main %s" % (BRANCH, head[:8]),
+            "git", "push", "-q", url, "HEAD:refs/heads/" + BRANCH, cwd=work)
+        state = dict(state, base=head, tries=0, machine=0)
+        mark(pr, state)
+        return True
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def remade(pr, numbers, head, tries=0):
+    """The train's batch made again of NUMBERS on main HEAD: whether there is
+    one. When none of them merges any more (main moved by hand, a push to the
+    pull request) each has left with its conflict, and the train's pull request
+    is closed: left open, every next step would find the same checked batch,
+    make nothing of it again, and the train would stand."""
+    if assemble(numbers, head, tries=tries, pr=pr):
+        return True
+    act("close the train's pull request #%d: nothing of %s merges with main %s" % (pr["number"], numbers, head[:8]),
+        "gh", "pr", "close", str(pr["number"]), "-R", REPO)
+    return False
+
+
+def step():
+    pr, state = train_pr()
+    head = main_sha()
+    if pr:
+        if state is None:
+            raise SystemExit("train: #%d of the branch %s has no train mark; close it" % (pr["number"], BRANCH))
+        verdict, red = gates(pr["headRefOid"])
+        if verdict == "wait":
+            print("train: #%d is being checked" % pr["number"])
+            return
+        prs = state["prs"]
+        if verdict == "green":
+            if head != state["base"]:
+                # Main moved under the checked batch (a merge by hand): main is merged
+                # into it, and CI checks only what main brought (`base`). If they do
+                # not merge, the batch is made again on the new main and checked whole.
+                print("train: main moved %s → %s under the checked batch" % (state["base"][:8], head[:8]))
+                if not refresh(pr, state, head) and not remade(pr, prs, head):
+                    others(head)
+                return
+            retried = any(r.get("run_attempt", 1) > 1 for r in gate_runs(pr["headRefOid"]).values())
+            if retried and not state.get("flaky"):
+                # Red, then green on the same commit: the checks are flaky, not the batch.
+                # Marked first, so a step run again does not report it twice; an issue
+                # that cannot be made does not hold the batch.
+                state["flaky"] = True
+                mark(pr, state)
+                try:
+                    report_flaky(pr, state)
+                except (SystemExit, Exception) as e:
+                    print("train: the flaky checks are not reported: %s" % e)
+            # Through the API, not git push: the job's checkout is shallow, and git
+            # there cannot see that the batch descends from main ("needs force",
+            # 2026-11-11). GitHub checks the fast-forward itself (force=false).
+            act("main %s → %s: %s" % (head[:8], pr["headRefOid"][:8], " ".join("#%d" % n for n in prs)),
+                "gh", "api", "-X", "PATCH", "repos/%s/git/refs/heads/main" % REPO,
+                "-f", "sha=" + pr["headRefOid"], "-F", "force=false")
+            return
+        links = ", ".join("[%s](%s)" % (r["name"], r["html_url"]) for r in red)
+        machine = machine_failed(red)
+        if machine and state.get("machine", 0) < MACHINE_RETRIES:
+            # The runner failed, not the code: the same batch again, nobody blamed.
+            rerun(red, "the machine failed (%s)" % machine)
+            state["machine"] = state.get("machine", 0) + 1
+            mark(pr, state)
+            return
+        code = code_failed(red)
+        if code and state.get("tries", 0) == 0:
+            print("train: %s red in its code (%s): halved without a retry" % (prs, code))
+            state["tries"] = 1
+        if state.get("tries", 0) == 0:
+            # Red once: once more before anyone is blamed. A flaky check
+            # (check-input-latency under load) would otherwise split a batch of
+            # eight and send most of it to wait for the next one.
+            rerun(red, "red (%s)" % links)
+            state["tries"] = 1
+            mark(pr, state)
+            return
+        # Only a red that would repeat is held against anyone: the code's, or one
+        # seen twice on this very commit.
+        sure = code or any(r.get("run_attempt", 1) > 1 for r in red)
+        guilty = culprits(pr, state, red) if sure and len(prs) > 1 else {}
+        if guilty:
+            for n, places in guilty.items():
+                comment_once(n, "Поезд: пачка красная (%s), ошибка в том, что изменил этот PR: %s. Остальные идут дальше без него. "
+                             "Влейте origin/main, почините и поставьте метку `%s` снова (если ошибка не ваша, просто верните метку)."
+                             % (links, ", ".join("`%s`" % p for p in places[:8]), LABEL))
+                unlabel(n, RED_LABEL)
+            rest = [n for n in prs if n not in guilty]
+            print("train: the errors point at %s; the rest %s is checked at once" % (sorted(guilty), rest))
+            if not remade(pr, rest, head):
+                others(head)
+            return
+        if len(prs) > 1:
+            half = prs[: len(prs) // 2]
+            print("train: %s red twice (%s); the first half %s again, the rest waits" % (prs, links, half))
+            # A half was red already, as part of its batch: it is not run twice
+            # again, except a single pull request, which leaves the train on it.
+            if not remade(pr, half, head, tries=0 if len(half) == 1 else 1):
+                others(head)
+            return
+        n = prs[0]
+        comment_once(n, "Поезд: на этом PR пачка красная дважды (%s). Почините и поставьте метку `%s` снова." % (links, LABEL))
+        unlabel(n, RED_LABEL)
+        act("close the train's pull request #%d" % pr["number"], "gh", "pr", "close", str(pr["number"]), "-R", REPO)
+        # The others go on at once: the install has nothing to do with a red batch.
+    others(head)
+
+
+def others(head):
+    """The next batch, of the pull requests that wait, unless main deploys."""
+    busy = deploy_busy(head)
+    if busy:
+        print("train: waiting, %s" % busy)
+        return
+    prs = waiting()
+    if not prs:
+        print("train: nothing waits")
+        return
+    assemble([p["number"] for p in prs], head)
+
+
+def tested(sha):
+    """SHA was the train's head and its gates passed."""
+    return gates(sha, strict=True)[0] == "green"
+
+
+def base():
+    """What CI on a pull request compares with: HEAD^1, the base of its merge
+    commit; for the train's batch moved onto a new main by `refresh`, the
+    batch that was checked (its runs passed; what main brought is new)."""
+    if os.environ.get("GITHUB_HEAD_REF") != BRANCH:
+        return "HEAD^1"
+    try:
+        msg = run("git", "log", "-1", "--format=%B", "HEAD^2", check=False).stdout
+        m = CHECKED.search(msg)
+        if m and tested(m.group(1)):
+            run("git", "fetch", "-q", "--depth=1", "origin", m.group(1))
+            return m.group(1)
+    except (SystemExit, Exception) as e:
+        # Unsure is the whole batch: CI checks more, never less.
+        print("train: base: %s; the whole batch is checked" % e, file=sys.stderr)
+    return "HEAD^1"
+
+
+def stalled(err):
+    """A step that failed is said in the train's pull request: nothing else would
+    run the step again until the next label or install, and the train would stand."""
+    if DRY or not os.environ.get("GITHUB_RUN_ID"):
+        return
+    pr, _ = train_pr()
+    if not pr:
+        return
+    link = "%s/%s/actions/runs/%s" % (os.environ.get("GITHUB_SERVER_URL", "https://github.com"), REPO, os.environ["GITHUB_RUN_ID"])
+    run("gh", "pr", "comment", str(pr["number"]), "-R", REPO, "--body",
+        "Поезд стоит: шаг упал дважды ([лог](%s)): `%s`. Почините и запустите Train руками "
+        "(`gh workflow run train.yml`) или поставьте метку `%s` на любой PR." % (link, str(err)[:300], LABEL), check=False)
+
+
+def status():
+    pr, state = train_pr()
+    head = main_sha()
+    print("main %s; %s" % (head[:8], deploy_busy(head) or "nothing deploys"))
+    if pr:
+        print("batch #%d: %s on %s, tries %s; %s" % (pr["number"], state and state["prs"], state and state["base"][:8],
+                                                   state and state.get("tries"), gates(pr["headRefOid"])[0]))
+    print("waiting: " + (" ".join("#%d" % p["number"] for p in waiting()) or "none"))
+
+
+if __name__ == "__main__":
+    if not REPO:
+        raise SystemExit("Set GITHUB_REPOSITORY to the repository running the merge train.")
+    args = sys.argv[1:]
+    DRY = "--dry-run" in args
+    args = [a for a in args if a != "--dry-run"]
+    if args == ["step"]:
+        step()
+    elif args == ["step", "--last"]:
+        # train.yml's second try: when it fails too, the train says it stands.
+        try:
+            step()
+        except (SystemExit, Exception) as e:
+            stalled(e)
+            raise
+    elif args == ["base"]:
+        print(base())
+    elif args == ["status"]:
+        status()
+    elif len(args) == 2 and args[0] == "tested":
+        ok = tested(args[1])
+        print("train: %s %s" % (args[1][:8], "was checked as a batch, not again" if ok else "is not a checked batch"))
+        sys.exit(0 if ok else 1)
+    else:
+        raise SystemExit(__doc__)

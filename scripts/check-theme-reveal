@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check how a new theme opens over the old one against a headless NovaOS
+(the UI kit's «Круговое раскрытие»):
+
+- picked on its card in Settings → Внешний вид, the new theme opens in a
+  circle from that card: near it the screen is the new theme already while
+  far from it it is still the old one, and then all of it is new;
+- asked for over the control socket, it opens from the middle of the screen;
+- with less motion the old theme just dissolves: midway the whole screen is
+  between the two;
+- what a monitor shows is what the screenshots show: each NovaOS runs with
+  `NOVA_SCENE=compare`, which draws every frame again whole and compares
+  it with the frame drawn by damage. A screenshot is drawn whole, so it
+  alone never saw the circle that grew only where something else was
+  redrawn (the picture of the old theme told no damage as its radius grew).
+
+Each change is caught in a burst of frames; the ones caught midway are kept
+in OUT_DIR as `reveal-mid.png`, `middle-mid.png` and `dissolve-mid.png`.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins
+    scripts/check-theme-reveal [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP
+and NOVA_CTL name them. Needs a GPU render node.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_png import Png  # noqa: E402
+from headless_desk import slow_env, slow_motion  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-theme-reveal-")
+os.makedirs(OUT, exist_ok=True)
+SIZE = (1920, 1080)
+# Motion caught midway: slowed where frames are slow (headless_desk.SLOW).
+SLOW = slow_motion()
+# Settings → Внешний вид at 1920×1080, scale 1: the «Тёмная» card's preview.
+DARK = (1307, 227)
+# Points the circle from that card reaches early, midway and late.
+NEAR, MID, FAR = (1307, 300), (1850, 1000), (100, 900)
+# The middle of the screen and a corner, for a theme from the socket.
+CENTRE, CORNER = (1000, 560), (40, 1040)
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Desktop:
+    """A headless NovaOS of its own at scale 1, light, with `settings`."""
+
+    def __init__(self, name, settings, *args):
+        self.name = name
+        self.socket = "wayland-revealcheck-%s-%d" % (name, os.getpid())
+        conf = tempfile.mkdtemp(prefix="check-theme-reveal-conf-")
+        os.makedirs(os.path.join(conf, "config", "nova"))
+        os.makedirs(os.path.join(conf, "state"))
+        with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+            f.write(settings)
+        env = dict(os.environ)
+        for key in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(key, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+        env.setdefault("NOVA_SCENE", "compare")
+        env.update(slow_env(SLOW))
+        self.log = open(os.path.join(OUT, name + "-nova-comp.log"), "w")
+        cmd = [COMP, "--backend", "headless", "--size", "%dx%d" % SIZE, "--scale", "1", *args]
+        self.comp = subprocess.Popen(cmd, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket)
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        # Settings' window coming in, slowed with all motion.
+        time.sleep(1.0 * SLOW)
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *args], env=self.env, capture_output=True, text=True)
+
+    def shot(self, name):
+        path = os.path.join(OUT, "%s-%s.png" % (self.name, name))
+        self.ctl("screenshot", path)
+        return path, Png(path)
+
+    def burst(self, name, count):
+        return [self.shot("%s-%d" % (name, i)) for i in range(count)]
+
+    def close(self):
+        self.comp.terminate()
+        self.comp.wait()
+        self.log.close()
+        if os.environ.get("NOVA_SCENE", "compare") == "compare":
+            differ = drawn_apart(self.log.name)
+            check(not differ, "%s: the frames drawn by damage are the frames drawn whole%s" % (
+                self.name, "" if not differ else " — %d differ, the first: %s" % (len(differ), differ[0])))
+
+
+# A frame's channel off by this little is rounding (an icon, a frame's
+# edge); the old theme over the new one is off by a hundred and more.
+ROUNDING = 8
+DIFFERS = re.compile(r"SCENE compare: the frame differs.*?\bmost=(\d+)")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def drawn_apart(log):
+    """The lines of `log` where a frame drawn by damage was not the frame
+    drawn whole, past rounding."""
+    with open(log, errors="replace") as f:
+        lines = (ANSI.sub("", line).strip() for line in f)
+        return [line[:240] for line in lines if (m := DIFFERS.search(line)) and int(m.group(1)) > ROUNDING]
+
+
+def lum(png, at):
+    r, g, b, _ = png.rgba(*at)
+    return 0.299 * r + 0.587 * g + 0.114 * b
+
+
+def side(png, at, old, new):
+    """Where (x, y) is between the old theme (0) and the new one (1)."""
+    a, b = lum(old, at), lum(new, at)
+    return (lum(png, at) - a) / (b - a) if abs(b - a) > 1 else 0.5
+
+
+def keep(path, name):
+    shutil.copy(path, os.path.join(OUT, name + ".png"))
+
+
+def picked():
+    print("picked on its card, the new theme opens in a circle from it")
+    d = Desktop("picked", '{"theme": "light"}', "--settings", "0")
+    try:
+        _, old = d.shot("old")
+        card = lum(old, DARK)
+        check(card < 90, "the «Тёмная» card is where the check clicks: luminance %d" % card)
+        d.ctl("pointer", *map(str, DARK))
+        time.sleep(0.3 * SLOW)
+        d.ctl("pointer", *map(str, DARK), "--click")
+        frames = d.burst("open", 10)
+        time.sleep(1.0 * SLOW)
+        _, new = d.shot("new")
+        check(lum(new, FAR) < lum(old, FAR) - 40, "then the whole screen is dark: %d after %d" % (lum(new, FAR), lum(old, FAR)))
+        seen = [(path, side(png, NEAR, old, new), side(png, MID, old, new), side(png, FAR, old, new)) for path, png in frames]
+        print("        near, mid, far: %s" % ", ".join("%.2f %.2f %.2f" % s[1:] for s in seen))
+        mid = [s for s in seen if s[1] > 0.9 and s[3] < 0.1]
+        check(bool(mid), "caught midway: new by the card, old far from it")
+        if mid:
+            keep(mid[0][0], "reveal-mid")
+        order = all(s[1] + 0.1 >= s[2] and s[2] + 0.1 >= s[3] for s in seen)
+        check(order, "it reaches what is nearer to the card first")
+        return d
+    except BaseException:
+        d.close()
+        raise
+
+
+def middle(d):
+    print("asked for over the socket, it opens from the middle of the screen")
+    d.ctl("pointer", "960", "980")
+    time.sleep(0.3 * SLOW)
+    _, old = d.shot("dark")
+    d.ctl("theme", "light")
+    frames = d.burst("middle", 10)
+    time.sleep(1.0 * SLOW)
+    _, new = d.shot("light")
+    seen = [(path, side(png, CENTRE, old, new), side(png, CORNER, old, new)) for path, png in frames]
+    print("        centre, corner: %s" % ", ".join("%.2f %.2f" % s[1:] for s in seen))
+    mid = [s for s in seen if s[1] > 0.9 and s[2] < 0.1]
+    check(bool(mid), "caught midway: new in the middle, old in the corner")
+    if mid:
+        keep(mid[0][0], "middle-mid")
+
+
+def dissolve():
+    print("with less motion the old theme dissolves")
+    d = Desktop("still", '{"theme": "light", "motion": false}')
+    try:
+        _, old = d.shot("old")
+        d.ctl("theme", "dark")
+        frames = d.burst("dissolve", 6)
+        time.sleep(0.6 * SLOW)
+        _, new = d.shot("new")
+        seen = [(path, side(png, CENTRE, old, new), side(png, CORNER, old, new)) for path, png in frames]
+        print("        centre, corner: %s" % ", ".join("%.2f %.2f" % s[1:] for s in seen))
+        mid = [s for s in seen if 0.1 < s[1] < 0.9 and 0.1 < s[2] < 0.9 and abs(s[1] - s[2]) < 0.2]
+        check(bool(mid), "caught midway: all of the screen between the two")
+        if mid:
+            keep(mid[0][0], "dissolve-mid")
+        check(abs(side(new, CORNER, old, new) - 1.0) < 0.01, "and then dark")
+    finally:
+        d.close()
+
+
+def main():
+    d = picked()
+    try:
+        middle(d)
+    finally:
+        d.close()
+    dissolve()
+    print("frames and logs in", OUT)
+    if failures:
+        print("%d check(s) failed" % len(failures))
+        sys.exit(1)
+    print("all good")
+
+
+if __name__ == "__main__":
+    main()

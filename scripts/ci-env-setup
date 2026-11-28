@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# What a CI container needs on top of Ubuntu 26.04 (scripts/ci-container):
+# scripts/ci-packages and Google Chrome (check-browser-window, check-a11y,
+# the kit's frames). scripts/ci-image runs it once, when it builds the image
+# the jobs share; ci-container runs it itself only in an image without it
+# (NOVA_CI_IMAGE set to a bare Ubuntu). /etc/nova-ci-env says it was done.
+#
+#   scripts/ci-env-setup PACKAGES_FILE      as root, inside the container
+set -eu
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -q >/dev/null
+# shellcheck disable=SC2046 # one package a word
+apt-get install -y -q --no-install-recommends $(grep -v '^#' "$1") >/dev/null
+curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+apt-get install -y -q /tmp/chrome.deb >/dev/null
+rm -f /tmp/chrome.deb
+rm -rf /var/lib/apt/lists/*
+touch /etc/nova-ci-env

@@ -1,0 +1,427 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# NovaOS on this Ubuntu machine in one go (docs/INSTALL.md): look at the
+# machine, install the packages it lacks, the release, root's services and a
+# way to log in, then say what is left to the user — their own accounts and
+# keys. Run as root; scripts/get-novaos downloads a release and runs it.
+#
+#   install-system --archive FILE [options]   install a release packed by CI (scripts/pack-release)
+#   install-system --build [options]          build this checkout (a clone of main) and install it
+#   install-system detect                     what it sees on this machine, changes nothing
+#   install-system remove [--packages]        take NovaOS away (--packages: and what it installed)
+#
+# Options:
+#   --user NAME        whose desktop it is (default: who ran sudo)
+#   --login MODE       auto (default), greeter, session, tty or remote:
+#                        greeter  NovaOS's own login screen (greetd) on tty1, for a machine without one;
+#                        session  NovaOS in the session menu of GDM, SDDM or LightDM;
+#                        tty      text login on tty1 starts NovaOS;
+#                        remote   nothing on the monitor: NovaOS only for Remote Navision on a Mac (docs/REMOTE.md)
+#                      auto takes greeter without a display manager, else session
+#   --no-extras        without Google Chrome, Claude Desktop and Claude Code
+#   --no-gpu-driver    leave an NVIDIA card on the driver it has
+#   --any-os           go on where this is not Ubuntu 26.04 (or 24.04, 22.04 with --build) on x86_64
+#
+# Running it again updates: the release, root's copies of the services, the
+# login. Everything it changes outside /usr/lib/novaos is done by the
+# install-* script of that part, whose `remove` undoes it; `remove` here
+# calls each of them. What it installed is noted in /var/lib/novaos/install.env.
+set -eu
+
+SRC="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+BASE=/usr/lib/novaos
+CURRENT=$BASE/current
+STATE=/var/lib/novaos
+NOTE=$STATE/install.env
+SESSION_ENTRY=/usr/share/wayland-sessions/novaos.desktop
+SETUP_LINK=/usr/local/sbin/novaos-setup
+# What nova-portals writes into the user's folders: the first line marks it.
+PORTALS_MARK='# NovaOS writes this file at every start (scripts/nova-portals); change this line to keep your own.'
+
+say() { printf '%s\n' "$*"; }
+step() { printf '\n== %s\n' "$*"; }
+warn() { printf '  ! %s\n' "$*"; }
+die() { printf 'install-system: %s\n' "$*" >&2; exit 1; }
+usage() { sed -n '9,23p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+action=
+archive=
+user_name=${SUDO_USER:-}
+login=auto
+extras=1
+gpu_driver=1
+any_os=
+purge_packages=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        detect | remove) action=$1 ;;
+        --archive) [ $# -ge 2 ] || usage; action=install; archive=$2; shift ;;
+        --build) action=build ;;
+        --user) [ $# -ge 2 ] || usage; user_name=$2; shift ;;
+        --login) [ $# -ge 2 ] || usage; login=$2; shift ;;
+        --no-extras) extras= ;;
+        --no-gpu-driver) gpu_driver= ;;
+        --any-os) any_os=1 ;;
+        --packages) purge_packages=1 ;;
+        *) usage ;;
+    esac
+    shift
+done
+[ -n "$action" ] || usage
+case "$login" in auto | greeter | session | tty | remote) ;; *) usage ;; esac
+
+# The machine, from scripts/machine-detect: known keys only, into D_<key>.
+D_gpus=
+facts=$("$SRC/scripts/machine-detect")
+while IFS='=' read -r key value; do
+    case "$value" in *[!A-Za-z0-9._-]*) value=other ;; esac
+    case "$key" in
+        gpu) D_gpus="$D_gpus $value" ;;
+        os | version | arch | virt | systemd | gpu_driver | nvidia_modeset | nvidia_gbm | nvidia_version | nvidia_egl_wayland | nvidia_suspend | nomodeset | secure_boot | dm | network | wifi | bluetooth | audio | rapl | sata)
+            eval "D_$key=\$value" ;;
+    esac
+done <<EOF
+$facts
+EOF
+D_gpus=${D_gpus# }
+
+report() {
+    step "Эта машина"
+    say "  Система:        $D_os $D_version ($D_arch$( [ "$D_virt" = none ] || printf ', виртуальная: %s' "$D_virt"))"
+    say "  Видеокарта:     ${D_gpus:-нет} (драйвер $D_gpu_driver)"
+    case " $D_gpus " in
+        *" nvidia "*)
+            case "$D_gpu_driver" in
+                nvidia) say "                  NVIDIA $D_nvidia_version: modeset=$D_nvidia_modeset, EGL Wayland: $D_nvidia_egl_wayland, сон: $D_nvidia_suspend" ;;
+                *) say "                  NVIDIA без своего драйвера: NovaOS нужен проприетарный (ubuntu-drivers)" ;;
+            esac ;;
+    esac
+    case "$D_gpus" in
+        none | '') say "                  Нет видеокарты с выводом (/dev/dri): NovaOS на мониторе здесь не запустится" ;;
+    esac
+    [ "$D_nomodeset" != yes ] || say "                  Ядро запущено с nomodeset: драйвер карты не ведёт экран (установка уберёт его)"
+    say "  Экран входа:    $(dm_words "$D_dm")"
+    say "  Сеть:           $D_network, Wi‑Fi: $D_wifi, Bluetooth: $D_bluetooth"
+    say "  Звук:           $D_audio, счётчик энергии: $D_rapl, диски SATA: $D_sata"
+    say "  Secure Boot:    $D_secure_boot"
+}
+
+dm_words() {
+    case "$1" in
+        none) echo "нет (текстовый вход на консоли)" ;;
+        nova-greetd) echo "экран входа NovaOS" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+[ "$action" = detect ] && { report; exit 0; }
+[ "$(id -u)" -eq 0 ] || die "нужны права root: sudo $0 $action"
+
+# The desktop's user and how to run things as them.
+if [ -z "$user_name" ] || [ "$user_name" = root ]; then
+    user_name=$(sed -n 's/^user=//p' "$NOTE" 2>/dev/null || true)
+fi
+[ -n "$user_name" ] && [ "$user_name" != root ] || die "чей это рабочий стол? Запустите через sudo от своего пользователя или с --user ИМЯ"
+id "$user_name" >/dev/null 2>&1 || die "нет пользователя $user_name"
+user_uid=$(id -u "$user_name")
+user_home=$(getent passwd "$user_name" | cut -d: -f6)
+as_user() {
+    runtime=/run/user/$user_uid
+    if [ -S "$runtime/bus" ]; then
+        set -- env XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" "$@"
+    fi
+    runuser -u "$user_name" -- env HOME="$user_home" USER="$user_name" LOGNAME="$user_name" \
+        PATH="$user_home/.local/bin:$user_home/.cargo/bin:/usr/local/bin:/usr/bin:/bin" "$@"
+}
+noted() { sed -n "s/^$1=//p" "$NOTE" 2>/dev/null || true; }
+
+# --- remove ----------------------------------------------------------------
+
+remove() {
+    if pgrep -u "$user_uid" -x nova-comp >/dev/null 2>&1; then
+        die "NovaOS запущен у $user_name: выйдите из него (меню ⏻) и запустите это с текстовой консоли (Ctrl+Alt+F2)"
+    fi
+    scripts=$CURRENT/scripts
+    [ -x "$scripts/install-root" ] || scripts=$SRC/scripts
+    step "Убираю NovaOS"
+    [ ! -e /etc/systemd/system/nova-greetd.service ] || "$scripts/install-greeter" remove --now || warn "экран входа не убрался"
+    rm -f "$SESSION_ENTRY"
+    # The autostart block of --login tty (install-novaos writes it into the login profile).
+    if grep -qs 'NovaOS autostart' "$user_home/.profile" "$user_home/.bash_profile" "$user_home/.bash_login"; then
+        as_user "$scripts/install-novaos" --no-autostart >/dev/null || warn "автозапуск на tty1 не убрался"
+    fi
+    for l in "$user_home/.local/bin/novaos" "$user_home/.local/bin/novaos-dev"; do
+        case "$(readlink "$l" 2>/dev/null)" in */scripts/nova-session) rm -f "$l" ;; esac
+    done
+    [ "$(noted lingered)" != 1 ] || loginctl disable-linger "$user_name" || warn "linger не выключился"
+    grep -q 'NovaOS keyring' /etc/pam.d/login 2>/dev/null && { "$scripts/install-keyring" remove || warn "вход не отвязан от связки ключей"; }
+    [ ! -e /usr/local/libexec/nova-rootd ] || "$scripts/install-root" remove || warn "брокер root не убрался"
+    [ ! -e /usr/local/libexec/nova-bwrap ] || "$scripts/install-bwrap" remove || warn "свой bubblewrap не убрался"
+    [ ! -e /usr/local/libexec/nova-wifid ] || "$scripts/install-wifi" remove || warn "служба Wi‑Fi не убралась"
+    # Its key and registry of phones are in $STATE, which goes below: left
+    # behind, the bus would start root's service with nothing of its own (#2504).
+    [ ! -e /usr/local/libexec/nova-phone-authd ] || "$scripts/install-phone" remove >/dev/null || warn "служба телефона не убралась"
+    [ ! -e /etc/udev/rules.d/61-nova-ata-smart.rules ] || "$scripts/install-disks" remove || true
+    [ ! -e /etc/udev/rules.d/70-nova-power.rules ] || "$scripts/install-power" remove || true
+    [ ! -e /etc/systemd/system/nova-game@.service ] || "$scripts/install-game-mode" remove || true
+    if as_user sh -c 'command -v claude' >/dev/null 2>&1; then as_user "$scripts/install-mcp" --remove >/dev/null 2>&1 || true; fi
+    as_user systemctl --user stop nova-agentd 2>/dev/null || true
+    # What nova-portals wrote for this user (its mark on the first line):
+    # left behind, they would send other desktops to programs that are gone.
+    for d in .config/xdg-desktop-portal .config/xdg-desktop-portal-wlr .local/share/dbus-1/services \
+        .local/share/xdg-desktop-portal/portals .local/share/applications; do
+        for f in "$user_home/$d"/*; do
+            [ -f "$f" ] && [ ! -L "$f" ] && [ "$(head -n 1 "$f")" = "$PORTALS_MARK" ] && rm -f "$f"
+        done
+    done
+    packages=$(noted packages)
+    # The links in /usr/local/bin (novaos, nova-ctl, nova-remote): install-base
+    # of this same copy knows them all.
+    "$SRC/scripts/install-base" unlink || warn "команды в /usr/local/bin не убрались"
+    rm -rf "$BASE" "$SETUP_LINK" "$STATE"
+    say "NovaOS убран: $BASE, службы, вход."
+    if [ -n "$packages" ] && [ -n "$purge_packages" ]; then
+        # Marked as pulled in by something else, they go only where nothing
+        # installed since needs them: a library another program links stays.
+        # shellcheck disable=SC2086 # one package a word
+        apt-mark auto $packages >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get autoremove -y -q >/dev/null || warn "apt-get autoremove не удался"
+        say "Пакеты, которые поставил установщик и больше ничему не нужны, убраны."
+    elif [ -n "$packages" ]; then
+        say "Пакеты, которые поставил установщик, остались (убрать: sudo novaos-setup remove --packages)."
+    fi
+    say "Настройки и данные $user_name остались: $user_home/.config/nova, $user_home/.local/state/nova, $user_home/.local/share/nova."
+}
+
+[ "$action" = remove ] && { remove; exit 0; }
+
+# --- install ----------------------------------------------------------------
+
+report
+# Ubuntu NovaOS installs on. The release CI packs is built on 26.04 and
+# links its libraries; built here from source (--build, Remote Navision's
+# «Развернуть»), it links what this Ubuntu has, and 24.04 is CI's own
+# build-and-test runner (ci.yml), so it is as much at home there; 22.04
+# builds too (FFmpeg 4.4: nova-recd's build.rs).
+supported=
+case "$D_os $D_version $D_arch" in
+    "ubuntu 26.04 x86_64") supported=1 ;;
+    "ubuntu 24.04 x86_64" | "ubuntu 22.04 x86_64")
+        [ "$action" = build ] || [ -n "$any_os" ] \
+            || die "готовая сборка NovaOS — для Ubuntu 26.04; на $D_version соберите её здесь: install-system --build (или «Развернуть» в Remote Navision)"
+        supported=1 ;;
+esac
+if [ -z "$supported" ]; then
+    [ -n "$any_os" ] || die "NovaOS ставится на Ubuntu 26.04, 24.04 и 22.04 (x86_64), а здесь $D_os $D_version $D_arch (продолжить всё равно: --any-os)"
+    warn "не Ubuntu 26.04, 24.04 или 22.04 на x86_64: пакеты могут называться иначе, программы релиза — не найти своих библиотек"
+fi
+[ "$D_systemd" = yes ] || [ -n "${NOVA_INSTALL_NO_SYSTEMD:-}" ] || die "NovaOS нужен systemd"
+if [ "$action" = install ]; then
+    [ -f "$archive" ] || die "нет файла $archive"
+fi
+if [ "$login" = auto ]; then
+    case "$D_dm" in
+        none | nova-greetd) login=greeter ;;
+        *) login=session ;;
+    esac
+fi
+[ "$login" != greeter ] || [ "$D_dm" = none ] || [ "$D_dm" = nova-greetd ] \
+    || die "здесь уже есть экран входа ($D_dm): выберите --login session или сначала отключите его"
+
+# Packages: the session's (scripts/session-packages), the libraries of the
+# release's programs (its `packages`), and to build, the build's
+# (scripts/ci-packages without greetd: install-greeter brings it masked).
+listed() { grep -v '^#' "$1" | grep -v '^$' || true; }
+step "Пакеты"
+wanted=$(listed "$SRC/scripts/session-packages")
+if [ "$action" = install ]; then
+    if [ -f "$SRC/packages" ]; then
+        wanted="$wanted $(listed "$SRC/packages")"
+    else
+        wanted="$wanted $(tar -xOf "$archive" --wildcards 'novaos-*/packages' 2>/dev/null | grep -v '^#' || true)"
+    fi
+else
+    wanted="$wanted $(listed "$SRC/scripts/ci-packages" | grep -vx greetd)"
+fi
+[ -z "$extras" ] || wanted="$wanted gnupg"
+case " $D_gpus " in *" nvidia "*) [ -z "$gpu_driver" ] || wanted="$wanted ubuntu-drivers-common" ;; esac
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -q >/dev/null || warn "apt-get update не удался, ставлю из того, что apt уже знает"
+new=
+missing=
+for p in $(printf '%s\n' $wanted | sort -u); do
+    case "$p" in *[!a-z0-9.+:-]*) continue ;; esac
+    if "$SRC/scripts/deb-installed" "$p"; then continue; fi
+    if apt-cache show "$p" >/dev/null 2>&1; then new="$new $p"; else missing="$missing $p"; fi
+done
+if [ -n "$new" ]; then
+    say "  Ставлю пакетов: $(printf '%s\n' $new | wc -l) (их список — $NOTE)"
+    # shellcheck disable=SC2086 # one package a word
+    apt-get install -y -q --no-install-recommends $new >/dev/null || die "apt-get install не удался:$new"
+else
+    say "  Всё нужное уже стоит."
+fi
+[ -z "$missing" ] || warn "в apt нет:$missing — без них часть NovaOS не заработает"
+mkdir -p "$STATE"
+# Packages this installer brought, all its runs together (remove --packages).
+packages=$(printf '%s\n' $(noted packages) $new | sort -u | tr '\n' ' ')
+
+# The GPU: NovaOS draws through GBM and EGL. AMD and Intel have them in
+# Mesa; an NVIDIA card needs NVIDIA's driver with nvidia-drm.modeset=1, its
+# EGL for Wayland and sleep that keeps video memory. scripts/install-gpu
+# does it, and the check at login runs it again when it finds a gap.
+reboot_needed=
+lingered=
+step "Видеокарта"
+gpu_ok=1
+gpu_out=$("$SRC/scripts/install-gpu" $( [ -n "$gpu_driver" ] || echo --no-driver ) 2>&1) || gpu_ok=
+printf '%s\n' "$gpu_out" | grep -v '^reboot=' | grep -v '^== ' || true
+[ -n "$gpu_ok" ] || warn "видеокарта настроена не вся (строки с «!» выше)"
+case "$gpu_out" in *reboot=yes*) reboot_needed=1 ;; esac
+
+# The release.
+step "NovaOS"
+# The release in place before this install: what runs now came from it (scripts/apply-release).
+before=-
+[ ! -d "$CURRENT" ] || before=$(readlink -f "$CURRENT")
+if [ "$action" = build ]; then
+    owner=$(stat -c %U "$SRC")
+    [ "$owner" = "$user_name" ] || die "$SRC принадлежит $owner, а не $user_name: соберите в своей копии"
+    toolchain=$(sed -n 's/^ *RUST_TOOLCHAIN: *"\(.*\)"/\1/p' "$SRC/ci/reference/workflows/ci.yml" | head -n 1)
+    if ! as_user sh -c 'command -v cargo' >/dev/null 2>&1; then
+        say "  Ставлю Rust ${toolchain:-stable} для $user_name (rustup)…"
+        as_user sh -c "curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain ${toolchain:-stable}" >/dev/null \
+            || die "rustup не поставился"
+    fi
+    say "  Собираю $SRC (первый раз — от получаса до часа)…"
+    as_user sh -c "cd '$SRC' && cargo build --release --locked --workspace --bins && cargo build --release --locked -p nova-gtk3-module --lib && scripts/build-foot && scripts/build-bwrap" \
+        || die "сборка не удалась"
+    "$SRC/scripts/install-base" "$SRC"
+else
+    "$SRC/scripts/install-base" --archive "$archive"
+fi
+[ -x "$CURRENT/scripts/nova-session" ] || die "после установки нет $CURRENT/scripts/nova-session"
+ln -sfn "$CURRENT/scripts/install-system" "$SETUP_LINK"
+scripts=$CURRENT/scripts
+
+# Root's parts, each by its own installer from the installed release.
+step "Службы"
+part() {
+    what=$1
+    shift
+    if out=$("$@" 2>&1); then say "  $what: да"; else warn "$what: не получилось — $(printf '%s' "$out" | tail -n 1)"; fi
+}
+part "брокер root для агентов (nova-rootd)" "$scripts/install-root"
+# The agents' cage where Ubuntu's bubblewrap is too old (scripts/build-bwrap).
+if [ -x "$CURRENT/target/release/nova-bwrap" ]; then
+    part "песочница агентов (свой bubblewrap)" "$scripts/install-bwrap"
+elif [ -e /usr/local/libexec/nova-bwrap ]; then
+    "$scripts/install-bwrap" remove || true
+fi
+if [ "$D_wifi" = yes ] && [ "$D_network" = networkd ]; then
+    part "Wi‑Fi в пункте управления (nova-wifid)" "$scripts/install-wifi"
+elif [ "$D_wifi" = yes ]; then
+    warn "Wi‑Fi здесь ведёт $D_network: пункт управления NovaOS его пока не настраивает (nmcli или Помощник)"
+fi
+[ "$D_sata" = no ] || part "SMART дисков SATA" "$scripts/install-disks"
+[ "$D_rapl" = no ] || part "ватты в пункте управления" env SUDO_USER="$user_name" "$scripts/install-power"
+
+# How the user gets in.
+step "Вход"
+had_greetd=
+if "$SRC/scripts/deb-installed" greetd; then had_greetd=1; fi
+case "$login" in
+    greeter)
+        part "экран входа NovaOS (greetd на tty1)" "$scripts/install-greeter"
+        part "связка ключей открывается паролем входа" "$scripts/install-keyring"
+        [ "$D_dm" = nova-greetd ] || reboot_needed=1
+        if [ -z "$had_greetd" ] && "$SRC/scripts/deb-installed" greetd; then
+            packages="$packages greetd"
+        fi ;;
+    session)
+        install -D -m 0644 "$CURRENT/session/novaos.desktop" "$SESSION_ENTRY"
+        say "  NovaOS в списке сеансов $D_dm: на экране входа выберите «NovaOS»." ;;
+    tty)
+        part "связка ключей открывается паролем входа" "$scripts/install-keyring"
+        as_user "$scripts/install-novaos" --autostart >/dev/null
+        say "  Вход на tty1 запускает NovaOS." ;;
+    remote)
+        # `nova-remote attach` runs in an SSH login that ends as soon as it
+        # has printed where to connect; without lingering, the user's
+        # systemd ends with it and takes the desk's D-Bus and PipeWire along.
+        if [ "$(loginctl show-user "$user_name" -p Linger --value 2>/dev/null)" != yes ]; then
+            part "службы $user_name живут без входа (linger)" loginctl enable-linger "$user_name"
+            lingered=1
+        fi
+        say "  На мониторе NovaOS не появится: стол открывается из Remote Navision на Mac." ;;
+esac
+
+# What the desktop's Dock and Помощник use and Ubuntu has not: Google
+# Chrome, Claude Desktop, Claude Code (the agents' CLI) with NovaOS's tools.
+if [ -n "$extras" ]; then
+    step "Программы"
+    if ! command -v google-chrome-stable >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
+        deb=$(mktemp /tmp/nova-chrome.XXXXXX.deb)
+        if curl -fsSL -o "$deb" https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb 2>/dev/null \
+            && apt-get install -y -q "$deb" >/dev/null; then say "  Google Chrome: да"; else warn "Google Chrome не поставился"; fi
+        rm -f "$deb"
+    fi
+    if ! command -v claude-desktop >/dev/null 2>&1; then
+        part "Claude Desktop" env NOVA_ASSUME_YES=1 "$scripts/install-claude-desktop"
+    fi
+    if ! as_user sh -c 'command -v claude' >/dev/null 2>&1; then
+        # Downloaded first: `curl | bash` reports bash's success when curl failed.
+        part "Claude Code" as_user sh -c 'f=$(mktemp) && curl -fsSL -o "$f" https://claude.ai/install.sh && bash "$f"; s=$?; rm -f "$f"; exit $s'
+    fi
+    if as_user sh -c 'command -v claude' >/dev/null 2>&1; then
+        part "инструменты NovaOS в Claude Code (MCP)" as_user "$scripts/install-mcp"
+    fi
+fi
+
+{
+    say "user=$user_name"
+    say "login=$login"
+    say "lingered=${lingered:-$(noted lingered)}"
+    say "packages=$packages"
+    say "release=$(sed -n 's/^sha=//p' "$CURRENT/RELEASE")"
+} >"$NOTE.new"
+mv -f "$NOTE.new" "$NOTE"
+
+# An update reaches what runs as promote brings it (scripts/apply-release, as
+# the user): nova-agentd restarts now when no agent works under it, else it
+# says so and waits — never cutting an agent's work — and the user's apps
+# take the new release at their next start. Without this, nova-agentd of the
+# old release kept running (linger) beside a new window (dispatcher settings:
+# «unknown variant»), until a reboot.
+if [ "$before" != - ] && [ "$before" != "$(readlink -f "$CURRENT")" ] && [ -x "$CURRENT/scripts/apply-release" ]; then
+    step "Работающий NovaOS"
+    # From the user's home: root's folder (sudo's cwd) is closed to them, and
+    # apply-release of releases before this one counted agents wrong there.
+    (cd "$user_home" && as_user "$CURRENT/scripts/apply-release" "$before" "$CURRENT") \
+        || warn "новая версия не применена к работающему: начнёт работать после «Перезапустить NovaOS» или перезагрузки"
+fi
+
+step "Готово"
+say "  NovaOS $(sed -n 's/^sha=//p' "$CURRENT/RELEASE" | cut -c1-8) стоит в $CURRENT."
+if [ -n "$reboot_needed" ]; then
+    say "  Перезагрузите компьютер: sudo reboot"
+fi
+case "$login" in
+    greeter) say "  Войдите на экране входа NovaOS своим паролем." ;;
+    session) say "  На экране входа выберите сеанс «NovaOS» и войдите." ;;
+    tty) say "  Войдите на tty1 (Ctrl+Alt+F1)." ;;
+    remote)
+        # Reached as root (Remote Navision's «Развернуть»), root's attach hands over to the desk's user.
+        case "${SUDO_USER:-root}" in
+            root) say "  Подключитесь из Remote Navision на Mac: сервер root@$(hostname) или $user_name@$(hostname)." ;;
+            *) say "  Подключитесь из Remote Navision на Mac: сервер $user_name@$(hostname)." ;;
+        esac ;;
+esac
+say "  Дальше только ваше:"
+say "    • Claude Code: откройте Терминал и выполните  claude  — вход в аккаунт Anthropic;"
+say "    • Claude Desktop: войдите при первом запуске;"
+say "    • свои серверы моделей: Помощник → Серверы моделей (адрес и ключ);"
+say "    • диктовка: Настройки → Голос (ключ Soniox или OpenAI);"
+say "    • Wi‑Fi и Bluetooth: пункт управления в верхней панели."
+say "  Обновить: та же команда установки. Убрать: sudo novaos-setup remove"

@@ -1,0 +1,58 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: FSL-1.1-ALv2 -->
+<!-- Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com> -->
+<html lang="ru">
+<meta charset="utf-8">
+<title>Помощник → Поведение: доступ к задачам из Claude — макет</title>
+<style>
+  body { margin: 0; font: 15px/1.35 Inter, "Segoe UI", system-ui, sans-serif; display: flex; gap: 0; }
+  .page { flex: 1; padding: 28px 32px 36px; min-height: 100vh; box-sizing: border-box; }
+  .light { background: #f6f6fb; color: #1d1f33; --card: #fff; --line: #ececf3; --sub: #6b6e82; --off: #e6e6ee; --accent: #5b6ef0; --new: #eef0ff; }
+  .dark { background: #17182a; color: #eceefa; --card: #222439; --line: #2f3249; --sub: #9a9db5; --off: #3a3c55; --accent: #7584ff; --new: #2a2d4d; }
+  h1 { font-size: 20px; margin: 0 0 22px; font-weight: 600; }
+  h1 span { font-weight: 400; color: var(--sub); margin-left: 10px; font-size: 17px; }
+  h2 { font-size: 15px; font-weight: 600; margin: 26px 0 10px 2px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; }
+  .row { display: flex; align-items: center; gap: 16px; padding: 13px 18px; }
+  .row + .row { border-top: 1px solid var(--line); }
+  .row .t { flex: 1; } .row .s { color: var(--sub); font-size: 13.5px; margin-top: 2px; }
+  .seg { display: flex; background: var(--off); border-radius: 9px; padding: 2px; font-size: 13px; }
+  .seg i { font-style: normal; padding: 4px 10px; border-radius: 7px; white-space: nowrap; }
+  .seg i.on { background: var(--card); box-shadow: 0 1px 2px #0002; }
+  .sw { width: 44px; height: 26px; border-radius: 13px; background: var(--off); position: relative; flex: none; }
+  .sw::after { content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px #0004; }
+  .sw.on { background: var(--accent); } .sw.on::after { left: 21px; }
+  .new { outline: 2px dashed var(--accent); outline-offset: 4px; border-radius: 14px; }
+  .note { color: var(--sub); font-size: 12.5px; margin: 10px 4px 0; max-width: 620px; }
+  .tag { font-size: 11px; color: var(--accent); margin-left: 6px; font-weight: 600; }
+</style>
+<body>
+<script>
+  const page = (cls, name) => `
+  <div class="page ${cls}">
+    <h1>Поведение<span>${name}</span></h1>
+    <div class="card">
+      <div class="row"><div class="t">Автономность<div class="s">Когда агент спрашивает разрешение</div></div>
+        <div class="seg"><i>Спрашивать</i><i class="on">Сам, кроме рискованного</i></div></div>
+      <div class="row"><div class="t">Во время ответа<div class="s">Новое сообщение, пока агент отвечает</div></div>
+        <div class="seg"><i class="on">Поправить сразу</i><i>В очередь</i></div></div>
+    </div>
+    <h2>На других устройствах</h2>
+    <div><div class="card">
+      <div class="row"><div class="t">Задачи на других устройствах
+        <div class="s">Claude Desktop, claude.ai/code и телефон; связь возвращается сама</div></div>
+        <div class="sw on"></div></div>
+    </div>
+    <div class="note">Каждая доступная задача держит свой Claude Code и занимает память.<br>Без сообщений модель не работает. Архивные задачи не поднимаются.</div></div>
+    <h2>Речь и уведомления</h2>
+    <div class="card">
+      <div class="row"><div class="t">Язык<div class="s">Окно Помощника и его агенты</div></div>
+        <div class="seg"><i class="on">Русский</i><i>English</i></div></div>
+      <div class="row"><div class="t">Уведомления<div class="s">Готово, ошибка, ждёт разрешения — пока вы не в Помощнике</div></div>
+        <div class="sw on"></div></div>
+    </div>
+  </div>`;
+  document.body.innerHTML = page("light", "Светлая тема") + page("dark", "Тёмная тема");
+</script>
+</body>
+</html>

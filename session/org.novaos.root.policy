@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- What NovaOS's root broker (crates/nova-rootd) asks polkit about: one
+     command as root. The user at the seat allows each command with an
+     administrator's password, never kept, in NovaOS's dialog, which shows
+     the command whole (details command_line, program, cwd). Nobody else
+     may. Installed with scripts/install-root. -->
+<policyconfig>
+  <vendor>NovaOS</vendor>
+
+  <action id="org.novaos.root.run">
+    <description>Run a command as root</description>
+    <description xml:lang="ru">Выполнить команду от имени root</description>
+    <message>Authentication is required to run a command as root</message>
+    <message xml:lang="ru">Чтобы выполнить команду от имени root, нужен пароль администратора</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

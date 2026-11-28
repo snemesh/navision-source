@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""NovaOS's performance benchmark (`docs/BENCHMARK.md`): one command that
+runs the measurements a person asks about — how smooth, how fast to
+answer, how light at rest, how quick to start — on this machine, and
+writes them with the machine's description into one JSON and one report.
+
+Everything runs on NovaOS copies of the benchmark's own (headless on this
+machine's GPU, own runtime folders); the desktop on the monitor is never
+restarted, measured with windows or touched with the pointer. The one
+read of the session on the monitor is passive (`session`): its processes'
+memory from /proc and its own startup lines from its log.
+
+Parts, in this order (`--only` picks some):
+  machine   CPU, memory, GPU, kernel, Mesa, NovaOS commit, load
+  session   the running session (read only): memory of NovaOS's processes,
+            the compositor's startup phases at its last start
+  start     a copy's start: `nova-comp`'s startup phases to its first frame, RUNS times
+  footprint a whole copy at rest (`scripts/nova-sandbox`, widgets on, defaults):
+            CPU, wakeups, GPU and memory of all its processes over IDLE_SECS
+  scenes    GPU and CPU cost of a frame on typical scenes, idle wakeups
+            (`scripts/bench-scenes`, 4K at ×1.5)
+  hitch     smoothness by Apple's hitch ms/s over 11 scenarios and event → screen
+            (`scripts/check-hitch --repeat 3`)
+  frames    frame pacing as a client sees it (`scripts/check-frame-latency`)
+  launch    apps from start to first frame (`scripts/bench-launch`)
+  compare   NovaOS against GNOME, KDE, Weston, Sway headless on the same GPU
+            (`scripts/bench-compare`), the ones installed
+
+    cargo build --release --workspace --bins --examples
+    scripts/benchmark [--only PARTS] [--quick] OUT_DIR
+
+`--quick`: one run where the parts repeat (a look, not a result). Writes
+OUT_DIR/benchmark.json, OUT_DIR/report.md and each part's own files and
+logs. Takes about 40 minutes; run it on a quiet machine (the load and the
+GPU's neighbours are written down with the numbers).
+"""
+
+import json
+import os
+import platform
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(SCRIPTS)
+sys.path.insert(0, SCRIPTS)
+import bench_proc  # noqa: E402
+import bench_report  # noqa: E402
+from headless_desk import COMP, RELEASE  # noqa: E402
+
+PARTS = ["machine", "session", "start", "footprint", "scenes", "hitch", "frames", "launch", "compare"]
+METRIC = re.compile(r"^METRIC (\w+)=(\S+)", re.M)
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+STARTUP = re.compile(r'startup.*?phase="?([^"=]+?)"?\s+ms="?([\d.]+)"?')
+# A copy at rest is read after it settles (the widgets and the shell's
+# first frames), over IDLE_SECS: the same as bench-compare's idle.
+SETTLE, IDLE_SECS = 15.0, 60.0
+SANDBOX = "bench"
+
+
+def sh(*argv):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=30).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def game():
+    """A game running (it takes the GPU and the CPU): its processes, or
+    None. A command line that only names the pattern (this pgrep, a shell
+    that checks for a game before the run) is not a game."""
+    pattern = r"Hearthstone|steam_app|\.exe( |$)"
+    lines = [line for line in sh("pgrep", "-af", pattern).splitlines()
+             if "pgrep" not in line and "Hearthstone|" not in line and "steam_app|" not in line]
+    return "\n".join(lines) or None
+
+
+def machine():
+    cpu = re.search(r"model name\s*:\s*(.+)", read("/proc/cpuinfo"))
+    mem = re.search(r"MemTotal:\s*(\d+)", read("/proc/meminfo"))
+    gpus = [line.split(": ", 1)[-1] for line in sh("lspci").splitlines() if re.search(r"VGA|Display|3D", line)]
+    mesa = re.search(r"OpenGL (?:core profile )?version string:.*?(Mesa [\d.\w-]+)", sh("glxinfo", "-B"))
+    if not mesa:
+        # No glxinfo (mesa-utils): the driver package's version.
+        # (One line per architecture installed: the first is enough.)
+        v = sh("dpkg-query", "-W", "-f=${Version}\\n", "libgl1-mesa-dri").split("\n")[0]
+        mesa = re.match(r"(.+)", "Mesa " + v) if v else None
+    os_name = re.search(r'PRETTY_NAME="([^"]+)"', read("/etc/os-release"))
+    return {
+        "date": time.strftime("%Y-%m-%d %H:%M %Z"),
+        "commit": sh("git", "-C", ROOT, "rev-parse", "--short", "HEAD"),
+        "cpu": cpu.group(1).strip() if cpu else platform.processor(),
+        "threads": os.cpu_count(),
+        "memory_gb": round(int(mem.group(1)) / 1024 / 1024, 1) if mem else None,
+        "gpu": gpus,
+        "mesa": mesa.group(1) if mesa else None,
+        "kernel": platform.release(),
+        "os": os_name.group(1) if os_name else None,
+        "rustc": sh("rustc", "--version"),
+        "load": [round(x, 2) for x in os.getloadavg()],
+        "game": game(),
+    }
+
+
+def startup_phases(log_text):
+    """[(phase, ms)] of the last start in a nova-comp log."""
+    got = []
+    for m in STARTUP.finditer(ANSI.sub("", log_text)):
+        if m.group(1) == "theme and state" and got:
+            got = []  # a later start: keep the last one
+        got.append((m.group(1).strip(), float(m.group(2))))
+    return got
+
+
+def session():
+    """The session on the monitor, read only: NovaOS's processes (by name,
+    not a copy's: those run with XDG_RUNTIME_DIR under /tmp) and the
+    compositor's startup phases."""
+    procs = []
+    for pid in (int(p) for p in os.listdir("/proc") if p.isdigit()):
+        name = bench_proc.comm(pid)
+        if not name.startswith("nova-"):
+            continue
+        env = read("/proc/%d/environ" % pid)
+        if "XDG_RUNTIME_DIR=/tmp/" in env:
+            continue
+        pss, rss = bench_proc.memory_kb(pid)
+        procs.append({"comm": name, "pss_mb": round(pss / 1024, 1), "rss_mb": round(rss / 1024, 1)})
+    procs.sort(key=lambda p: -p["pss_mb"])
+    log = read(os.path.expanduser("~/.local/state/nova/nova-comp.log"))
+    return {"procs": procs, "pss_mb": round(sum(p["pss_mb"] for p in procs), 1), "startup": startup_phases(log)}
+
+
+def run(out, name, argv, env=None):
+    """A part's script, its output in OUT/logs/NAME.log; (code, METRICs)."""
+    os.makedirs(os.path.join(out, "logs"), exist_ok=True)
+    print("== %s: %s" % (name, " ".join(os.path.relpath(a, ROOT) if a.startswith(ROOT) else a for a in argv)), flush=True)
+    t = time.monotonic()
+    with open(os.path.join(out, "logs", name + ".log"), "w") as log:
+        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=dict(os.environ, **(env or {})))
+        log.write(p.stdout)
+    print("   %d s, exit %d" % (time.monotonic() - t, p.returncode), flush=True)
+    return p.returncode, {k: float(v) for k, v in METRIC.findall(p.stdout) if re.match(r"^-?[\d.]+$", v)}
+
+
+def start(out, runs):
+    """A headless nova-comp's own startup phases, `runs` times."""
+    got = []
+    for _ in range(runs):
+        rt = tempfile.mkdtemp(prefix="bs.", dir="/tmp")
+        home = tempfile.mkdtemp(prefix="bench-start-")
+        env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY", "NOVA_COMP_SOCKET")}
+        env.update(XDG_RUNTIME_DIR=rt, NOVA_WAYLAND_SOCKET="wayland-start", XDG_CONFIG_HOME=os.path.join(home, "c"),
+                   XDG_STATE_HOME=os.path.join(home, "s"))
+        p = subprocess.run([COMP, "--backend", "headless", "--size", "2560x1440", "--scale", "1.5", "--after", "3", "--screenshot",
+                            os.path.join(out, "start.png")], env=env, capture_output=True, text=True)
+        got.append(dict(startup_phases(p.stdout + p.stderr)))
+        shutil.rmtree(rt, True)
+        shutil.rmtree(home, True)
+    keys = [k for k in got[0]] if got and got[0] else []
+    return {k: round(statistics.median([g[k] for g in got if k in g]), 1) for k in keys}
+
+
+def footprint(out, still=False):
+    """A whole copy at rest: its unit's processes over IDLE_SECS."""
+    name = SANDBOX + ("-still" if still else "")
+    sb = os.path.join(SCRIPTS, "nova-sandbox")
+    subprocess.run([sb, "stop", name], capture_output=True)
+    # A fresh copy: defaults (a new install), or the wallpaper held still.
+    home = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "nova-sandbox", name, "home")
+    shutil.rmtree(home, True)
+    os.makedirs(os.path.join(home, "config", "nova"))
+    with open(os.path.join(home, "config", "nova", "settings.json"), "w") as f:
+        json.dump({"dust": False, "motion": False} if still else {}, f)
+    r = subprocess.run([sb, "start", name, "--build", RELEASE, "--hours", "1"], capture_output=True, text=True)
+    if r.returncode:
+        return {"error": (r.stdout + r.stderr).strip()[-400:]}
+    try:
+        pid = int(sh("systemctl", "--user", "show", "-p", "MainPID", "--value", "nova-sandbox-" + name) or 0)
+        if not pid:
+            return {"error": "the sandbox unit has no main process"}
+        time.sleep(SETTLE)
+        res = bench_proc.measure(pid, IDLE_SECS)
+        res["startup"] = startup_phases(sh(sb, "log", name, "-n", "400"))
+        return res
+    finally:
+        subprocess.run([sb, "stop", name], capture_output=True)
+
+
+def main():
+    args = sys.argv[1:]
+    only, quick = None, False
+    while args and args[0].startswith("--"):
+        flag = args.pop(0)
+        if flag == "--only":
+            only = args.pop(0).split(",")
+        elif flag == "--quick":
+            quick = True
+        else:
+            raise SystemExit("unknown option %s\n%s" % (flag, __doc__))
+    if len(args) != 1:
+        raise SystemExit(__doc__)
+    out = os.path.abspath(args[0])
+    os.makedirs(out, exist_ok=True)
+    want = [p for p in PARTS if not only or p in only]
+    path = os.path.join(out, "benchmark.json")
+    res = json.loads(read(path) or "{}")  # a part run again replaces its own entry only
+    res["machine"] = machine()
+    runs = 1 if quick else 3
+    for part in want:
+        t = time.monotonic()
+        if part == "session":
+            res["session"] = session()
+        elif part == "start":
+            print("== start", flush=True)
+            res["start"] = start(out, 1 if quick else 5)
+        elif part == "footprint":
+            print("== footprint (sandbox «%s»)" % SANDBOX, flush=True)
+            res["footprint"] = {"default": footprint(out), "still": footprint(out, still=True)}
+        elif part == "scenes":
+            run(out, "scenes", [os.path.join(SCRIPTS, "bench-scenes"), "--runs", str(runs), "--size", "2560x1440", "--scale", "1.5",
+                                os.path.join(out, "scenes.json")])
+            res["scenes"] = json.loads(read(os.path.join(out, "scenes.json")) or "{}")
+        elif part == "hitch":
+            code, _ = run(out, "hitch", [os.path.join(SCRIPTS, "check-hitch"), "--repeat", str(runs), os.path.join(out, "hitch")])
+            res["hitch"] = json.loads(read(os.path.join(out, "hitch", "summary.json")) or "{}")
+        elif part == "frames":
+            code, metrics = run(out, "frames", [os.path.join(SCRIPTS, "check-frame-latency"), os.path.join(out, "frames")])
+            res["frames"] = {"exit": code, "metrics": metrics}
+        elif part == "launch":
+            run(out, "launch", [os.path.join(SCRIPTS, "bench-launch"), "--runs", "1" if quick else "5", os.path.join(out, "launch.json")])
+            res["launch"] = json.loads(read(os.path.join(out, "launch.json")) or "{}")
+        elif part == "compare":
+            run(out, "compare", [os.path.join(SCRIPTS, "bench-compare"), "--runs", "1" if quick else "5", "--novaos-still",
+                                 os.path.join(out, "compare.json")])
+            res["compare"] = json.loads(read(os.path.join(out, "compare.json")) or "{}")
+        res.setdefault("took_s", {})[part] = round(time.monotonic() - t)
+        with open(path, "w") as f:
+            json.dump(res, f, indent=1, ensure_ascii=False)
+    res["machine"]["load_end"] = [round(x, 2) for x in os.getloadavg()]
+    res["quick"] = quick
+    with open(path, "w") as f:
+        json.dump(res, f, indent=1, ensure_ascii=False)
+    with open(os.path.join(out, "report.md"), "w") as f:
+        f.write(bench_report.markdown(res))
+    print("numbers: %s\nreport: %s" % (path, os.path.join(out, "report.md")))
+
+
+if __name__ == "__main__":
+    main()

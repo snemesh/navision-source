@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check a task's shots in its chat (`docs/system-brain/shots.md`) against a
+headless NovaOS with `fake_agentd --shots DIR`:
+
+- session 30 checked its work: each `screenshot` of its test is a big tile
+  in the chat (a button named by its file), in the order taken;
+- a tile is about three times the old thumbnail (at least 300 px wide in
+  a wide window), the screen whole in it;
+- the same in the dark theme and in a narrow window (one tile a row);
+- chat 31, the task's parent: its update shows the task's latest shots.
+
+Frames of each state stay in OUT_DIR to look at.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/check-brain-shots [OUT_DIR]
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1), dbus-run-session and gdbus.
+"""
+
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import Checks, Desk, own_session_bus, skip  # noqa: E402
+
+WIDE, NARROW, HEIGHT = 1500, 760, 900
+SHOTS = ["s1-1.png", "s2-1.png", "s3-1.png"]
+# The old thumbnail under a message was 128 px wide; a tile is about three times that.
+BIG = 300
+
+c = Checks()
+
+
+def tiles(nodes, name):
+    return [n for n in nodes if n.name == name and "button" in n.role]
+
+
+def shot(d, b, name):
+    d.shot(name, "--window", b.window()["id"], "--frame")
+
+
+def look(d, b, label, wide):
+    """The tiles of session 30's check in the window as it is now (in a
+    narrow window two rows of one, the third behind «Ещё»)."""
+    want = SHOTS if wide else SHOTS[:2]
+    nodes, ok = b.wait_nodes(lambda ns: all(tiles(ns, s) for s in want))
+    c.check(ok, "%s: the shots of the check are tiles in the chat" % label)
+    if not ok:
+        return
+    shots = [tiles(nodes, s)[0] for s in want]
+    ys = [t.y for t in shots]
+    c.check(ys == sorted(ys), "%s: in the order they were taken: %s" % (label, ys))
+    if wide:
+        c.check(all(t.w >= BIG for t in shots), "%s: big tiles, at least %d px: %s" % (label, BIG, [t.w for t in shots]))
+        c.check(shots[0].y == shots[1].y and shots[1].y < shots[2].y, "%s: two in a row" % label)
+    else:
+        c.check(shots[0].y < shots[1].y, "%s: a narrow window, one a row" % label)
+        more = next((n for n in nodes if n.name.startswith("Ещё") and "button" in n.role), None)
+        c.check(more is not None and not tiles(nodes, SHOTS[2]), "%s: two rows, the third shot behind «Ещё»: %s" % (label, more))
+        if more:
+            d.click(*more.centre)
+            nodes, ok = b.wait_nodes(lambda ns: tiles(ns, SHOTS[2]) != [])
+            c.check(ok, "%s: «Ещё» opens the rest" % label)
+            shot(d, b, "3-shots-narrow-open")
+
+
+def main():
+    own_session_bus()
+    from brain_desk import Brain  # after the re-run inside its own bus
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="brain-shots-")
+    pictures = os.path.join(out, "pictures")
+    with Desk("bs%d" % os.getpid(), out, size=(1600, 1000)) as d:
+        b = Brain(d, extra=["--shots", pictures])
+        try:
+            if not b.open(["--session", "30"]):
+                c.check(False, "the Помощник window opens")
+                c.finish(out)
+            b.place(40, 50, WIDE, HEIGHT)
+            if not any(tiles(b.nodes(), s) for s in SHOTS) and not b.wait_nodes(lambda ns: tiles(ns, SHOTS[0]))[1]:
+                skip("нет функции — пропуск: снимков проверки нет в чате (docs/system-brain/shots.md)")
+
+            print("light, wide")
+            d.ctl("theme", "light")
+            look(d, b, "light", True)
+            shot(d, b, "1-shots-light")
+
+            print("dark, wide")
+            d.ctl("theme", "dark")
+            d.settle()
+            look(d, b, "dark", True)
+            shot(d, b, "2-shots-dark")
+
+            print("narrow")
+            d.ctl("theme", "light")
+            b.place(40, 50, NARROW, HEIGHT)
+            d.settle()
+            shot(d, b, "3-shots-narrow")
+            look(d, b, "narrow", False)
+
+            print("the parent's chat")
+            b.p.terminate()
+            b.p.wait()
+            b.close()
+            b.open(["--session", "31"])
+            b.place(40, 50, WIDE, HEIGHT)
+            nodes, ok = b.wait_nodes(lambda ns: all(tiles(ns, s) for s in SHOTS))
+            c.check(ok, "the parent's chat shows the task's latest shots under its update")
+            shot(d, b, "4-parent")
+        finally:
+            b.close()
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+set -eu
+[ "$1" = "--pick" ]
+IFS= read -r request
+[ -n "$request" ]
+printf '{"answer":"picked","paths":["%s"]}\n' "$WAYLAND_DISPLAY"

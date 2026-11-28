@@ -1,0 +1,14 @@
+[package]
+name = "nova-wifi"
+description = "The protocol of nova-wifid, NovaOS's root service that searches for Wi-Fi networks and joins them: bus names, what a search finds, why a join fails"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Types only: the service (nova-wifid) and its client (nova-sysd) share them.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

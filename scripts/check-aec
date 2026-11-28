@@ -1,0 +1,581 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Measure the echo cancellation of «Разговор» without a person, a sound or
+the user's devices.
+
+A private PipeWire daemon (its own socket in a temporary directory, no
+devices, no session manager) holds a fake speaker and a fake microphone.
+The room between them is a convolver with a synthetic impulse response:
+delay, attenuation and a reverberant tail. `libpipewire-module-echo-cancel`
+runs in a helper with exactly the config `nova-voxd` writes (`nova-voxd
+--echo-conf`), its capture is linked to the fake microphone and its
+playback to the fake speaker (in monitor mode its reference to the fake
+speaker's monitor). A speech-like signal plays into the module's
+sink (or, in monitor mode, straight into the fake speaker), a second voice
+— the "human" — goes straight into the fake microphone over part of it,
+and one 4-channel recording holds the raw microphone, the cancelled
+source and both references, sample-aligned.
+
+The graph's quantum is checked too (#1228): the canceller asks the graph
+for its block as the latency, and with WebRTC's own 10 ms the whole graph
+ran at 256 samples (5.3 ms), a deadline a loaded machine misses. At each
+missed cycle the module drops samples of one input to line the two up
+again, and the echo leaks: «sink, desk» measured 10 dB on a loaded runner
+and 62 dB on the next run. nova-voxd's block of 40 ms keeps PipeWire's
+default quantum, 1024. How often the module dropped is reported, not
+judged: that is the machine's load. The check waits for what it needs —
+ports, the seconds recorded, the end of a process — never for a time.
+
+Reported: echo reduction (ERLE) where only the echo is heard, after the
+canceller settled, the loudest sample left of the echo (s16), and how much
+of the human voice survives during double-talk and alone.
+
+    cargo build --release -p nova-voxd
+    scripts/check-aec [--mode sink|monitor|both] [--room desk|hall|both] [--quantum N] [--keep DIR]
+
+The binary comes from $CARGO_TARGET_DIR (else target/). Needs pipewire,
+pw-cli, pw-link, pw-play, pw-record (pipewire-bin) and the echo-cancel
+module with its webrtc plugin. Nothing reaches the user's PipeWire: every
+client gets PIPEWIRE_REMOTE and PIPEWIRE_RUNTIME_DIR of the private daemon.
+"""
+
+import argparse
+import math
+import os
+import random
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import wave
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_wait import Stuck, until  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+VOXD = os.environ.get("NOVA_VOXD") or os.path.join(TARGET, "release", "nova-voxd")
+
+RATE = 16000  # signals and the recording; the graph runs at 48 kHz
+CORE = "nova-aec-check"
+TARGET_ERLE = 20.0
+# Before the voices the canceller settles on the room's silence, as it
+# would on a quiet room; after them the room's tail (300 ms) and the
+# canceller's own delay come out. Seconds of audio recorded, not of the
+# wall clock.
+LEAD, TAIL = 0.5, 0.6
+# PipeWire's default quantum (samples at 48 kHz): the canceller is to keep it.
+QUANTUM = 1024
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+# ---------------------------------------------------------------- signals
+
+
+VOWELS = [(730, 1090, 2440), (530, 1840, 2480), (270, 2290, 3010), (570, 840, 2410), (300, 870, 2240), (660, 1720, 2410), (440, 1020, 2240)]
+
+
+def resonator(freq, bw):
+    r = math.exp(-math.pi * bw / RATE)
+    return (1 - r) * math.sqrt(1 - 2 * r * math.cos(4 * math.pi * freq / RATE) + r * r), 2 * r * math.cos(2 * math.pi * freq / RATE), -r * r
+
+
+def speech(seed, f0, spans, total, peak):
+    """A speech-like voice: a glottal pulse train with jitter and a drifting
+    pitch through three formant resonators that change every syllable,
+    syllable envelopes, fricative bursts, pauses between words and phrases.
+    Voiced only within `spans` (seconds); `total` seconds long."""
+    rnd = random.Random(seed)
+    n = int(total * RATE)
+    out = [0.0] * n
+    for start, end in spans:
+        t = start
+        while t < end - 0.15:
+            words = rnd.randint(2, 6)
+            for _ in range(words):
+                for _ in range(rnd.randint(1, 4)):
+                    dur = rnd.uniform(0.12, 0.26)
+                    if t + dur > end:
+                        break
+                    syllable(out, rnd, int(t * RATE), int(dur * RATE), f0)
+                    t += dur
+                t += rnd.uniform(0.06, 0.15)
+            t += rnd.uniform(0.25, 0.45)
+    top = max(abs(v) for v in out) or 1.0
+    return [v * peak / top for v in out]
+
+
+def syllable(out, rnd, at, length, f0):
+    formants = [resonator(f * rnd.uniform(0.92, 1.08), bw) for f, bw in zip(rnd.choice(VOWELS), (90, 110, 150))]
+    state = [[0.0, 0.0] for _ in formants]
+    amp = rnd.uniform(0.55, 1.0)
+    attack, release = int(0.02 * RATE), int(0.05 * RATE)
+    fricative = rnd.random() < 0.35
+    fric_len = int(0.05 * RATE)
+    phase = rnd.random()
+    pitch = f0 * rnd.uniform(0.9, 1.12)
+    glide = rnd.uniform(-0.15, 0.1)
+    lp1 = lp2 = 0.0
+    prev_noise = 0.0
+    sound = []
+    jitter, shimmer = 1.0, 1.0
+    for i in range(min(length, len(out) - at)):
+        env = min(1.0, i / attack, (length - i) / release)
+        phase += pitch * (1 + glide * i / length) * jitter / RATE
+        pulse = 0.0
+        if phase >= 1.0:
+            # Each glottal period a little longer or shorter, louder or softer.
+            phase -= 1.0
+            pulse = shimmer
+            jitter, shimmer = rnd.gauss(1, 0.03), rnd.gauss(1, 0.1)
+        # Glottal tilt (two one-pole low-passes) and breath noise.
+        lp1 = 0.9 * lp1 + pulse
+        lp2 = 0.9 * lp2 + lp1
+        x = lp2 * 0.05 + rnd.gauss(0, 0.02)
+        for (g, b1, b2), s in zip(formants, state):
+            y = g * x + b1 * s[0] + b2 * s[1]
+            s[1], s[0] = s[0], y
+            x = y
+        sound.append(x * env)
+    # Every syllable as loud as `amp`, whatever its formants do to the level.
+    top = max((abs(v) for v in sound), default=0) or 1.0
+    for i, v in enumerate(sound):
+        if fricative and i < fric_len:
+            noise = rnd.uniform(-1, 1)
+            v += (noise - prev_noise) * 0.25 * top * (1 - i / fric_len)
+            prev_noise = noise
+        out[at + i] += v * amp / top
+
+
+ROOMS = {
+    # A microphone near the screen, speakers half a metre away: the direct
+    # sound about 7 dB above the reverberation.
+    "desk": 0.006,
+    # Far from the speakers in a bare room: reverberation as loud as the
+    # direct sound.
+    "hall": 0.012,
+}
+
+
+def room_ir(tail, rate=48000):
+    """The way from the speaker to the microphone: 25 ms of air, the direct
+    sound, a few early reflections and a diffuse tail of `tail` (RT60 about
+    250 ms), 300 ms in all."""
+    rnd = random.Random(7)
+    n = int(0.3 * rate)
+    ir = [0.0] * n
+    d = int(0.025 * rate)
+    ir[d] = 0.35
+    for ms, g in ((7, 0.12), (13, -0.09), (21, 0.07), (34, -0.05)):
+        ir[d + int(ms * rate / 1000)] += g
+    decay = math.log(1000) / (0.25 * rate)
+    for i in range(d + int(0.04 * rate), n):
+        ir[i] += rnd.gauss(0, tail) * math.exp(-decay * (i - d))
+    return ir
+
+
+def write_wav(path, samples, rate=RATE):
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"".join(struct.pack("<h", max(-32767, min(32767, int(v * 32767)))) for v in samples))
+
+
+def write_float_wav(path, samples, rate):
+    """IEEE float WAV, which libsndfile reads for the convolver."""
+    data = b"".join(struct.pack("<f", v) for v in samples)
+    fmt = struct.pack("<HHIIHH", 3, 1, rate, rate * 4, 4, 32)
+    with open(path, "wb") as f:
+        f.write(b"RIFF" + struct.pack("<I", 4 + 8 + len(fmt) + 8 + len(data)) + b"WAVE")
+        f.write(b"fmt " + struct.pack("<I", len(fmt)) + fmt)
+        f.write(b"data" + struct.pack("<I", len(data)) + data)
+
+
+def read_raw(path, ch):
+    """Interleaved s16le with `ch` channels, one list per channel."""
+    with open(path, "rb") as f:
+        data = f.read()
+    count = len(data) // (2 * ch) * ch
+    flat = struct.unpack("<%dh" % count, data[: count * 2])
+    return [flat[c::ch] for c in range(ch)]
+
+
+# ---------------------------------------------------------------- graph
+
+
+DAEMON = """
+context.properties = {
+    core.daemon = true
+    core.name = %(core)s
+    # Info: the quantum the graph takes is told (`quanta`).
+    log.level = 3
+    default.clock.rate = 48000
+    default.clock.quantum = %(quantum)d
+    default.clock.min-quantum = %(min)d
+    default.clock.max-quantum = %(max)d
+}
+context.spa-libs = {
+    audio.convert.* = audioconvert/libspa-audioconvert
+    audio.adapt     = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}
+context.modules = [
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-metadata }
+    { name = libpipewire-module-spa-node-factory }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-access }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-link-factory }
+]
+context.objects = [
+    { factory = spa-node-factory
+      args = { factory.name = support.node.driver node.name = check-driver node.group = check.driver priority.driver = 20000 } }
+    { factory = adapter
+      args = { factory.name = support.null-audio-sink node.name = check-speaker media.class = Audio/Sink
+               audio.position = [ MONO ] audio.rate = 48000
+               adapter.auto-port-config = { mode = dsp monitor = true position = preserve } } }
+    { factory = adapter
+      args = { factory.name = support.null-audio-sink node.name = check-mic media.class = Audio/Source
+               audio.position = [ MONO ] audio.rate = 48000
+               adapter.auto-port-config = { mode = dsp monitor = true position = preserve } } }
+]
+"""
+
+ROOM = """
+context.properties = { core.daemon = false }
+context.spa-libs = { audio.convert.* = audioconvert/libspa-audioconvert support.* = support/libspa-support }
+stream.properties = { adapter.auto-port-config = { mode = dsp } }
+context.modules = [
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-adapter }
+    { name = libpipewire-module-filter-chain
+      args = {
+        audio.channels = 1
+        audio.position = [ MONO ]
+        filter.graph = { nodes = [ { type = builtin label = convolver name = room config = { filename = "%(ir)s" } } ] }
+        capture.props = { node.name = check-room-in node.autoconnect = false }
+        playback.props = { node.name = check-room-out node.autoconnect = false }
+      }
+    }
+]
+"""
+
+
+class Recording:
+    """The graph's progress for `until` while it plays: the recorder's file
+    growing. A graph on the clock takes little CPU (under 5 % of one at a
+    quantum of 1024), and its processes would look idle for the whole
+    18 s of the voices; what shows it working is what it records. Each byte
+    counts as a second of work, so any growth between two looks is work,
+    and a graph that stopped (nothing recorded) ends the wait."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def sample(self):
+        size = os.path.getsize(self.path) if os.path.exists(self.path) else 0
+        return {(0, 0): size * 1_000_000_000}
+
+
+class Graph:
+    def __init__(self, tmp, log):
+        self.tmp = tmp
+        self.log = log
+        self.procs = []
+        # Processes that end by themselves (the players, the stopped recorder).
+        self.ending = []
+        # Belt and braces: even XDG_RUNTIME_DIR is the private one, so no
+        # client can fall back to the user's pipewire-0.
+        self.env = dict(os.environ, PIPEWIRE_RUNTIME_DIR=tmp, XDG_RUNTIME_DIR=tmp, PIPEWIRE_REMOTE=CORE)
+        for key in ("PULSE_SERVER", "PIPEWIRE_CONFIG_DIR", "PIPEWIRE_CONFIG_NAME"):
+            self.env.pop(key, None)
+
+    def spawn(self, args, stdin=subprocess.DEVNULL, env=None):
+        env = dict(self.env, **(env or {}))
+        p = subprocess.Popen(args, env=env, stdin=stdin, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True)
+        self.procs.append(p)
+        return p
+
+    def run(self, args):
+        return subprocess.run(args, env=self.env, capture_output=True, text=True, timeout=10)
+
+    def ports(self):
+        out = self.run(["pw-link", "-io"]).stdout
+        return set(line.strip() for line in out.splitlines() if line.strip())
+
+    def until(self, cond, what, show=None, activity=None):
+        """`cond()`'s first truthy value (`headless_wait.until`): fails when a
+        process of the graph exits first, or when nothing works on it any more
+        (`activity`: what counts as work, else the processes' CPU time)."""
+        try:
+            return until(cond, what, waiting_on=[p for p in self.procs if p not in self.ending], show=show, activity=activity)
+        except Stuck as e:
+            raise RuntimeError("%s (see the run's log)" % e)
+
+    def wait_ports(self, wanted, what):
+        self.until(lambda: set(wanted) <= self.ports(), "%s's ports" % what, show=lambda: sorted(set(wanted) - self.ports()))
+
+    def link(self, out, inp):
+        r = self.run(["pw-link", out, inp])
+        if r.returncode != 0:
+            raise RuntimeError("pw-link %s %s: %s" % (out, inp, r.stderr.strip()))
+
+    def stop(self):
+        for p in reversed(self.procs):
+            if p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        for p in self.procs:
+            try:
+                p.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.wait()
+
+
+def quanta(log):
+    """The quanta the graph took, in order (the daemon's info lines)."""
+    return [int(q) for q in re.findall(r"new quantum:\d+->(\d+)", log)]
+
+
+def drops(log):
+    """How often the canceller dropped samples of an input to line its two
+    inputs up again (the module's debug lines): a missed cycle each."""
+    return len(re.findall(r"p?d?avail \d+, dropping", log)) // 2
+
+
+def no_session_manager(conf):
+    """The module's streams get their ports from the session manager; the
+    private daemon has none, so each stream configures its own."""
+    return conf.replace(".props = {", ".props = { adapter.auto-port-config = { mode = dsp }")
+
+
+def echo_conf(mode):
+    """The helper's config exactly as nova-voxd writes it, nodes tagged `check`."""
+    if not os.path.exists(VOXD):
+        raise RuntimeError("no %s: cargo build --release -p nova-voxd" % VOXD)
+    r = subprocess.run([VOXD, "--echo-conf", mode, "check"], capture_output=True, text=True, timeout=10)
+    if r.returncode != 0 or "libpipewire-module-echo-cancel" not in r.stdout:
+        raise RuntimeError("%s --echo-conf %s failed: %s" % (VOXD, mode, r.stderr.strip()))
+    return r.stdout
+
+
+def scenario(tmp, run, mode, files, quantum):
+    """One run of the room with the canceller in `mode`; returns the
+    recording's channels: raw mic, cancelled, human ref, speech ref."""
+    log = open(os.path.join(tmp, "%s.log" % run), "w")
+    g = Graph(tmp, log)
+    try:
+        conf = os.path.join(tmp, "daemon.conf")
+        with open(conf, "w") as f:
+            # PipeWire's own defaults (the canceller asks for 10 ms and gets
+            # it), or one quantum forced on the whole graph.
+            q = {"quantum": 1024, "min": 32, "max": 2048} if not quantum else {"quantum": quantum, "min": quantum, "max": quantum}
+            f.write(DAEMON % dict(q, core=CORE))
+        g.spawn(["pipewire", "-c", conf])
+        g.until(lambda: os.path.exists(os.path.join(tmp, CORE)), "the private PipeWire's socket")
+        g.wait_ports(["check-speaker:monitor_MONO", "check-mic:playback_MONO", "check-mic:monitor_MONO"], "fake devices")
+
+        room = os.path.join(tmp, "room.conf")
+        with open(room, "w") as f:
+            f.write(ROOM % {"ir": files["ir"]})
+        g.spawn(["pipewire", "-c", room])
+        g.wait_ports(["check-room-in:input_MONO", "check-room-out:output_MONO"], "the room")
+        g.link("check-speaker:monitor_MONO", "check-room-in:input_MONO")
+        g.link("check-room-out:output_MONO", "check-mic:playback_MONO")
+
+        aec = os.path.join(tmp, "%s-aec.conf" % run)
+        with open(aec, "w") as f:
+            f.write(no_session_manager(echo_conf(mode)))
+        # The module's own debug lines tell when it drops samples (`drops`).
+        g.spawn(["pipewire", "-c", aec], env={"PIPEWIRE_DEBUG": "1,mod.echo-cancel:4"})
+        if mode == "monitor":
+            g.wait_ports(["nova-aec-capture-check:input_MONO", "nova-aec-source-check:capture_MONO", "nova-aec-sink-check:input_MONO"], "the canceller")
+            g.link("check-speaker:monitor_MONO", "nova-aec-sink-check:input_MONO")
+            speech_into = "check-speaker:playback_MONO"
+        else:
+            g.wait_ports(["nova-aec-capture-check:input_MONO", "nova-aec-source-check:capture_MONO", "nova-aec-sink-check:playback_MONO", "nova-aec-playback-check:output_MONO"], "the canceller")
+            g.link("nova-aec-playback-check:output_MONO", "check-speaker:playback_MONO")
+            speech_into = "nova-aec-sink-check:playback_MONO"
+        g.link("check-mic:monitor_MONO", "nova-aec-capture-check:input_MONO")
+
+        rec_path = os.path.join(tmp, "%s.raw" % run)
+        rec = g.spawn(["pw-record", "-P", "{ node.name = check-rec node.autoconnect = false adapter.auto-port-config = { mode = dsp } }", "--rate", str(RATE), "--channels", "4", "--channel-map", "FL,FR,RL,RR", "--format", "s16", "--raw", rec_path])
+        g.wait_ports(["check-rec:input_FL", "check-rec:input_FR", "check-rec:input_RL", "check-rec:input_RR"], "the recorder")
+        g.link("check-mic:monitor_MONO", "check-rec:input_FL")
+        g.link("nova-aec-source-check:capture_MONO", "check-rec:input_FR")
+        frame = 4 * 2  # bytes of a sample of the four channels
+
+        def recorded():
+            return os.path.getsize(rec_path) // frame if os.path.exists(rec_path) else 0
+
+        progress = Recording(rec_path)
+        g.until(lambda: recorded() >= LEAD * RATE, "%.1f s of silence recorded" % LEAD, show=recorded, activity=progress)
+
+        players = []
+        for name, path in (("check-speech", files["speech"]), ("check-human", files["human"])):
+            players.append(g.spawn(["pw-play", "-P", "{ node.name = %s node.autoconnect = false adapter.auto-port-config = { mode = dsp } }" % name, path]))
+        g.ending.extend(players)
+        g.wait_ports(["check-speech:output_MONO", "check-human:output_MONO"], "the players")
+        g.link("check-speech:output_MONO", "check-rec:input_RR")
+        g.link("check-human:output_MONO", "check-rec:input_RL")
+        g.link("check-human:output_MONO", "check-mic:playback_MONO")
+        g.link("check-speech:output_MONO", speech_into)
+        g.until(lambda: all(p.poll() is not None for p in players), "the players to end", show=recorded, activity=progress)
+        end = recorded()
+        g.until(lambda: recorded() >= end + TAIL * RATE, "the tail of %.1f s recorded" % TAIL, show=recorded, activity=progress)
+        g.ending.append(rec)
+        rec.send_signal(signal.SIGINT)
+        g.until(lambda: rec.poll() is not None, "the recorder to end")
+        log.flush()
+        with open(log.name, errors="replace") as f:
+            text = f.read()
+        return read_raw(rec_path, 4), quanta(text), drops(text)
+    finally:
+        g.stop()
+        log.close()
+
+
+# ---------------------------------------------------------------- analysis
+
+
+FRAME = RATE // 50  # 20 ms
+
+
+def frames(x):
+    return [sum(v * v for v in x[i : i + FRAME]) for i in range(0, len(x) - FRAME + 1, FRAME)]
+
+
+def dilate(mask, n):
+    out = list(mask)
+    for i, m in enumerate(mask):
+        if m:
+            for j in range(max(0, i - n), min(len(mask), i + n + 1)):
+                out[j] = True
+    return out
+
+
+def db(a, b):
+    return 10 * math.log10(max(a, 1e-9) / max(b, 1e-9))
+
+
+def analyse(mode, ch):
+    mic, aec, human, speech_ref = ch
+    n = min(len(c) for c in ch)
+    em, ea, eh, es = frames(mic[:n]), frames(aec[:n]), frames(human[:n]), frames(speech_ref[:n])
+    top_h, top_m, top_s = max(eh) or 1, max(em) or 1, max(es) or 1
+    human_on = [e > 0.01 * top_h for e in eh]
+    human_near = dilate(human_on, 15)
+    # The echo comes 25 ms + the reverb after the speech: spread its activity.
+    speech_on = dilate([e > 0.01 * top_s for e in es], 6)
+    first = next((i for i, s in enumerate(speech_on) if s), 0)
+    settle = first + int(2.0 * 50)
+    echo_only = [i for i in range(len(em)) if speech_on[i] and not human_near[i] and em[i] > 1e-4 * top_m]
+    settled = [i for i in echo_only if i >= settle]
+    erle_all = db(sum(em[i] for i in echo_only), sum(ea[i] for i in echo_only))
+    erle = db(sum(em[i] for i in settled), sum(ea[i] for i in settled))
+    peak_mic = max((max(abs(v) for v in mic[i * FRAME : (i + 1) * FRAME]) for i in settled), default=0)
+    peak_aec = max((max(abs(v) for v in aec[i * FRAME : (i + 1) * FRAME]) for i in settled), default=0)
+
+    # The human: in frames with the human alone the microphone holds only
+    # them; that gives their level at the microphone from the reference
+    # (k), so during double-talk the echo and the human at the microphone
+    # are told apart by energy. What the canceller lets out there is the
+    # human plus what is left of the echo (estimated from the ERLE).
+    talk = [i for i in range(len(eh)) if human_on[i] and speech_on[i]]
+    speech_near = dilate(speech_on, 15)
+    alone = [i for i in range(len(eh)) if human_on[i] and not speech_near[i]]
+    print("\n%s mode: %.1f s recorded" % (mode, n / RATE))
+    print("  echo only (%d frames of 20 ms, %d after 2 s to settle):" % (len(echo_only), len(settled)))
+    print("    reduction (ERLE): %.1f dB settled, %.1f dB including the first 2 s" % (erle, erle_all))
+    print("    loudest sample: microphone %d, after cancelling %d (s16)" % (peak_mic, peak_aec))
+    result = {"erle": erle, "erle_all": erle_all, "peak_mic": peak_mic, "peak_aec": peak_aec}
+    if alone:
+        kept = db(sum(ea[i] for i in alone), sum(em[i] for i in alone))
+        print("  human alone (%d frames): %+.1f dB through the canceller" % (len(alone), kept))
+        result["alone_gain"] = kept
+        if talk:
+            k = sum(em[i] for i in alone) / max(sum(eh[i] for i in alone), 1e-9)
+            human_e = k * sum(eh[i] for i in talk)
+            echo_e = max(sum(em[i] for i in talk) - human_e, 1e-9)
+            out_e = sum(ea[i] for i in talk)
+            left = echo_e * 10 ** (-erle / 10)
+            kept = db(out_e, human_e)
+            ser_in, ser_out = db(human_e, echo_e), db(max(out_e - left, 1e-9), left)
+            print("  double-talk (%d frames): human %+.1f dB through the canceller; human/echo %.1f dB at the mic, about %.1f dB after" % (len(talk), kept, ser_in, ser_out))
+            result.update(talk_gain=kept, ser_in=ser_in, ser_out=ser_out)
+    return result
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--mode", choices=["sink", "monitor", "both"], default="both")
+    ap.add_argument("--room", choices=list(ROOMS) + ["both"], default="both")
+    ap.add_argument("--quantum", type=int, default=0, help="force this graph quantum (samples at 48 kHz), as a user setting or another app can")
+    ap.add_argument("--keep", help="keep signals, logs and recordings in this directory")
+    opts = ap.parse_args()
+    for tool in ("pipewire", "pw-cli", "pw-link", "pw-play", "pw-record"):
+        if not shutil.which(tool):
+            print("cannot measure: %s is not installed (pipewire-bin)" % tool)
+            return 2
+    # The daemon's socket path must fit sun_path (108 bytes): a short directory.
+    tmp = tempfile.mkdtemp(prefix="nova-aec.", dir="/tmp")
+    try:
+        print("signals…")
+        total = 18.0
+        files = {"speech": os.path.join(tmp, "speech.wav"), "human": os.path.join(tmp, "human.wav")}
+        # The assistant talks 0.3–14 s; the human over it 7–11.5 s and alone 15–17.5 s.
+        write_wav(files["speech"], speech(1, 120, [(0.3, 14.0)], total, 0.6))
+        write_wav(files["human"], speech(2, 210, [(7.0, 11.5), (15.0, 17.5)], total, 0.15))
+        modes = ["sink", "monitor"] if opts.mode == "both" else [opts.mode]
+        rooms = list(ROOMS) if opts.room == "both" else [opts.room]
+        results = {}
+        for room in rooms:
+            files["ir"] = os.path.join(tmp, "%s.wav" % room)
+            write_float_wav(files["ir"], room_ir(ROOMS[room]), 48000)
+            for mode in modes:
+                name = "%s, %s" % (mode, room)
+                print("running %s…" % name)
+                ch, took, dropped = scenario(tmp, "%s-%s" % (mode, room), mode, files, opts.quantum)
+                results[name] = analyse(name, ch)
+                results[name].update(quanta=took, drops=dropped)
+                print("  graph quantum %s; the canceller dropped samples %d times (missed cycles)" % (" → ".join(map(str, took)) or "as set", dropped))
+        print()
+        for name, r in results.items():
+            if not opts.quantum:
+                check(r["quanta"][-1:] in ([], [QUANTUM]), "%s: the graph keeps the quantum of %d while the canceller runs (%s)" % (name, QUANTUM, " → ".join(map(str, r["quanta"])) or "unchanged"))
+            check(r["erle"] >= TARGET_ERLE, "%s: echo reduced by %.1f dB (target %.0f)" % (name, r["erle"], TARGET_ERLE))
+            if "talk_gain" in r:
+                check(r["talk_gain"] > -10 and r["ser_out"] > r["ser_in"], "%s: the human voice survives double-talk (%+.1f dB, human/echo %.1f → %.1f dB)" % (name, r["talk_gain"], r["ser_in"], r["ser_out"]))
+            if "alone_gain" in r:
+                check(r["alone_gain"] > -6, "%s: the human alone passes (%+.1f dB)" % (name, r["alone_gain"]))
+    except Exception as err:  # noqa: BLE001 - report the reason, not a trace
+        print("cannot measure: %s" % err)
+        failures.append(str(err))
+    finally:
+        if opts.keep:
+            shutil.copytree(tmp, opts.keep, dirs_exist_ok=True)
+            print("kept in %s" % opts.keep)
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("\n%s" % ("FAILED: %d" % len(failures) if failures else "all good"))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

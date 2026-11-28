@@ -1,0 +1,24 @@
+[package]
+name = "nova-screenshot"
+description = "Screenshots as the compositor takes them, free of Wayland and the GPU: the picker's rectangles, the pixels scaled and written as PNG, where the files go and under what name"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# No Wayland, Smithay or event loop here: the compositor puts these on
+# `NovaState` (nova-comp/src/screen/shot/, ipc/shot.rs). The markup editor's
+# model is the other crate, nova-shot.
+[dependencies]
+nova-core.workspace = true
+nova-panic.workspace = true
+nova-paths.workspace = true
+jiff = { workspace = true }
+png = "0.17"
+tracing.workspace = true
+
+[dev-dependencies]
+# The picker's handles as the shell draws them, for the hit test's test.
+nova-shell-ui.workspace = true
+
+[lints]
+workspace = true

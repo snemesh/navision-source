@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that a path in Помощник's answer opens in Files against a headless
+NovaOS with `fake_agentd --links DIR` (session 14: a screen recording
+found, its path alone on a line with spaces in its folder's and its own
+name, `Записи экрана/Запись экрана 2026-10-31 в 13.24.30.mp4`, and its
+folder in code):
+
+- the path is one link, spaces and all: one link in the window's
+  accessibility tree covers the whole line of it (it is not cut at the
+  first space, nor at the `_` of its folder's name: #1467 — Markdown gives
+  a line in pieces around a `_`, and the path was looked for in each piece,
+  so one run in a few, by the temporary folder's random name, had the link
+  cut at `/tmp/bl`);
+- a click on it opens Files (`nova-files`) in the recording's folder with
+  the recording selected;
+- a click on the folder in code shows that folder in the same Files
+  (Помощник brought to the front first: Files opened over it).
+
+Frames of each step stay in OUT_DIR.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-files-app -p nova-mcp --bins --example fake_agentd
+    scripts/check-brain-links [OUT_DIR]
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1).
+"""
+
+import os
+import re
+import shutil
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, Checks, Desk, Mcp, need, own_session_bus, wait_for  # noqa: E402
+
+FILES = os.path.join(RELEASE, "nova-files")
+FOLDER = "Записи экрана"
+VIDEO = "Запись экрана 2026-10-31 в 13.24.30.mp4"
+
+c = Checks()
+
+
+def files_window(d):
+    return d.window(lambda w: w.get("app_id") == "nova-files")
+
+
+def files_tree(d, mcp):
+    w = files_window(d)
+    return mcp.call("ui_tree", window_id=w["id"]) if w else ""
+
+
+def main():
+    own_session_bus()
+    from brain_desk import Brain  # after the re-run inside its own bus
+    need(FILES, "nova-files")
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="brain-links-")
+    with Desk("blk%d" % os.getpid(), out, size=(1600, 1000)) as d:
+        # Short: the path in the answer fits a line of the window. Always with
+        # the `-_` that cut the link (#1467), not when the random name has it.
+        home = tempfile.mkdtemp(prefix="bl-_", dir="/tmp")
+        b = Brain(d, extra=["--links", home])
+        mcp = None
+        try:
+            if not b.open(["--session", "14"]):
+                c.check(False, "the Помощник window opens")
+                c.finish(out)
+            b.place(40, 50, 1400, 860)
+            folder_path = os.path.join(home, "Videos", FOLDER)
+            video_path = os.path.join(folder_path, VIDEO)
+
+            def links_of(ns):
+                return [n for n in ns if n.role.strip() == "link"]
+            # The answer is whole once its last line is in the tree: the folder in code.
+            nodes, ok = b.wait_nodes(lambda ns: any(n.name == folder_path for n in links_of(ns)))
+            c.check(ok, "the answer's paths are links")
+            links = links_of(nodes)
+            d.shot("1-answer", "--window", b.window()["id"], "--frame")
+            print("the path with spaces")
+            # Links are named by their text: the whole path is one link.
+            video = next((n for n in links if n.name == video_path), None)
+            c.check(video is not None, "the recording's path is one link, spaces and all: %r" % (links,))
+            if video is None:
+                c.finish(out)
+            d.click(*video.centre)
+            w = d.wait_window(lambda w: w.get("app_id") == "nova-files")
+            c.check(w is not None, "a click on it opens Files")
+            if w is None:
+                c.finish(out)
+            mcp = Mcp(d, os.path.join(RELEASE, "nova-mcp"))
+            row = re.compile(r'list item "%s" \[[^\]]*selected' % re.escape(VIDEO))
+            tree = wait_for(lambda: (lambda t: t if row.search(t or "") else None)(files_tree(d, mcp))) or files_tree(d, mcp)
+            with open(os.path.join(out, "files-tree-1.txt"), "w") as f:
+                f.write(tree or "")
+            c.check(row.search(tree or "") is not None, "Files shows the recording selected in its folder")
+            c.check(FOLDER in (files_window(d) or {}).get("title", "") or FOLDER in (tree or ""), "Files is in «%s»" % FOLDER)
+            d.shot("2-files-video", "--window", files_window(d)["id"], "--frame")
+
+            print("the folder in code")
+            # Помощник in front again: Files opened over it.
+            d.ctl("focus", b.window()["id"])
+            d.settle()
+            folder = next((n for n in b.nodes() if n.role.strip() == "link" and n.name == folder_path), None)
+            c.check(folder is not None, "the folder in code is a link")
+            if folder is not None:
+                d.click(*folder.centre)
+                d.settle()
+                tree = files_tree(d, mcp)
+                with open(os.path.join(out, "files-tree-2.txt"), "w") as f:
+                    f.write(tree or "")
+                c.check(len([x for x in d.windows() if x.get("app_id") == "nova-files"]) == 1, "the same Files window")
+                c.check(re.search(r'list item "%s"' % re.escape(VIDEO), tree or "") is not None, "it shows the folder with the recording in it")
+                d.shot("3-files-folder", "--window", files_window(d)["id"], "--frame")
+        finally:
+            if mcp:
+                mcp.close()
+            b.close()
+            shutil.rmtree(home, ignore_errors=True)
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

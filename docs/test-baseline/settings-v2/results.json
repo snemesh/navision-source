@@ -1,0 +1,132 @@
+{
+ "commit": "4efb5b7a",
+ "date": "2026-11-15 06:36",
+ "load": 2.6142578125,
+ "checks": {
+  "check-settings-app": {
+   "status": "pass",
+   "secs": 6.1,
+   "why": "",
+   "first_failure": null,
+   "load": 2.6455078125,
+   "metrics": {}
+  },
+  "check-settings-socket": {
+   "status": "pass",
+   "secs": 6.3,
+   "why": "",
+   "first_failure": null,
+   "load": 2.921875,
+   "metrics": {}
+  },
+  "check-settings-blink": {
+   "status": "pass",
+   "secs": 3.5,
+   "why": "",
+   "first_failure": null,
+   "load": 2.921875,
+   "metrics": {}
+  },
+  "check-accounts": {
+   "status": "pass",
+   "secs": 8.7,
+   "why": "",
+   "first_failure": null,
+   "load": 2.69921875,
+   "metrics": {}
+  },
+  "check-accounts-brain": {
+   "status": "pass",
+   "secs": 0.7,
+   "why": "",
+   "first_failure": null,
+   "load": 2.69921875,
+   "metrics": {}
+  },
+  "check-bluetooth": {
+   "status": "pass",
+   "secs": 3.5,
+   "why": "",
+   "first_failure": null,
+   "load": 2.64306640625,
+   "metrics": {}
+  },
+  "check-sound-programs": {
+   "status": "pass",
+   "secs": 12.9,
+   "why": "",
+   "first_failure": null,
+   "load": 2.70361328125,
+   "metrics": {}
+  },
+  "check-voice-settings": {
+   "status": "pass",
+   "secs": 119.9,
+   "why": "",
+   "first_failure": null,
+   "load": 1.677734375,
+   "metrics": {}
+  },
+  "check-key-repeat": {
+   "status": "pass",
+   "secs": 45.3,
+   "why": "",
+   "first_failure": null,
+   "load": 1.30615234375,
+   "metrics": {}
+  },
+  "check-key-access": {
+   "status": "missing",
+   "secs": 0,
+   "why": "scripts/check-key-access is not in this checkout"
+  },
+  "check-wifi": {
+   "status": "pass",
+   "secs": 13.7,
+   "why": "",
+   "first_failure": null,
+   "load": 1.18505859375,
+   "metrics": {}
+  },
+  "check-outputs": {
+   "status": "pass",
+   "secs": 17.0,
+   "why": "",
+   "first_failure": null,
+   "load": 1.7607421875,
+   "metrics": {}
+  },
+  "check-tiling-layouts": {
+   "status": "pass",
+   "secs": 67.4,
+   "why": "",
+   "first_failure": null,
+   "load": 1.34521484375,
+   "metrics": {}
+  },
+  "check-settings-nav": {
+   "status": "skip",
+   "secs": 0.2,
+   "why": "SKIP: the v2 sidebar is not merged yet (no sections focus and power: thread «Каркас»)",
+   "first_failure": null,
+   "load": 1.34521484375,
+   "metrics": {}
+  },
+  "check-settings-inventory": {
+   "status": "pass",
+   "secs": 224.2,
+   "why": "",
+   "first_failure": null,
+   "load": 18.13330078125,
+   "metrics": {}
+  },
+  "check-settings-inventory:dark": {
+   "status": "pass",
+   "secs": 229.0,
+   "why": "",
+   "first_failure": null,
+   "load": 49.408203125,
+   "metrics": {}
+  }
+ }
+}

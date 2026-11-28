@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""What CI's jobs leave to read (logs, frames, the reports of check-*), kept on
+the build server's disk instead of GitHub's artifact storage (docs/CI-VM.md,
+«Artifacts»). The storage is paid and capped; on 2026-11-12 its quota was
+full, and the upload of Headless's logs turned the train's batches red.
+
+The runners live in the CI VM, which sees one folder of the host:
+/srv/pool/ci-artifacts (the host's) is /srv/ci-artifacts in the VM. A job
+writes there as root (the folder is root's; the runner user has sudo in the
+VM), one folder per run and job:
+
+    /srv/pool/ci-artifacts/<run id>/<job>[.try<N>]/<name>/…
+    /srv/pool/ci-artifacts/<run id>/run.json      the run: workflow, commit, PR, link
+
+In a job:
+
+    scripts/ci-artifacts put [--job JOB] [--exclude GLOB]… NAME PATH…
+
+keeps PATH (one: its contents; several: each by its name) as NAME, says
+where in the job's summary with the checks that failed (results.json of
+scripts/check-ci), and sets the step's output kept=true. Where there is no
+such folder (GitHub's machine, the Mac) it keeps nothing and sets kept=false:
+the workflow then uploads to GitHub as before. It also clears what is past
+KEEP_DAYS or over KEEP_GB, oldest first.
+
+For people and agents on the build server:
+
+    scripts/ci-artifacts RUN_ID      where the run's files are, by job, with what failed
+    scripts/ci-artifacts list [N]    the last N runs kept (default 20)
+
+RUN_ID is the number in the run's link (…/actions/runs/RUN_ID).
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+# The host's folder, and the same seen from the CI VM.
+ROOTS = ("/srv/pool/ci-artifacts", "/srv/ci-artifacts")
+# Two weeks: a red check is looked at within days, and a flaky one is
+# compared with the runs of the week before. Logs, frames and reports of
+# every run, on the NVMe disk of the VM (1.8 TB): a full nightly run with
+# its frames is ~1.5 GB, a pull request's quick set much less.
+KEEP_DAYS = 14
+KEEP_GB = 150
+SIZE_FILE = ".size-kb"
+
+
+def root():
+    for r in [os.environ.get("NOVA_CI_ARTIFACTS")] + list(ROOTS):
+        if r and os.path.isdir(r):
+            return r
+    return None
+
+
+def sudo(*argv, stdin=None):
+    """As root: the folder is root's, so that the host sees root's files, not
+    those of whatever host user has the runner's uid."""
+    pre = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    return subprocess.run(pre + list(argv), stdin=stdin, check=True)
+
+
+def sudo_write(path, text):
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write(text)
+    try:
+        sudo("install", "-m", "644", f.name, path)
+    finally:
+        os.unlink(f.name)
+
+
+def output(key, value):
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a") as f:
+            f.write("%s=%s\n" % (key, value))
+
+
+def summary(text):
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a") as f:
+            f.write(text)
+    sys.stdout.write(text)
+
+
+def copy(src, dst, excludes):
+    """SRC (a folder's contents, or a file) into the folder DST, without what EXCLUDES match."""
+    sudo("mkdir", "-p", dst)
+    if os.path.isdir(src):
+        cwd, what = src, ["."]
+    else:
+        cwd, what = os.path.dirname(src) or ".", [os.path.basename(src)]
+    # As root on both ends: the scenarios' container leaves files of root's.
+    pre = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    pack = subprocess.Popen(pre + ["tar", "-C", cwd, *["--exclude=" + e for e in excludes], "-cf", "-", *what],
+                            stdout=subprocess.PIPE)
+    sudo("tar", "-C", dst, "--no-same-owner", "-xf", "-", stdin=pack.stdout)
+    pack.stdout.close()
+    if pack.wait() != 0:
+        raise SystemExit("ci-artifacts: tar of %s failed" % src)
+
+
+def size_kb(path):
+    out = subprocess.run(["du", "-sk", path], capture_output=True, text=True).stdout.split()
+    return int(out[0]) if out else 0
+
+
+def failed_checks(folder):
+    """Lines for the checks of scripts/check-ci that did not pass, from results.json under FOLDER."""
+    lines = []
+    for here, _, files in os.walk(folder):
+        if "results.json" not in files:
+            continue
+        try:
+            with open(os.path.join(here, "results.json")) as f:
+                doc = json.load(f)
+        except (OSError, ValueError):
+            continue
+        # A check may keep a results.json of its own (a list) among its files: only check-ci's is read.
+        checks = doc.get("checks") if isinstance(doc, dict) else None
+        if not isinstance(checks, dict):
+            continue
+        for name, c in sorted(checks.items()):
+            if c.get("status") not in ("pass", "flaky", "skip"):
+                why = (c.get("why") or "").strip().splitlines()
+                lines.append("- `%s`: %s%s" % (name, c.get("status"), " — " + why[0][:200] if why else ""))
+    return lines
+
+
+def tidy(base):
+    """Runs past KEEP_DAYS go, then the oldest until the rest fit in KEEP_GB."""
+    runs = []
+    for name in os.listdir(base):
+        p = os.path.join(base, name)
+        if not name.isdigit() or not os.path.isdir(p):
+            continue
+        kb = 0
+        for job in os.listdir(p):
+            try:
+                with open(os.path.join(p, job, SIZE_FILE)) as f:
+                    kb += int(f.read().strip() or 0)
+            except (OSError, ValueError):
+                pass
+        runs.append((os.path.getmtime(p), p, kb))
+    runs.sort()
+    now, total = time.time(), sum(kb for _, _, kb in runs)
+    for mtime, p, kb in runs:
+        if now - mtime < KEEP_DAYS * 86400 and total <= KEEP_GB * 1024 * 1024:
+            break
+        sudo("rm", "-rf", p)
+        total -= kb
+        print("ci-artifacts: removed %s (%d MB)" % (p, kb // 1024))
+
+
+def put(args):
+    job, excludes = os.environ.get("GITHUB_JOB", "job"), []
+    while args and args[0].startswith("--"):
+        flag = args.pop(0)
+        if flag == "--job":
+            job = args.pop(0)
+        elif flag == "--exclude":
+            excludes.append(args.pop(0))
+        else:
+            raise SystemExit("ci-artifacts: unknown %s" % flag)
+    if len(args) < 2:
+        raise SystemExit(__doc__)
+    name, paths = args[0], [p for p in args[1:] if os.path.exists(p)]
+    base = root()
+    if base is None:
+        print("ci-artifacts: no store on this machine (%s); the workflow uploads to GitHub" % ROOTS[1])
+        output("kept", "false")
+        return
+    run = os.environ.get("GITHUB_RUN_ID", "local")
+    attempt = int(os.environ.get("GITHUB_RUN_ATTEMPT", "1"))
+    job_dir = os.path.join(base, run, job + (".try%d" % attempt if attempt > 1 else ""))
+    dst = os.path.join(job_dir, name)
+    for p in paths:
+        copy(p, dst if len(paths) == 1 else os.path.join(dst, os.path.basename(p.rstrip("/"))), excludes)
+    meta = {"repo": os.environ.get("GITHUB_REPOSITORY"), "workflow": os.environ.get("GITHUB_WORKFLOW"),
+            "run": run, "sha": os.environ.get("GITHUB_SHA"), "ref": os.environ.get("GITHUB_REF"),
+            "event": os.environ.get("GITHUB_EVENT_NAME"), "head": os.environ.get("GITHUB_HEAD_REF"),
+            "url": "%s/%s/actions/runs/%s" % (os.environ.get("GITHUB_SERVER_URL", "https://github.com"),
+                                              os.environ.get("GITHUB_REPOSITORY"), run),
+            "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+    sudo_write(os.path.join(base, run, "run.json"), json.dumps(meta, ensure_ascii=False) + "\n")
+    kb = size_kb(job_dir)
+    sudo_write(os.path.join(job_dir, SIZE_FILE), "%d\n" % kb)
+    output("kept", "true")
+    output("path", dst)
+    host = dst.replace(ROOTS[1], ROOTS[0], 1) if dst.startswith(ROOTS[1]) else dst
+    bad = failed_checks(dst)
+    text = ["", "### Файлы job на сервере сборки", "",
+            "`%s` (%d MB) — `scripts/ci-artifacts %s`" % (host, kb // 1024, run), ""]
+    if bad:
+        text += ["Не прошли:", *bad, ""]
+    summary("\n".join(text) + "\n")
+    tidy(base)
+
+
+def runs_of(base, n):
+    found = [d for d in os.listdir(base) if d.isdigit() and os.path.isdir(os.path.join(base, d))]
+    found.sort(key=lambda d: os.path.getmtime(os.path.join(base, d)), reverse=True)
+    return found[:n]
+
+
+def meta_of(path):
+    try:
+        with open(os.path.join(path, "run.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def show(run):
+    base = root()
+    if base is None:
+        raise SystemExit("ci-artifacts: no %s here: run it on the build server" % ROOTS[0])
+    p = os.path.join(base, run)
+    if not os.path.isdir(p):
+        raise SystemExit("ci-artifacts: run %s is not kept (older than %d days, or its jobs kept nothing)" % (run, KEEP_DAYS))
+    m = meta_of(p)
+    print("%s — %s %s %s %s" % (p, m.get("workflow", "?"), m.get("event", ""), m.get("head") or m.get("ref") or "",
+                                (m.get("sha") or "")[:8]))
+    if m.get("url"):
+        print(m["url"])
+    for job in sorted(os.listdir(p)):
+        jp = os.path.join(p, job)
+        if not os.path.isdir(jp):
+            continue
+        print("\n%s  (%d MB)" % (jp, size_kb(jp) // 1024))
+        for name in sorted(os.listdir(jp)):
+            if name == SIZE_FILE:
+                continue
+            np_ = os.path.join(jp, name)
+            reports = [os.path.join(h, f) for h, _, fs in os.walk(np_) for f in fs if f == "report.md"]
+            print("  %s%s" % (name, "".join("\n    отчёт: %s" % r for r in reports)))
+        for line in failed_checks(jp):
+            print("  " + line)
+
+
+def listing(n):
+    base = root()
+    if base is None:
+        raise SystemExit("ci-artifacts: no %s here: run it on the build server" % ROOTS[0])
+    for run in runs_of(base, n):
+        p = os.path.join(base, run)
+        m = meta_of(p)
+        print("%s  %s  %-10s %-12s %s %s" % (run, time.strftime("%m-%d %H:%M", time.localtime(os.path.getmtime(p))),
+                                           m.get("workflow", "?"), m.get("event", ""), m.get("head") or m.get("ref") or "",
+                                           (m.get("sha") or "")[:8]))
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__)
+    elif a[0] == "put":
+        put(a[1:])
+    elif a[0] == "list":
+        listing(int(a[1]) if len(a) > 1 else 20)
+    elif a[0].isdigit():
+        show(a[0])
+    else:
+        raise SystemExit("ci-artifacts: RUN_ID, list or put (see --help)")
+
+
+if __name__ == "__main__":
+    main()

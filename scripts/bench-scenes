@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Measure NovaOS on typical scenes, headless, as numbers to compare before
+and after a change (`docs/TEST-PLAN.md`, «Производительность и простой»;
+`scripts/check-rework` compares them with `docs/test-baseline/`).
+
+Three kinds of numbers:
+
+* **bench** — `nova-comp --bench N` on a scene once its windows have drawn:
+  N frames each of a full redraw, nothing changed, a wallpaper drift step,
+  and glass made again (`backend/headless/bench.rs`). Medians and p95 of
+  building the scene, of render+GPU wall time and of the GPU's own time
+  (timer queries: true even while a game or a build shares the GPU).
+* **live** — the same scene left running with `NOVA_PROFILE=1`: the second
+  5 s period's `frame stats` (frames, empty frames, commits, wakeups, timer
+  wakeups, ambient ticks, build/render times, main thread CPU), the
+  compositor's VmRSS and its CPU ticks over that period from /proc. Idle
+  scenes are the "what wakes this code when nobody does anything" proof.
+* **apps** — a NovaOS app (Файлы, Редактор) from spawn to its first frame
+  (the first `wl_surface.commit` after a buffer is attached, read live from
+  `WAYLAND_DEBUG`), and its VmRSS once it has drawn.
+
+    cargo build --release --workspace --bins --examples
+    scripts/bench-scenes [--runs R] [--frames N] [--only SCENE,...] [--size WxH] [--scale S] OUT.json
+
+`--size` and `--scale` set the virtual monitor (logical size, as nova-comp's
+`--size`): 1920x1080 at 2 by default, the user's 4K monitor at 2×; the
+smoothness plan also measures 2560x1440 at 1 and at 1.5 (`docs/TEST-PLAN.md`,
+«Плавность»). The scene `two-monitors` keeps its own `--outputs`.
+
+Each bench is run R times (3) and the medians of the runs are kept: the
+build server is shared with many compiling sessions. The load average and
+the GPU's busy percent at the start are written with the numbers; compare
+GPU times when the wall times look off. Needs a GPU render node and foot.
+"""
+
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import COMP, CTL, RELEASE, ROOT, has_gpu, need, wait_for  # noqa: E402
+
+FILES = os.path.join(RELEASE, "nova-files")
+EDITOR = os.path.join(RELEASE, "nova-editor")
+# A logical 1920x1080 at scale 2: the user's 4K monitor (`--size` is logical).
+# Changed by --size and --scale.
+SIZE, SCALE = "1920x1080", "2"
+# Windows draw their first frame well within this on a quiet machine
+# (~60 ms for a NovaOS app, ~150 ms for foot); under a load of ~90 a start
+# took seconds. The bench starts at this moment after nova-comp.
+SETTLE = 8
+# The second NOVA_PROFILE period (5-10 s) is the settled one; the run ends
+# right after it.
+LIVE_SECS = 11.5
+# Parsed field by field: the comp rework adds passes and fields (a
+# "content" bench pass and frame kind); unknown ones are kept, missing ones
+# are just absent, so before and after compare on what both have.
+BENCH = re.compile(r"BENCH (\w+): build ([\d.]+) ms \(p95 ([\d.]+)\)(?:, render\+gpu ([\d.]+) ms \(p95 ([\d.]+)\))?(?:, gpu ([\d.]+) ms \(p95 ([\d.]+)\))?")
+# A period's line ("frame stats 5.0s: ..."), not the one at start that
+# names the period ("logging frame stats every=5s"), which would make the
+# first, unsettled period look like the second.
+STATS_LINE = re.compile(r"frame stats ([\d.]+s:.*)$", re.M)
+FIELDS = [
+    (re.compile(r"^([\d.]+)s:"), ["secs"]),
+    (re.compile(r"main thread ([\d.]+)% cpu"), ["cpu_percent"]),
+    (re.compile(r"frames (\d+) \("), ["frames"]),
+    (re.compile(r"commits (\d+) \(([\d.]+) ms\)"), ["commits", "commit_ms"]),
+    (re.compile(r"wakeups (\d+) \(timer (\d+)\)"), ["wakeups", "timer"]),
+    (re.compile(r"ambient ticks (\d+)"), ["ambient_ticks"]),
+    (re.compile(r"build avg ([\d.]+) max ([\d.]+) ms"), ["build_avg_ms", "build_max_ms"]),
+    (re.compile(r"render avg ([\d.]+) max ([\d.]+) ms"), ["render_avg_ms", "render_max_ms"]),
+    (re.compile(r"content ([\d.]+) (?:max [\d.]+ )?ms"), ["content_avg_ms"]),
+    (re.compile(r"content [\d.]+ max ([\d.]+) ms"), ["content_max_ms"]),
+]
+KINDS = re.compile(r"frames \d+ \(([^)]*)\)")
+
+
+def parse_stats(line):
+    got = {}
+    for pat, keys in FIELDS:
+        m = pat.search(line)
+        if m:
+            got.update(zip(keys, map(float, m.groups())))
+    m = KINDS.search(line)
+    if m:
+        for part in m.group(1).split(","):
+            k, _, v = part.strip().partition(" ")
+            if v.isdigit():
+                got["frames_" + k] = float(v)
+    return got
+
+
+TICK = os.sysconf("SC_CLK_TCK")
+
+STREAM = "while :; do seq 1 400; done"
+SEQ = "seq 1 200000; exec sleep 1d"
+
+
+def folder():
+    """A folder of ~2000 entries for Files: this checkout's crates."""
+    return os.path.join(ROOT, "crates")
+
+
+# name: (nova-comp args, settings, clients: list of argv, after-start ctl
+# calls: an action on the first window, or an argv in which "@N" is the
+# N-th window)
+SCENES = {
+    "empty": ([], {"dust": False}, [], []),
+    # Nothing moves: no star dust, no wave drift. The true idle: the loop
+    # should wake for nothing but the clock's minute.
+    "still": ([], {"dust": False, "motion": False}, [], []),
+    "still-terminal": ([], {"dust": False, "motion": False}, [["foot", "sh", "-c", SEQ]], []),
+    "empty-dust": ([], {"dust": True, "motion": True}, [], []),
+    "terminal": ([], {"dust": False}, [["foot", "sh", "-c", SEQ]], []),
+    "terminal-stream": ([], {"dust": False}, [["foot", "sh", "-c", STREAM]], []),
+    "two-terminals-glass": ([], {"dust": False}, [["foot", "sh", "-c", SEQ], ["foot", "sh", "-c", SEQ]], []),
+    "files": (["--files", "@FOLDER"], {"dust": False}, [], []),
+    "settings": (["--settings", "0"], {"dust": False}, [], []),
+    "settings-closed-terminal": ([], {"dust": False}, [["foot", "sh", "-c", SEQ]], []),
+    "two-monitors": (["--outputs", "1920x1080@2,1280x1024"], {"dust": False}, [["foot", "sh", "-c", SEQ]], []),
+    "fullscreen-covered": ([], {"dust": True, "motion": True}, [["foot", "sh", "-c", "exec sleep 1d"]], ["fullscreen"]),
+    # A frosted terminal over the whole screen on each of two desktops:
+    # what the "slide" pass moves is a screen of glass on either side.
+    "two-desks-maximized": ([], {"dust": False}, [["foot", "sh", "-c", SEQ], ["foot", "sh", "-c", SEQ]],
+                            [["maximize", "@0"], ["maximize", "@1"], ["move", "@1", "--workspace", "2"], ["workspace", "1"]]),
+}
+# Scenes measured live (idle and streaming): bench numbers alone do not
+# show wakeups or client commits.
+LIVE = ["still", "still-terminal", "empty", "empty-dust", "terminal", "terminal-stream", "settings", "two-monitors", "fullscreen-covered"]
+
+
+class Run:
+    def __init__(self, scene, out, extra):
+        args, settings, clients, ctl_after = SCENES[scene]
+        self.runtime = tempfile.mkdtemp(prefix="nb.", dir="/tmp")
+        os.chmod(self.runtime, 0o700)
+        self.home = tempfile.mkdtemp(prefix="bench-%s-" % scene)
+        os.makedirs(os.path.join(self.home, "config", "nova"))
+        os.makedirs(os.path.join(self.home, "state"))
+        with open(os.path.join(self.home, "config", "nova", "settings.json"), "w") as f:
+            json.dump(dict(settings, theme="light"), f)
+        self.socket = "wayland-bench"
+        env = dict(os.environ)
+        for var in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(var, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, NOVA_PROFILE="1", XDG_RUNTIME_DIR=self.runtime,
+                   XDG_CONFIG_HOME=os.path.join(self.home, "config"), XDG_STATE_HOME=os.path.join(self.home, "state"))
+        args = [folder() if a == "@FOLDER" else a for a in args]
+        if "--outputs" not in args:
+            args = ["--size", SIZE, "--scale", SCALE, *args]
+        self.log_path = os.path.join(out, "%s-%s.log" % (scene, extra[0].strip("-") if extra else "x"))
+        self.log = open(self.log_path, "w")
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", *args, *extra], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        self.clients = []
+        sock = os.path.join(self.runtime, self.socket)
+        if not wait_for(lambda: os.path.exists(sock), alive=lambda: self.comp.poll() is None):
+            raise SystemExit("%s: nova-comp did not start, see %s" % (scene, self.log_path))
+        for argv in clients:
+            self.clients.append(subprocess.Popen(argv, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        for what in ctl_after:
+            argv = what if isinstance(what, list) else [what, "@0"]
+            want = 1 + max([int(a[1:]) for a in argv if a.startswith("@")] or [-1])
+            ws = want and wait_for(lambda: (lambda own: own if len(own) >= want else None)([w for w in self.windows() if not w.get("shell")]),
+                                   alive=lambda: self.comp.poll() is None)
+            if ws or not want:
+                ids = sorted(w["id"] for w in ws or [])
+                subprocess.run([CTL, *[str(ids[int(a[1:])]) if a.startswith("@") else a for a in argv]], env=self.env, capture_output=True)
+
+    def windows(self):
+        try:
+            return json.loads(subprocess.run([CTL, "windows", "--json"], env=self.env, capture_output=True, text=True).stdout)
+        except json.JSONDecodeError:
+            return []
+
+    def wait(self):
+        """Until nova-comp ends its run (it exits after --bench or the
+        screenshot); bounded by its own --after, so no limit here."""
+        self.comp.wait()
+        self.close()
+
+    def close(self):
+        for c in self.clients:
+            if c.poll() is None:
+                c.kill()
+            c.wait()
+        if self.comp.poll() is None:
+            self.comp.kill()
+            self.comp.wait()
+        self.log.close()
+        shutil.rmtree(self.runtime, True)
+        shutil.rmtree(self.home, True)
+
+
+def proc_stat(pid):
+    """(utime+stime ticks, VmRSS kB) of a live process, or None."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        with open("/proc/%d/status" % pid) as f:
+            rss = next(int(l.split()[1]) for l in f if l.startswith("VmRSS:"))
+        return int(fields[11]) + int(fields[12]), rss
+    except (OSError, StopIteration, IndexError, ValueError):
+        return None
+
+
+def bench(scene, out, frames):
+    run = Run(scene, out, ["--after", str(SETTLE), "--bench", str(frames)])
+    run.wait()
+    got = {}
+    with open(run.log_path) as f:
+        for m in BENCH.finditer(f.read()):
+            vals = [float(v) if v else None for v in m.groups()[1:]]
+            got[m.group(1)] = dict(zip(["build_ms", "build_p95", "render_ms", "render_p95", "gpu_ms", "gpu_p95"], vals))
+    return got
+
+
+def live(scene, out):
+    shot = os.path.join(out, scene + ".png")
+    run = Run(scene, out, ["--after", str(LIVE_SECS), "--screenshot", shot])
+    pid = run.comp.pid
+    marks = {}
+
+    def sample(key):
+        marks[key] = proc_stat(pid)
+    t5 = threading.Timer(5.0, sample, ("a",))
+    t10 = threading.Timer(10.0, sample, ("b",))
+    t5.start()
+    t10.start()
+    run.wait()
+    t5.cancel()
+    t10.cancel()
+    stats = None
+    with open(run.log_path) as f:
+        found = STATS_LINE.findall(f.read())
+    if len(found) >= 2:
+        stats = parse_stats(found[1])
+    elif found:
+        stats = dict(parse_stats(found[0]), note="only the first period")
+    a, b = marks.get("a"), marks.get("b")
+    res = {"stats": stats}
+    if a and b:
+        res["cpu_ticks_5s"] = b[0] - a[0]
+        res["rss_kb"] = b[1]
+    return res
+
+
+def first_frame(argv, env, limit=30):
+    """(ms from spawn to the first committed buffer, VmRSS kB, ok)."""
+    start = time.monotonic()
+    p = subprocess.Popen(argv, env=dict(env, WAYLAND_DEBUG="1"), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+    state = {"attached": False, "at": None}
+
+    def read():
+        for line in p.stderr:
+            if state["at"] is None:
+                if ".attach(wl_buffer" in line and "-> wl_surface" in line:
+                    state["attached"] = True
+                elif state["attached"] and "-> wl_surface" in line and ".commit()" in line:
+                    state["at"] = time.monotonic()
+        # Drain to the end so the app never blocks on a full pipe.
+    t = threading.Thread(target=read, daemon=True)
+    t.start()
+    # Limit: an app that has not drawn in 30 s on this machine is broken
+    # (cold start is ~60 ms); stops early if the app exits.
+    wait_for(lambda: state["at"], limit, alive=lambda: p.poll() is None)
+    ms = (state["at"] - start) * 1000 if state["at"] else None
+    time.sleep(1.0)  # let it finish its first layout pass before reading RSS
+    st = proc_stat(p.pid)
+    p.kill()
+    p.wait()
+    return ms, (st[1] if st else None)
+
+
+def apps(out, runs):
+    """First frame and RSS of Files and the Editor on a desktop of their own."""
+    res = {}
+    run = Run("empty", out, [])  # no --after: lives until closed
+    try:
+        note = os.path.join(run.home, "note.md")
+        with open(note, "w") as f:
+            f.write("# NovaOS\n\n" + "строка текста для редактора\n" * 2000)
+        for name, argv in (("files", [FILES, folder()]), ("editor", [EDITOR, note])):
+            if not os.path.exists(argv[0]):
+                continue
+            ms, rss = [], []
+            for _ in range(runs):
+                m, r = first_frame(argv, run.env)
+                if m is not None:
+                    ms.append(m)
+                if r:
+                    rss.append(r)
+            res[name] = {"first_frame_ms": statistics.median(ms) if ms else None, "rss_kb": statistics.median(rss) if rss else None, "samples": len(ms)}
+    finally:
+        run.close()
+    return res
+
+
+def median_dicts(runs):
+    """Per-key medians of a list of {pass: {metric: value}}."""
+    merged = {}
+    for r in runs:
+        for k, metrics in r.items():
+            for m, v in metrics.items():
+                if v is not None:
+                    merged.setdefault(k, {}).setdefault(m, []).append(v)
+    return {k: {m: round(statistics.median(v), 3) for m, v in ms.items()} for k, ms in merged.items()}
+
+
+def meta():
+    def read(path):
+        try:
+            with open(path) as f:
+                return f.read().strip()
+        except OSError:
+            return None
+    busy = None
+    for card in sorted(os.listdir("/sys/class/drm")):
+        busy = busy or read("/sys/class/drm/%s/device/gpu_busy_percent" % card)
+    git = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+    return {"date": time.strftime("%Y-%m-%d %H:%M"), "commit": git, "load": os.getloadavg(), "gpu_busy_percent": busy, "size": SIZE, "scale": SCALE, "cpus": os.cpu_count()}
+
+
+def main():
+    global SIZE, SCALE
+    args = sys.argv[1:]
+    runs, frames, only = 3, 120, None
+    while args and args[0].startswith("--"):
+        flag = args.pop(0)
+        if flag == "--runs":
+            runs = int(args.pop(0))
+        elif flag == "--frames":
+            frames = int(args.pop(0))
+        elif flag == "--only":
+            only = set(args.pop(0).split(","))
+        elif flag == "--size":
+            SIZE = args.pop(0)
+        elif flag == "--scale":
+            SCALE = args.pop(0)
+        else:
+            raise SystemExit("unknown option %s\n%s" % (flag, __doc__))
+    if len(args) != 1:
+        raise SystemExit(__doc__)
+    if not has_gpu():
+        print("SKIP: no GPU render node")
+        sys.exit(77)
+    need(COMP, "nova-comp")
+    need(CTL, "nova-ctl")
+    dest = os.path.abspath(args[0])
+    out = tempfile.mkdtemp(prefix="bench-scenes-")
+    result = {"meta": meta(), "bench": {}, "live": {}, "apps": {}}
+    for scene in SCENES:
+        if only and scene not in only:
+            continue
+        print("bench %s" % scene, flush=True)
+        result["bench"][scene] = median_dicts([bench(scene, out, frames) for _ in range(runs)])
+        if scene in LIVE:
+            print("live %s" % scene, flush=True)
+            result["live"][scene] = live(scene, out)
+    if not only or "apps" in only:
+        print("apps", flush=True)
+        result["apps"] = apps(out, runs)
+    result["meta"]["load_end"] = os.getloadavg()
+    with open(dest, "w") as f:
+        json.dump(result, f, indent=1, ensure_ascii=False)
+    for scene, passes in result["bench"].items():
+        for p, m in passes.items():
+            print("METRIC bench_%s_%s_gpu_ms=%s ms" % (scene, p, m.get("gpu_ms")))
+    for scene, r in result["live"].items():
+        s = r.get("stats") or {}
+        print("METRIC live_%s_wakeups=%s per5s" % (scene, s.get("wakeups")))
+    print("logs and frames in %s; numbers in %s" % (out, dest))
+
+
+if __name__ == "__main__":
+    main()

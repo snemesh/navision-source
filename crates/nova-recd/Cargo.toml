@@ -1,0 +1,26 @@
+[package]
+name = "nova-recd"
+description = "The video of a NovaOS screen recording, encoded on the GPU (VAAPI) from the compositor's buffers, in a process apart from it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nova-recd"
+path = "src/main.rs"
+
+[dependencies]
+nova-child = { path = "../nova-child" }
+nova-log.workspace = true
+nova-panic.workspace = true
+nova-record = { path = "../nova-record" }
+# FFmpeg's libraries of the system (libavcodec-dev, libavformat-dev,
+# libavfilter-dev, libavutil-dev; bindings made with libclang): VAAPI
+# encoders, the filters that scale on the GPU, the MP4 muxer.
+ffmpeg-sys-next = { version = "9.0.1", default-features = false, features = ["avcodec", "avformat", "avfilter"] }
+libc = "0.2"
+serde_json.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

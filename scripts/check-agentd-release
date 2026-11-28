@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that a dispatcher hears when nova-agentd went over to a new release
+(`crates/nova-agentd/src/hub/release.rs`, `docs/system-brain/dispatcher.md`,
+«Новая версия службы»). On 2026-11-17 a dispatcher declined rounds waiting
+for that news, which nothing sent; it learned from the person hours later.
+
+A nova-agentd of this checkout on a socket and state of its own (never the
+user's), copied into two fake installed releases (`<base>/releases/<sha>/
+target/release/nova-agentd` beside its `RELEASE`, as `scripts/promote` puts
+them), and two projects whose dispatchers and tasks run on
+`scripts/fake-acp-agent`:
+
+- «NovaOS»: its folder promotes itself (`scripts/promote`), so its work runs
+  in this service; a task there ends with its goal open, and its dispatcher
+  declines rounds (`check_back 0`) until news;
+- «Другой»: a folder of other work, the same task and the same `check_back 0`;
+- the service restarts onto the same release A: nobody is told anything;
+- it restarts onto release B: the NovaOS dispatcher is told once that the
+  service now runs B (was A), naming its task; the other is not woken;
+- another restart onto B tells nothing again.
+
+    cargo build -p nova-agentd -p nova-ctl -p nova-mcp   # nova-mcp builds nova-dispatch
+    scripts/check-agentd-release [--bin DIR] [OUT_DIR]
+
+Needs python3 only: no GPU, no display, no subscription. Exit 0 passed, 1 failed.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+OLD = "5f72953f27213419b00bb2944252ddc0ade7f287"
+NEW = "581c02f8716882db7a9ceba392a50037850f582c"
+NEWS = "теперь работает из версии"
+
+
+def load_script(name):
+    """A script without the .py suffix as a module (its helpers, not its main)."""
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(SCRIPTS, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+# The service's link, starting and stopping it, the tools by the door: those of check-agentd-promises.
+promises = load_script("check-agentd-promises")
+acp = promises.acp
+Fail, Link, Watch, kind, STEP, FAKE, UPDATES = acp.Fail, acp.Link, acp.Watch, acp.kind, acp.STEP, acp.FAKE, promises.UPDATES
+
+
+def release(base, sha, bin_dir):
+    """An installed release `sha` under `base` with this checkout's nova-agentd: its bin folder."""
+    root = os.path.join(base, "releases", sha)
+    bins = os.path.join(root, "target", "release")
+    os.makedirs(bins)
+    with open(os.path.join(root, "RELEASE"), "w") as f:
+        f.write("sha=%s\ndate=2026-11-17T12:32:01Z\n" % sha)
+    # A copy, not a link: the service reads the release beside its own file.
+    shutil.copy2(os.path.join(bin_dir, "nova-agentd"), bins)
+    return bins
+
+
+def main():
+    args = sys.argv[1:]
+    checks, failed = [], []
+
+    def check(name, ok, detail=""):
+        checks.append((name, ok, detail))
+        print(("ok    " if ok else "FAIL  ") + name + ("" if ok else ": " + detail), flush=True)
+        if not ok:
+            failed.append(name)
+
+    try:
+        bin_dir = acp.bins(args)
+    except Fail as e:
+        print(e)
+        return 1
+    out = args[0] if args else tempfile.mkdtemp(prefix="check-agentd-release-")
+    os.makedirs(out, exist_ok=True)
+    run = tempfile.mkdtemp(prefix="nrel-", dir="/tmp")
+    os.chmod(run, 0o700)
+    home = tempfile.mkdtemp(prefix="check-agentd-release-home-")
+    config, state, nova, other, base = (os.path.join(home, d) for d in ("config", "state", "NovaOS", "other", "novaos"))
+    for d in (os.path.join(config, "nova"), state, os.path.join(nova, "scripts"), other):
+        os.makedirs(d)
+    open(os.path.join(nova, "scripts", "promote"), "w").close()
+    old_bin, new_bin = release(base, OLD, bin_dir), release(base, NEW, bin_dir)
+    # The fake agent writes its log in a folder of the check's home: in the
+    # cage (nova_cage) the home's own files are read-only (#845), and so is
+    # /tmp when the home lies in it.
+    os.makedirs(os.path.join(home, "log"))
+    log = os.path.join(home, "log", "fake-acp.log")
+    open(log, "w").close()
+    agents = {"github": "off", "agents": [
+        {"id": "fake-acp", "label": "Fake ACP", "command": shutil.which("python3"), "args": [FAKE], "env": {"FAKE_ACP_LOG": log},
+         "modes": {"auto": "yolo"}},
+    ]}
+    with open(os.path.join(config, "nova", "agents.json"), "w") as f:
+        json.dump(agents, f)
+    # Nothing of the user's: home, runtime folder, data, config and state are this check's own.
+    env = dict(os.environ, NOVA_SANDBOX=acp.CAGED, HOME=home, XDG_RUNTIME_DIR=run, XDG_DATA_HOME=os.path.join(home, "data"), XDG_CONFIG_HOME=config,
+               XDG_STATE_HOME=state, NOVA_AGENT_SOCKET=os.path.join(run, "agent.sock"))
+    sock = env["NOVA_AGENT_SOCKET"]
+    agents_dir = os.path.join(state, "agents")
+    service_log = open(os.path.join(out, "agentd.log"), "w")
+
+    def start(bins):
+        return promises.start_service(bins, sock, agents_dir, env, service_log, out)
+
+    def told():
+        """The service's messages of updates the fake agents were told."""
+        said = []
+        for m in map(json.loads, open(log)):
+            if m.get("method") == "session/prompt":
+                text = "".join(p.get("text", "") for p in m["params"]["prompt"]).rsplit("</instructions>", 1)[-1]
+                if text.startswith(UPDATES):
+                    said.append(text)
+        return said
+
+    def asleep(link, *ids):
+        """Whether these dispatchers rest untold after the service's first
+        tick: the actor takes a message in, then ticks, so the answer to a
+        second request comes after the tick that followed the first."""
+        link.ask({"op": "list"})
+        sessions = {s["id"]: s for s in link.ask({"op": "list"})["sessions"]}
+        return all(sessions[i]["state"] == "asleep" for i in ids), {i: sessions[i]["state"] for i in ids}
+
+    service = None
+    try:
+        service = start(old_bin)
+        link = Link(sock)
+
+        def project(name, folder):
+            """A project's dispatcher with one task that ended with its goal open; it declines rounds."""
+            p = {"id": "", "name": name, "folders": [folder], "instructions": "",
+                 "roles": {"dispatcher": {"provider": "fake-acp"}, "tasks": {"provider": "fake-acp"}}}
+            pid = link.ask({"op": "save_project", "project": p})["project"]["id"]
+            disp = link.ask({"op": "dispatcher", "project": pid})["id"]
+            tid = link.ask({"op": "create", "provider": "fake-acp", "cwd": folder, "model": None, "autonomy": "auto", "parent": disp})["id"]
+            watch = Watch(sock, tid)
+            link.ask({"op": "say", "id": tid, "text": "hello"})
+            watch.until("%s: the task's turn end" % name, kind("turn_finished"))
+            Watch(sock, disp).until("%s: the dispatcher's answer to the task's end" % name, kind("turn_finished"))
+            # The user writes the goal on the entry (the door tells two dispatchers apart only by their agents' processes).
+            wrote = link.ask({"op": "goal", "id": tid, "change": {"goal": "Работает в основной службе", "done_when": "Применено и проверено"}})
+            check("%s: its goal is written" % name, wrote.get("kind") == "ok", str(wrote))
+            reply = link.ask({"op": "check_back", "id": disp, "minutes": 0, "reason": "дальше только новость о применении"})
+            check("%s: the dispatcher declines rounds until news" % name, reply.get("kind") == "ok", str(reply))
+            return disp, tid
+
+        nova_disp, nova_task = project("NovaOS", nova)
+        other_disp, other_task = project("Другой", other)
+        before = len(told())
+
+        promises.stop_service(service)
+        service = start(old_bin)
+        link = Link(sock)
+        ok, states = asleep(link, nova_disp, other_disp)
+        check("a restart onto the same release tells nothing", ok and len(told()) == before, "%s %s" % (states, told()[before:]))
+
+        promises.stop_service(service)
+        service = start(new_bin)
+        link = Link(sock)
+        # The news goes at the service's first tick: the dispatcher answers it.
+        watch = Watch(sock, nova_disp)
+        while NEWS not in watch.text():
+            watch.until("the NovaOS dispatcher's answer to the news", kind("turn_finished"))
+        news = [t for t in told()[before:] if NEWS in t]
+        check("the new release is told once", len(news) == 1, str(told()[before:]))
+        line = news[0] if news else ""
+        check("it names the release, the one before and the open task", NEW[:8] in line and OLD[:8] in line
+              and ": %d." % nova_task in line, line)
+        check("only the dispatcher whose work runs in it hears it", ": %d." % other_task not in line
+              and len(told()[before:]) == 1, str(told()[before:]))
+        check("the line says it is only the release applied", "Это только применение версии" in line, line)
+        sessions = {s["id"]: s for s in link.ask({"op": "list"})["sessions"]}
+        check("the other project's dispatcher was not woken", sessions[other_disp]["state"] == "asleep", str(sessions[other_disp]))
+        kept = json.load(open(os.path.join(agents_dir, "promises.json")))
+        check("promises.json keeps the release it runs", kept.get("release") == NEW, str(kept.get("release")))
+        shutil.copy(os.path.join(agents_dir, "promises.json"), os.path.join(out, "promises.json"))
+
+        heard = len(told())
+        promises.stop_service(service)
+        service = start(new_bin)
+        link = Link(sock)
+        ok, states = asleep(link, nova_disp, other_disp)
+        check("another restart onto it tells nothing again", ok and len(told()) == heard, "%s %s" % (states, told()[heard:]))
+    except (Fail, StopIteration, KeyError, OSError, ValueError) as e:
+        check("ran to the end", False, repr(e))
+    finally:
+        if service:
+            promises.stop_service(service)
+        shutil.rmtree(run, ignore_errors=True)
+        if os.path.exists(log):
+            shutil.copy(log, os.path.join(out, "fake-acp.log"))
+        shutil.rmtree(home, ignore_errors=True)
+    with open(os.path.join(out, "report.md"), "w") as f:
+        f.write("# check-agentd-release\n\n" + "\n".join("- %s %s%s" % ("✓" if ok else "✗", n, "" if ok else ": " + d) for n, ok, d in checks) + "\n")
+    print("%d checks, %d failed; %s/report.md" % (len(checks), len(failed), out))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

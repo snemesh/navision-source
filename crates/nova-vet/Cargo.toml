@@ -1,0 +1,31 @@
+[package]
+name = "nova-vet"
+description = "NovaOS's check of a skill or a plugin before it is installed: what in it could harm the machine or steer the agent, as findings and a verdict"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# The model of service work Settings chose, and where Claude Code is (`model`).
+nova-agent = { path = "../nova-agent" }
+# Programs a check runs die with it (`stop`).
+nova-child = { path = "../nova-child" }
+# A panic on any thread ends the program (`main`).
+nova-panic.workspace = true
+nova-words.workspace = true
+libc = "0.2"
+regex = "1"
+# The ledger: where it lies, written whole or not at all (`ledger`).
+nova-paths.workspace = true
+# A package's content as one hash (`ledger::hash`).
+sha2 = "0.10"
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[[bin]]
+name = "nova-vet"
+path = "src/main.rs"
+
+[lints]
+workspace = true

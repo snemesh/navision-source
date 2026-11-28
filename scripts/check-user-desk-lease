@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""The user's desktop by a dispatcher's lease (nova_agent::user_desk), against
+a headless NovaOS that plays a desktop a person sits at (NOVA_ASK_PERSON=1)
+and a stand-in nova-agentd that says whose lease a process works under:
+
+- no lease: desk_use("user") still asks the user in NovaOS's own window
+  (nothing of the old way is weakened) — «Отмена» answers no;
+- a lease for another process (a task forging one for itself would need the
+  service to name *its* process): the window asks all the same;
+- a lease for the tools' own process: desk_use("user") answers at once that
+  the dispatcher lent the desktop until a time, with no window; the tools
+  act on the user's desktop, and the compositor asked the service with the
+  tools' pid (the kernel's word, never theirs);
+- the lease taken back (the user's «Забрать», its time, the autopilot off):
+  the next step on the user's desktop is refused, the tools are back on the
+  testing desktop, and the window is not shown;
+- the service away: no lease, the window asks.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-mcp -p nova-polkit-agent
+    scripts/check-user-desk-lease [OUT_DIR]
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import headless_desk as hd  # noqa: E402
+
+
+
+def _script(name):
+    """A script of this folder without the .py suffix, as a module (its helpers, not its main)."""
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(os.path.dirname(os.path.abspath(__file__)), name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+# The tools over stdio, the window's buttons and nova-mcp's path: check-user-desk's own.
+UD = _script("check-user-desk")
+
+WHY = "закрыть окно Настроек, о котором вы сказали"
+# The stand-in's lease lasts half an hour, as the dispatcher's default.
+LEASE_MS = 30 * 60 * 1000
+
+
+class Service:
+    """A stand-in nova-agentd: answers the compositor's lease question from
+    `self.lease_for` (a pid or None) and keeps the pids it was asked about."""
+
+    def __init__(self, path):
+        self.path, self.lease_for, self.asked = path, None, []
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(path)
+        self.sock.listen(8)
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._client, args=(conn,), daemon=True).start()
+
+    def _client(self, conn):
+        with conn, conn.makefile("rw") as f:
+            for line in f:
+                req = json.loads(line)
+                act = (req.get("act") or {}) if req.get("op") == "user_desk" else {}
+                if act.get("act") != "lease":
+                    f.write(json.dumps({"kind": "error", "message": "not in this stand-in"}) + "\n")
+                    f.flush()
+                    continue
+                pid = act.get("pid")
+                self.asked.append(pid)
+                leases = []
+                if self.lease_for is not None and pid == self.lease_for:
+                    # A lease's own time on the wall clock (Unix ms), as the service keeps it: not a wait.
+                    since = int(time.time() * 1000)
+                    leases = [{"task": 7, "by": 1, "why": WHY, "until": since + LEASE_MS, "since": since}]
+                f.write(json.dumps({"kind": "user_desk", "state": {"consent": {"on": True}, "leases": leases}}) + "\n")
+                f.flush()
+
+    def close(self):
+        self.sock.close()
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-user-desk-lease-")
+    hd.need(UD.MCP, "nova-mcp")
+    hd.need(os.path.join(hd.RELEASE, "nova-polkit-agent"), "nova-polkit-agent")
+    checks = hd.Checks()
+    # The service's socket of this check only: never the user's nova-agentd (#1645, a copy is not the machine).
+    folder = tempfile.mkdtemp(prefix="nd-agent.", dir="/tmp")
+    path = os.path.join(folder, "agent.sock")
+    service = Service(path)
+    with hd.Desk("udl", out, env={"NOVA_ASK_PERSON": "1", "NOVA_AGENT_SOCKET": path}) as desk:
+        log = open(os.path.join(out, "nova-mcp.log"), "w")
+        tools = UD.Tools(desk.env, log)
+        ask_window = lambda: desk.window(lambda w: w.get("app_id") == "nova-polkit-agent")  # noqa: E731
+
+        def asked_in_a_window(what):
+            try:
+                w = desk.drawn(lambda w: w.get("app_id") == "nova-polkit-agent", "the ask window drawn")
+            except hd.Stuck as e:
+                print("  the ask window: %s" % e)
+                w = None
+            checks.check(w is not None, "%s: NovaOS asks the user in its window" % what)
+            if w:
+                f = w["frame"]
+                desk.click(f["x"] + UD.CANCEL[0], f["y"] + UD.CANCEL[1])
+                err, text = tools.wait() or (False, "no answer")
+                checks.check(err and "did not allow" in text, "%s: «Отмена» answers no: %s" % (what, text[:100]))
+                hd.wait_for(lambda: not ask_window(), limit=10)
+
+        tools.call("desk_use", target="user", why=WHY)
+        asked_in_a_window("no lease")
+        checks.check(tools.p.pid in service.asked, "the compositor asked the service about the tools' own pid: %s" % service.asked)
+
+        service.lease_for = tools.p.pid + 100000
+        tools.call("desk_use", target="user", why=WHY)
+        asked_in_a_window("a lease of another process")
+
+        service.lease_for = tools.p.pid
+        tools.call("desk_use", target="user", why=WHY)
+        err, text = tools.wait() or (True, "no answer")
+        checks.check(not err and "lent you the user's desktop until" in text, "a lease: lent at once: %s" % text[:140])
+        checks.check(not ask_window(), "and no window was shown")
+        desk.shot("lent")
+        tools.call("windows")
+        err, text = tools.wait() or (True, "no answer")
+        checks.check(not err, "the tools act on the user's desktop while it holds: %s" % text[:100])
+        tools.call("desk_status")
+        _, text = tools.wait() or (True, "")
+        checks.check("act on the user's desktop" in text, "desk_status says so: %s" % text[:140])
+
+        service.lease_for = None
+        tools.call("windows")
+        err, text = tools.wait() or (False, "no answer")
+        checks.check(err and "back on your testing desktop" in text, "taken back: the next step is refused: %s" % text[:140])
+        checks.check(not ask_window(), "and no window is shown for it")
+        tools.call("desk_status")
+        _, text = tools.wait() or (True, "")
+        checks.check("automatically" in text and "user's desktop" not in text, "the tools are back on the testing desktop: %s" % text[:140])
+
+        service.close()
+        tools.call("desk_use", target="user", why=WHY)
+        asked_in_a_window("the service away")
+        tools.close()
+        log.close()
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

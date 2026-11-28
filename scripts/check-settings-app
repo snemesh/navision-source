@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Settings are the app `nova-settings`, and they work as the panel did.
+
+On a headless NovaOS of its own (1920×1080, light, dust and drift off):
+- `open_settings` opens the app where the panel stood (52 % × 64 % of the
+  screen, 96 px from its top) and no panel at all;
+- `nova-ctl hits` lists the app's controls over its window, by what they do,
+  as it listed the panel's: agents and the other checks press them so;
+- a press on a sidebar row opens that section, a press on a switch changes
+  settings.json, keys typed in a field of Голос edit it;
+- the sidebar is the v2 mock-up's: the account card (Аккаунты), Фокус and
+  Питание, and the System Brain link to its own settings window;
+- a second `open_settings` shows another section in the same window;
+- `open_settings assistant` (the Помощник's old page) opens the Помощник's
+  own window of settings, not a page of Settings;
+- the app sleeps while nothing happens: its threads barely switch.
+
+    cargo build --release --workspace --bins
+    scripts/check-settings-app [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/), NOVA_COMP and
+NOVA_CTL override them. Needs a GPU render node. The desktop runs in a
+private XDG_RUNTIME_DIR and config home: the desktop on the monitor is never
+touched.
+"""
+
+import json
+import os
+import socket
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, UI_WAIT, Checks, Desk, need, proc_wakeups, wait_for  # noqa: E402
+
+APP = os.path.join(RELEASE, "nova-settings")
+SIZE = (1920, 1080)
+SETTINGS = {"theme": "light", "dust": False, "motion": False, "autotile": False}
+# Where the panel stood at 1920×1080, and so the app's window.
+PANEL = (461, 96, 998, 710)
+# Sections by their index in the registry (`nova_settings::section`).
+APPEARANCE, DOCK, ASSISTANT, VOICE, ACCOUNTS, FOCUS, POWER = 0, 2, 8, 9, 15, 24, 25
+# How long the app is watched doing nothing, and the context switches of
+# all its threads allowed meanwhile: a loop that polled would switch at
+# least every frame (120 in 2 s); a sleeping one, a handful.
+QUIET, QUIET_SWITCHES = 2.0, 20
+
+
+class Conn:
+    def __init__(self, d):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(UI_WAIT)
+        self.sock.connect(os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket))
+        self.file = self.sock.makefile("rb")
+
+    def ask(self, req):
+        self.sock.sendall(json.dumps(req).encode() + b"\n")
+        return json.loads(self.file.readline() or b"null")
+
+
+def hits(d, what=""):
+    try:
+        return json.loads(d.ctl("hits", "--json", what).stdout) or []
+    except json.JSONDecodeError:
+        return []
+
+
+def press(d, what):
+    """A click at the middle of the place doing `what`; False when there is none."""
+    h = wait_for(lambda: next(iter(hits(d, what)), None))
+    if h:
+        d.click(h["x"] + h["w"] / 2, h["y"] + h["h"] / 2)
+    return bool(h)
+
+
+def settings_json(d):
+    with open(os.path.join(d.config, "nova", "settings.json")) as f:
+        return json.load(f)
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="settings-app-")
+    need(APP, "nova-settings")
+    checks = Checks()
+    with Desk("sa", out, size=SIZE, settings=dict(SETTINGS)) as d:
+        c = Conn(d)
+        checks.check(c.ask({"op": "open_settings", "section": "appearance"}).get("kind") == "ok", "open_settings is taken")
+        w = d.wait_window(lambda w: w.get("app_id") == "nova-settings")
+        checks.check(w is not None, "the app's window opens")
+        if w is None:
+            checks.finish(out)
+        frame = wait_for(lambda: (lambda f: f and (round(f["x"]), round(f["y"]), round(f["w"]), round(f["h"])) == PANEL and f)((d.window(lambda x: x["id"] == w["id"]) or {}).get("frame")))
+        checks.check(bool(frame), "it stands where the panel stood %s: %s" % (PANEL, (d.window(lambda x: x["id"] == w["id"]) or {}).get("frame")))
+        rows = wait_for(lambda: hits(d, "Settings(Section("))
+        inside = all(PANEL[0] <= h["x"] and h["x"] + h["w"] <= PANEL[0] + PANEL[2] for h in rows or [])
+        checks.check(bool(rows) and inside, "nova-ctl hits lists its sidebar over its window: %d rows" % len(rows or []))
+        checks.check(not any(h["action"] == "Settings(Close)" for h in hits(d)), "and no panel: nothing of the compositor's own closes Settings")
+        side = [h["action"] for h in rows or []]
+        checks.check("Settings(Section(%d))" % ACCOUNTS in side, "the account card opens Аккаунты")
+        checks.check(all("Settings(Section(%d))" % i in side for i in (FOCUS, POWER)), "Фокус and Питание have their rows")
+        brain_link = "Settings(Section(%d))" % ASSISTANT
+        checks.check(any(h["action"] == brain_link and h.get("label") == "System Brain" for h in rows or []),
+                     "the Programs group shows the System Brain link")
+        d.ctl("pointer", "4", str(SIZE[1] - 4))
+        d.shot("appearance")
+
+        checks.check(press(d, "Settings(Section(%d))" % VOICE), "a press on «Диктовка»")
+        checks.check(wait_for(lambda: hits(d, "Settings(Voice(Engine(1)))")) is not None, "its engine's segments are there to press")
+        checks.check(press(d, "Settings(Section(%d))" % DOCK), "a press on «Стол и Док»")
+        before = settings_json(d).get("autotile", False)
+        checks.check(press(d, "Toggle(Autotile)"), "a press on «Тайлинг»")
+        # settings.json is written off the main thread after the press is
+        # answered; 10 s is far past a write of a few KB, and a miss fails
+        # this one check with its reason, nothing hangs.
+        checks.check(wait_for(lambda: settings_json(d).get("autotile", False) != before, limit=10) is not None, "kept in settings.json")
+        d.shot("desktop")
+
+        c.ask({"op": "open_settings", "section": "speech"})
+        field = wait_for(lambda: next(iter(hits(d, "Caret(SpeechPhrase")), None))
+        checks.check(field is not None, "open_settings shows Голос in the same window")
+        if field:
+            d.click(field["x"] + field["w"] - 4, field["y"] + field["h"] / 2)
+            d.type("ок")
+            phrase = lambda: (c.ask({"op": "settings_model", "section": "speech"}).get("model", {}).get("model", {}).get("phrase", {}).get("text", ""))
+            # Two keys go app → socket → model: well under a second; 10 s
+            # only bounds a check that would otherwise wait for good.
+            checks.check(wait_for(lambda: phrase().endswith("ок"), limit=10) is not None, "keys typed in the app reach the field: %r" % phrase())
+        windows = [x for x in d.windows() if x.get("app_id") == "nova-settings"]
+        checks.check(len(windows) == 1, "one window: %d" % len(windows))
+        d.shot("speech")
+
+        pid = windows[0].get("pid") if windows else None
+        if pid:
+            d.ctl("pointer", "4", str(SIZE[1] - 4))
+            # The pointer's leaving redraws the app once (hover gone): wait
+            # until the screen is still, then count.
+            d.settle()
+            start = proc_wakeups(pid)
+            time.sleep(QUIET)
+            switches = proc_wakeups(pid) - start
+            checks.check(switches <= QUIET_SWITCHES, "the app sleeps while nothing happens: %d switches in %.0f s (at most %d)" % (switches, QUIET, QUIET_SWITCHES))
+
+        checks.check(press(d, brain_link), "click System Brain in Settings")
+        linked = d.wait_window(lambda window: window.get("app_id") == "nova-assistant-settings")
+        checks.check(linked is not None, "the sidebar link opens System Brain's own settings window")
+        if linked:
+            d.ctl("close", str(linked["id"]))
+            checks.check(wait_for(lambda: not d.window(lambda window: window["id"] == linked["id"])), "the linked window closes")
+
+        checks.check(c.ask({"op": "open_settings", "section": "assistant"}).get("kind") == "ok", "open_settings assistant is taken")
+        brain = d.wait_window(lambda w: w.get("app_id") == "nova-assistant-settings")
+        checks.check(brain is not None, "the old key opens the Помощник's own window of settings")
+        windows = [x for x in d.windows() if x.get("app_id") == "nova-settings"]
+        checks.check(len(windows) == 1, "Settings stay one window beside it: %d" % len(windows))
+        d.shot("assistant")
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,16 @@
+[package]
+name = "nova-media"
+description = "NovaOS's music in the top bar as the compositor sees it: the players of the session (MPRIS), the protocol of the nova-mediad service, the compositor's end of it and which player the bar shows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# No D-Bus or image decoding here: those live in nova-mediad.
+[dependencies]
+nova-child = { path = "../nova-child" }
+base64 = "0.23"
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

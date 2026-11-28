@@ -1,0 +1,35 @@
+[package]
+name = "nova-view-app"
+description = "NovaOS's picture viewer «Просмотр» (nova-view): a picture fitted to its window, zoomed and moved about, the folder's pictures one after another"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nova-view"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+nova-anim.workspace = true
+nova-app = { path = "../nova-app" }
+nova-files = { path = "../nova-files" }
+nova-image.workspace = true
+nova-launch.workspace = true
+nova-log.workspace = true
+nova-paint.workspace = true
+nova-panic.workspace = true
+nova-paths.workspace = true
+nova-pdf.workspace = true
+nova-theme.workspace = true
+nova-words.workspace = true
+tracing.workspace = true
+
+
+[dev-dependencies]
+# The prints of its windows (`nova_app::prints`), for its tests only.
+nova-app = { path = "../nova-app", features = ["prints"] }
+png = "0.17"
+
+[lints]
+workspace = true

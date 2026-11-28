@@ -1,0 +1,86 @@
+# NovaOS's trusted base (docs/ROOT.md, stage 3): the code that sees every key
+# and the password, runs as root, or decides what a caged agent may touch.
+# A PR that touches any of it says so in its description (scripts/check-tcb).
+#
+# One path a line, relative to the checkout: a folder ends with `/`, `*` is a
+# shell pattern. `#` starts a comment.
+
+# The compositor: every key, the lock screen (lock/), the control socket and
+# its agent policy (ipc/), the agent folder and what agents start (agent_spawn).
+crates/nova-comp/
+# Remote Navision's door: every key a remote client types, its tokens and
+# tickets, the certificate it pins, and the socket between it and the compositor.
+crates/nova-remoted/
+crates/nova-remote-link/
+crates/nova-remote-feed/
+# Its pipe writer: the clipboard's bytes (a copied password too) go out through it.
+crates/nova-outbox/
+# Its shell: the password dialog of Wi‑Fi networks, the lock and login screen.
+crates/nova-shell-ui/src/chrome/password.rs
+crates/nova-shell-ui/src/chrome/lock_screen.rs
+# The password check of the lock and login screens: PAM, greetd's protocol.
+crates/nova-auth/
+# Loader variables out of the compositor, the broker and the polkit agent.
+crates/nova-envguard/
+# What a panic ends, in the compositor, the broker and the polkit agent.
+crates/nova-panic/
+# The password dialog of polkit and the root broker, and the keyring's
+# (nova-keyring-prompter): the secret exchange and the prompter's protocol.
+crates/nova-polkit/
+crates/nova-polkit-agent/
+crates/nova-keyring/
+crates/nova-root/
+crates/nova-rootd/
+# The phone's registration authority: root, the computer's identity key, the registry of phones, and the private
+# directory it keeps them in.
+crates/nova-phone-authd/
+crates/nova-private-dir/
+# The cage and what crosses it: the doors of nova-agentd, systemctl --user.
+crates/nova-cage/
+crates/nova-agentd/src/cage.rs
+crates/nova-agentd/src/doors.rs
+crates/nova-agentd/src/host/
+crates/nova-agentd/src/hub/door.rs
+crates/nova-agentd/src/hub/task_door.rs
+crates/nova-agentd/src/hub/board/
+crates/nova-agentd/src/hub/subtask.rs
+crates/nova-host/
+# Third-party code compiled into all of the above.
+Cargo.lock
+Cargo.toml
+# The session and what installs it.
+scripts/nova-session
+scripts/nova-greeter
+crates/nova-hold/
+scripts/install-*
+# What the installers ask dpkg whether a package is installed (#2110).
+scripts/deb-installed
+scripts/promote
+# What promote runs as root to bring root's installed services to the release (#2450).
+scripts/refresh-root-services
+# Its table: a `separate` row names the installer root runs (--files, --make-way).
+scripts/apply-table
+# What install-system and install-gpu run as root to read the machine (#2528).
+scripts/machine-detect
+# The published install.sh: it unpacks a release and starts its installer through sudo.
+scripts/get-novaos
+# What installs merged main by itself: the runner's workflow and its job.
+scripts/auto-install
+.github/workflows/install.yml
+# The CI machine's root helper (the slice, the game hook) and what runs in it.
+scripts/ci-vm
+scripts/ci-vm-provision
+scripts/tcb-paths
+session/
+# The terminal sees every key typed in it (sudo passwords too).
+vendor/foot/
+scripts/build-foot
+scripts/nova-term
+# The agents' cage where Ubuntu's bubblewrap is too old (22.04, 24.04).
+vendor/bubblewrap/
+scripts/build-bwrap
+scripts/install-bwrap
+
+# Explicit alternate Linux account for nested agent test desktops.
+scripts/nova-test-user
+crates/nova-comp/src/agent/desk/testing.rs

@@ -1,0 +1,12 @@
+[package]
+name = "nova-ocr"
+description = "Text on a picture: words and where they are, read by an OCR engine behind a trait (Tesseract, a process of its own)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+png = "0.17"
+
+[lints]
+workspace = true

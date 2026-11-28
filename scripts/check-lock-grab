@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that a window's menu cannot keep the keyboard under a locker's lock.
+
+On a headless NovaOS a client that means harm (`pointer_client
+--stale-menu`) has the pointer, and while the mouse button is still down it
+opens a menu whose grab names a serial that is not the press's. NovaOS turns
+the grab down and dismisses the menu; the client keeps the popup all the
+same. Then a locker (`shell_client lock`, ext-session-lock, as swaylock)
+locks the session, and keys are typed: a password. Every one of them must
+go to the locker, none to the client.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example pointer_client --example shell_client
+    scripts/check-lock-grab [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL, POINTER_CLIENT and SHELL_CLIENT name them. Needs a GPU render node.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_wait import Stuck, until  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+HARM = os.environ.get("POINTER_CLIENT") or os.path.join(TARGET, "release", "examples", "pointer_client")
+LOCKER = os.environ.get("SHELL_CLIENT") or os.path.join(TARGET, "release", "examples", "shell_client")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-lock-grab-")
+os.makedirs(OUT, exist_ok=True)
+# Evdev codes typed under the lock (s, d, f), and one before it (a).
+BEFORE, SECRET = 30, (31, 32, 33)
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def lines(path):
+    with open(path) as f:
+        return f.read().splitlines()
+
+
+def main():
+    socket = "wayland-lockgrab-%d" % os.getpid()
+    conf = tempfile.mkdtemp(prefix="check-lock-grab-conf-")
+    env = dict(os.environ)
+    for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+        env.pop(name, None)
+    env.update(NOVA_WAYLAND_SOCKET=socket, XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+    log = open(os.path.join(OUT, "nova-comp.log"), "w")
+    comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "1600x1000"], env=env, stdout=log, stderr=subprocess.STDOUT)
+    env = dict(env, WAYLAND_DISPLAY=socket)
+    started = [comp]
+
+    def ctl(*args):
+        return subprocess.run([CTL, *args], env=env, capture_output=True, text=True)
+
+    def client(program, name, *args):
+        path = os.path.join(OUT, name + ".txt")
+        with open(path, "w") as out:
+            started.append(subprocess.Popen([program, *args], env=env, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT, text=True))
+        return path, started[-1]
+
+    def window(title):
+        try:
+            return next((w for w in json.loads(ctl("windows", "--json").stdout) if w["title"] == title), None)
+        except json.JSONDecodeError:
+            return None
+
+    try:
+        until(lambda: ctl("version").returncode == 0, "nova-comp to answer", waiting_on=[comp])
+        harm, _ = client(HARM, "harm", "--title", "harm", "--stale-menu")
+        until(lambda: window("harm"), "the window of the client")
+        f = window("harm")["frame"]
+        at = (str(int(f["x"] + f["w"] / 2)), str(int(f["y"] + f["h"] / 2)))
+        until(lambda: "focus" in lines(harm), "the window to take the keyboard")
+
+        def over():
+            ctl("pointer", *at)
+            return any(l.startswith("enter ") for l in lines(harm))
+
+        until(over, "the pointer to be over the window")
+        # The button stays down: the press's own grab holds the pointer.
+        ctl("pointer", *at, "--press")
+        until(lambda: "menu done, kept" in lines(harm), "the menu to be turned down")
+        check(True, "a menu whose grab names another serial is dismissed")
+        ctl("pointer", *at, "--release")
+        ctl("keyboard", str(BEFORE))
+        until(lambda: "key %d pressed" % BEFORE in lines(harm), "a key to reach the focused window before the lock")
+        locker, locking = client(LOCKER, "locker", "lock", "--color", "802080", "--stdin")
+        until(lambda: "locked" in lines(locker), "the locker to lock")
+        ctl("keyboard", *[str(k) for k in SECRET])
+        until(lambda: any(l.startswith("key %d " % SECRET[-1]) for l in lines(locker) + lines(harm)), "the keys to be heard by someone")
+        leaked = [l for l in lines(harm) if any(l.startswith("key %d " % k) for k in SECRET)]
+        got = [l for l in lines(locker) if any(l.startswith("key %d " % k) for k in SECRET)]
+        check(not leaked, "no key typed under the lock reaches the client that kept its menu (heard: %s)" % leaked[:6])
+        check(len(got) >= len(SECRET), "the locker hears them (%d lines)" % len(got))
+        locking.stdin.write("unlock\n")
+        locking.stdin.flush()
+        until(lambda: "unlock sent" in lines(locker), "the unlock")
+    except Stuck as e:
+        check(False, "stuck: %s (see %s)" % (e, OUT))
+    finally:
+        for p in reversed(started):
+            p.terminate()
+        comp.wait()
+        mark = os.path.join(RUNTIME, "nova", "comp-%s.locked" % socket)
+        if os.path.exists(mark):
+            os.remove(mark)
+
+    print("%d failed; output in %s" % (len(failures), OUT) if failures else "all passed")
+    sys.exit(1 if failures else 0)
+
+
+main()

@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the Помощник's «Терминал» pane (`docs/BRAIN-UI.md`, «Терминал»;
+`docs/TEST-PLAN.md` 24.9) against a headless NovaOS with `fake_agentd
+--terminal` (session 12: a folder `ls --color` paints, `colors.sh`, and the
+agent's tab running a stand-in for `cargo test`):
+
+- the title row's «Терминал» opens the pane with a shell in the session's
+  folder, and the agent's tab beside it, named by its title;
+- typed keys reach the shell; `ls --color`, `colors.sh`, `htop` and `vim`
+  draw (frames in OUT_DIR, for the eyes); F10 and `:q!` leave them;
+- Ctrl+C interrupts what runs;
+- an idle window with the terminal open wakes nobody: context switches of
+  every thread of nova-brain over IDLE seconds, the keys elsewhere;
+- the window closes and opens again: the same shell, its screen as it was;
+  the agent's tab closes with its ×.
+
+The screen is read from the accessibility tree (the field «Терминал»,
+its value is the text on screen), the keys go as a person's (nova-ctl
+gesture). Terminal sessions live in the desk's runtime folder
+(`$XDG_RUNTIME_DIR/nova/keep`): the user's terminals are never touched.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp -p nova-keeper --bins --example fake_agentd
+    scripts/check-brain-terminal [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/). Needs a GPU render
+node, dbus-run-session and gdbus.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, Checks, Desk, metric, need, own_session_bus, proc_wakeups, skip, wait_for  # noqa: E402
+
+TERMINAL = "Терминал"
+WIDE, HEIGHT = 1500, 900
+# How long the idle window is watched, s: long enough that a timer of a
+# second or a blink of half a second would show many times.
+IDLE = 3.0
+
+c = Checks()
+
+
+def screen(nodes):
+    """The terminal's screen: a text field named «Терминал»."""
+    return next((n for n in nodes if n.name == TERMINAL and ("entry" in n.role or "text" in n.role)), None)
+
+
+def dumps(d):
+    """The text of every terminal session of the desk: the keeper's own
+    copy of each screen with some history (the tree cuts a field's value
+    short)."""
+    keeper = os.path.join(RELEASE, "nova-keeper")
+    listed = subprocess.run([keeper, "list"], env=d.env, capture_output=True, text=True).stdout
+    ids = [line.split("\t")[0] for line in listed.splitlines()]
+    return "\n".join(subprocess.run([keeper, "dump", i, "--history", "100"], env=d.env, capture_output=True, text=True).stdout for i in ids)
+
+
+def shows(b, what):
+    """The tree once a terminal shows `what`, and whether it did."""
+    ok = wait_for(lambda: what in dumps(b.desk), alive=b.desk.alive)
+    return b.nodes(), bool(ok)
+
+
+def running(argv):
+    """Whether a process of exactly `argv` runs: /proc read, nothing sent."""
+    want = "\0".join(argv) + "\0"
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open("/proc/%s/cmdline" % pid) as f:
+                if f.read() == want:
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def toggle(nodes):
+    return next((n for n in nodes if n.name == TERMINAL and "toggle" in n.role and n.y < 80 + min(x.y for x in nodes)), None)
+
+
+def main():
+    own_session_bus()
+    from brain_desk import Brain  # after the re-run inside its own bus
+    need(os.path.join(RELEASE, "nova-keeper"), "nova-keeper")
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="brain-terminal-")
+    with Desk("bt%d" % os.getpid(), out, size=(1600, 1000)) as d:
+        b = Brain(d, extra=["--terminal"])
+        try:
+            if not b.open(["--session", "12"]):
+                c.check(False, "the Помощник window opens")
+                c.finish(out)
+            b.place(40, 50, WIDE, HEIGHT)
+            nodes = b.nodes()
+            t = toggle(nodes)
+            if t is None:
+                skip("нет функции — пропуск: в строке заголовка нет кнопки «%s»" % TERMINAL)
+            d.click(*t.centre)
+
+            print("a shell in the session's folder")
+            nodes, ok = b.wait_nodes(lambda ns: screen(ns) is not None and screen(ns).value.strip())
+            c.check(ok, "the pane opens with a shell: %r" % (screen(nodes).value[-200:] if screen(nodes) else None))
+            s = screen(nodes)
+            if s is None:
+                d.shot("0-no-screen", "--window", b.window()["id"], "--frame")
+                print("  the tree: %s" % [n for n in nodes if TERMINAL in n.name])
+                c.finish(out)
+            d.click(s.x + 60, s.y + 30)
+            d.type("pwd; ls --color=always -F\n")
+            nodes, ok = shows(b, "colors.sh*")
+            c.check(ok, "keys reach the shell; ls lists the folder")
+            c.check("/nova-brain-terminal-" in dumps(d), "the shell runs in the session's folder")
+            nodes, ok = b.wait_nodes(lambda ns: any(n.name == "cargo test" for n in ns))
+            c.check(ok, "the agent's command has a tab of its own, named by its title")
+            d.shot("1-ls", "--window", b.window()["id"], "--frame")
+            d.type("./colors.sh\n")
+            nodes, ok = shows(b, "широкие символы")
+            c.check(ok, "colors.sh runs")
+            d.shot("2-colors", "--window", b.window()["id"], "--frame")
+
+            print("full-screen programs")
+            for prog, sign, leave, shot in (("htop", "Load average", "F10", "3-htop"), ("vim -u NONE README.md", "Сцена терминала", None, "4-vim")):
+                if not shutil.which(prog.split()[0]):
+                    print("  skip  %s is not installed" % prog)
+                    continue
+                d.type("clear; %s\n" % prog)
+                nodes, ok = shows(b, sign)
+                c.check(ok, "%s draws on the alternate screen" % prog)
+                # htop draws its first screen, then fills its meters on its
+                # first tick: the shot waits for the task count it brings.
+                if prog == "htop":
+                    wait_for(lambda: re.search(r"Tasks: [1-9]", dumps(d)), alive=d.alive)
+                d.shot(shot, "--window", b.window()["id"], "--frame")
+                if leave:
+                    d.keys(leave)
+                else:
+                    d.keys("Escape")
+                    d.type(":q!\n")
+                ok = wait_for(lambda: sign not in dumps(d), alive=d.alive)
+                c.check(bool(ok), "and leaves it, the shell's screen back")
+
+            print("Ctrl+C")
+            # The shell must have started `sleep` before Ctrl+C, or the key
+            # hits the prompt and the check proves nothing; the screen does
+            # not tell (sleep prints nothing), so the process list does: an
+            # argument no other sleep has.
+            nap = ["sleep", "100.4242"]
+            d.type("clear; %s\n" % " ".join(nap))
+            c.check(bool(wait_for(lambda: running(nap), alive=d.alive)), "the shell runs sleep")
+            d.keys("ctrl+c")
+            c.check(bool(wait_for(lambda: not running(nap), alive=d.alive)), "Ctrl+C reaches sleep")
+            d.type("echo after-$((6*7))\n")
+            nodes, ok = shows(b, "after-42")
+            c.check(ok, "Ctrl+C ends sleep, the shell takes the next line")
+
+            print("idle")
+            # The agent's test run is over (it then waits without a word).
+            wait_for(lambda: "4 passed; 0 failed" in dumps(d), alive=d.alive)
+            field = next((n for n in b.nodes() if n.name == "Сообщение"), None)
+            if field:
+                d.click(*field.centre)
+            time.sleep(0.5)
+            b.close()  # nova-mcp asks the tree: not while measuring
+            before = proc_wakeups(b.p.pid)
+            time.sleep(IDLE)
+            woke = proc_wakeups(b.p.pid) - before
+            metric("brain_terminal_idle_wakeups", woke, "count")
+            c.check(woke == 0, "an idle window with the terminal open wakes nobody in %.0f s: %d context switches" % (IDLE, woke))
+
+            print("the window closes and opens again")
+            d.ctl("close", b.window()["id"])
+            b.p.wait(timeout=10)  # the window was asked to close; it exits at once
+            b.open(["--session", "12"])
+            b.place(40, 50, WIDE, HEIGHT)
+            nodes = b.nodes()
+            t = toggle(nodes)
+            if t and not t.checked:
+                d.click(*t.centre)
+            # The tree cuts the value short: the ^C of the old screen is near its top.
+            nodes, ok = b.wait_nodes(lambda ns: screen(ns) is not None and "^C" in screen(ns).value)
+            c.check(ok, "the same shell, its screen as it was: %r" % (screen(nodes).value if screen(nodes) else None))
+            listed = subprocess.run([os.path.join(RELEASE, "nova-keeper"), "list"], env=d.env, capture_output=True, text=True).stdout
+            c.check(len(listed.splitlines()) == 2, "no new shell: the shell and the agent's tab, %r" % listed)
+            close = next((n for n in nodes if n.name == "Закрыть «%s»" % TERMINAL or n.name.startswith("Закрыть «")), None)
+            tab = next((n for n in nodes if n.name == "cargo test"), None)
+            if tab:
+                d.click(*tab.centre)
+                nodes, _ = b.wait_nodes(lambda ns: any(n.name == "Закрыть «cargo test»" for n in ns))
+                close = next((n for n in nodes if n.name == "Закрыть «cargo test»"), None)
+                c.check(close is not None, "the agent's tab can be closed")
+                if close:
+                    d.click(*close.centre)
+                    nodes, ok = b.wait_nodes(lambda ns: not any(n.name == "cargo test" for n in ns))
+                    c.check(ok, "its × ends it")
+            d.shot("5-reopened", "--window", b.window()["id"], "--frame")
+        finally:
+            b.close()
+            end_sessions(d)
+    c.finish(out)
+
+
+def end_sessions(d):
+    """The desk's terminal sessions are processes of their own: they would
+    outlive it. Each is ended by its id (never by a pattern)."""
+    keeper = os.path.join(RELEASE, "nova-keeper")
+    listed = subprocess.run([keeper, "list"], env=d.env, capture_output=True, text=True).stdout
+    for line in listed.splitlines():
+        subprocess.run([keeper, "kill", line.split("\t")[0]], env=d.env, capture_output=True)
+
+
+main()

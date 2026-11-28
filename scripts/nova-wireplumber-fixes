@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""WirePlumber 0.5.13 (Ubuntu 26.04) with three fixes its 0.5 branch made
+later, as copies of the installed scripts in the user's WirePlumber folder
+(~/.local/share/wireplumber/scripts, read before /usr/share):
+
+- default-nodes/state-default-nodes.lua: when the chosen output or
+  microphone goes away (headphones disconnect), the one chosen before comes
+  back. 0.5.13 adds the device's priority to its place in the history, so a
+  USB card (1109) beat the speakers chosen before it (1009): AirPods went,
+  and the sound went to the microphone's headphone jack (13.11). Upstream
+  0.5: «the position in the stack alone decides».
+- device/autoswitch-bluetooth-profile.lua, two: a recording through a filter
+  (the Помощник's echo canceller) walked into the filter with an id in
+  place of the node and the script failed («attempt to index a number value
+  (local 'stream')»), so a Bluetooth headset never got its microphone; and a
+  filter linked to the headset after the recording started was not noticed
+  (upstream d480e4f).
+
+Each fix replaces text it finds verbatim in the installed script. When the
+installed WirePlumber no longer has that text (fixed, or changed), the copy
+is not made and an old copy is removed: the system's script runs. Copies a
+user changed (first line) are left alone.
+
+    nova-wireplumber-fixes [--check]   prints what it would do and changes nothing
+
+Exit status: 0, and «changed» on stdout when a copy was written or removed
+(WirePlumber reads scripts when it starts: nova-sound-policy restarts it).
+"""
+
+import os
+import sys
+
+SYSTEM = os.environ.get("NOVA_WP_SYSTEM_SCRIPTS", "/usr/share/wireplumber/scripts")
+DATA = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+USER = os.path.join(DATA, "wireplumber", "scripts")
+MARK = "-- NovaOS writes this file (scripts/nova-wireplumber-fixes); change this line to keep your own."
+
+# (script, [(old, new)]): every old must be found once, or the script is left as the system's.
+FIXES = [
+    ("default-nodes/state-default-nodes.lua", [(
+        """          local priority = nutils.get_session_priority (node_props)
+          priority = priority + 20001 - i
+""",
+        """          -- NovaOS (upstream 0.5): the position in the stack alone decides.
+          local priority = 20001 - i
+""",
+    )]),
+    ("device/autoswitch-bluetooth-profile.lua", [
+        (
+            "getLinkedBluetoothLoopbackSourceNodeForStream (filter_stream_id, node_om, link_om, visited_link_groups)",
+            "getLinkedBluetoothLoopbackSourceNodeForStream (filter_stream_node, node_om, link_om, visited_link_groups)",
+        ),
+        (
+            """    if stream ~= nil then
+      capture_stream_links [link.id] = true""",
+            """    -- NovaOS (upstream d480e4f): a filter linked to the headset later counts too.
+    local bt_node = node_om:lookup {
+      Constraint { "media.class", "matches", "Audio/Source", type = "pw-global" },
+      Constraint { "bluez5.loopback", "=", "true", type = "pw" },
+      Constraint { "bound-id", "=", link.properties["link.output.node"], type = "gobject" },
+    }
+    if stream ~= nil or bt_node ~= nil then
+      capture_stream_links [link.id] = true""",
+        ),
+    ]),
+]
+
+
+def patched(text, fixes):
+    """The script with every fix, or None when one does not apply once."""
+    for old, new in fixes:
+        if text.count(old) != 1:
+            return None
+        text = text.replace(old, new)
+    return text
+
+
+def ours(path):
+    try:
+        with open(path) as f:
+            return f.readline().rstrip("\n") == MARK
+    except OSError:
+        return False
+
+
+def main():
+    check = "--check" in sys.argv[1:]
+    changed = False
+    for script, fixes in FIXES:
+        target = os.path.join(USER, script)
+        if os.path.exists(target) and not ours(target):
+            print(f"{script}: your own copy, left alone")
+            continue
+        try:
+            with open(os.path.join(SYSTEM, script)) as f:
+                system = f.read()
+        except OSError:
+            system = ""
+        fixed = patched(system, fixes) if system else None
+        if fixed is None:
+            if os.path.exists(target):
+                print(f"{script}: the installed WirePlumber differs, the system's runs")
+                if not check:
+                    os.remove(target)
+                changed = True
+            continue
+        want = MARK + "\n" + fixed
+        try:
+            with open(target) as f:
+                if f.read() == want:
+                    continue
+        except OSError:
+            pass
+        print(f"{script}: fixed copy")
+        changed = True
+        if not check:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target + ".new", "w") as f:
+                f.write(want)
+            os.replace(target + ".new", target)
+    if changed:
+        print("changed")
+
+
+if __name__ == "__main__":
+    main()

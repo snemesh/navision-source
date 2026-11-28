@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Frames of the Помощник's chats on other computers over SSH, on a
+headless NovaOS with `fake_agentd --remote`: a new chat's folder menu
+with «Компьютер» (this one and the hosts of `~/.ssh/config`), a host
+chosen with its recent folder and its projects (a fake `ssh` lists
+them), the folder chip that says the host, and a
+host's chat in its own group of the sidebar. Each in the light and the
+dark theme.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/brain-ssh-look [--themes light,dark] OUT_DIR
+
+The home is the script's own, its `~/.ssh/config` names three hosts.
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1), dbus-run-session
+and gdbus.
+"""
+
+import os
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import Desk, own_session_bus, wait_for  # noqa: E402
+
+DESK = (1700, 1000)
+WINDOW = (30, 40, 1640, 940)
+CONFIG = """Host *
+    ServerAliveInterval 30
+
+Host devbox
+    HostName 192.0.2.10
+    User dev
+
+Host mac-mini gpu-box
+    User dev
+"""
+
+
+def node(nodes, pred):
+    return next((n for n in nodes if pred(n)), None)
+
+
+def scene(theme, out):
+    from brain_desk import Brain
+    home = tempfile.mkdtemp(prefix="brain-ssh-")
+    os.makedirs(os.path.join(home, ".ssh"))
+    os.makedirs(os.path.join(home, "projects", "NovaOS"))
+    with open(os.path.join(home, ".ssh", "config"), "w") as f:
+        f.write(CONFIG)
+    # `ssh` of the script's own: a host's projects, as nova_agent::remote::PROJECTS lists them.
+    bin_dir = os.path.join(home, "bin")
+    os.makedirs(bin_dir)
+    with open(os.path.join(bin_dir, "ssh"), "w") as f:
+        f.write("#!/bin/sh\nprintf '~/projects/NovaOS\\n~/projects/limits\\n~/projects/site\\n'\n")
+    os.chmod(os.path.join(bin_dir, "ssh"), 0o755)
+    env = {"HOME": home, "NOVA_LANG": "ru", "PATH": bin_dir + os.pathsep + os.environ.get("PATH", "")}
+    with Desk("bs%d%s" % (os.getpid(), theme[0]), out, size=DESK, settings={"theme": theme, "dust": False}, env=env) as d:
+        b = Brain(d, extra=["--remote"])
+        if not b.open([]):
+            raise SystemExit("the window did not open")
+        b.place(*WINDOW)
+        win = b.window()["id"]
+
+        def shot(name):
+            d.settle()
+            d.shot("%s-%s" % (name, theme), "--window", win, "--frame")
+
+        def press(pred, what):
+            n = node(b.nodes(), pred)
+            if n is None:
+                print("  no %s: %s" % (what, [(x.name, x.role) for x in b.nodes()][-50:]))
+                return False
+            d.click(*n.centre)
+            return True
+
+        # 1. A new chat's folder menu: «Компьютер», then this computer's recent folders.
+        if not press(lambda n: n.name in ("Папка чата", "~/projects") and "button" in n.role, "the folder chip"):
+            return
+        wait_for(lambda: any(n.name == "devbox" for n in b.nodes()), 10)
+        shot("s1-menu")
+        # 2. «devbox»: the menu stays, its recent folders are the host's, then its projects.
+        press(lambda n: n.name == "devbox", "«devbox»")
+        wait_for(lambda: sum(n.name == "Папка" for n in b.nodes()) >= 3, 10)
+        shot("s2-host")
+        # 3. The menu closed: the chip says the host.
+        d.keys("Escape")
+        d.ctl("pointer", 1400, 900)
+        time.sleep(0.5)
+        shot("s3-chip")
+        # 4. The host's chat: its own group in the sidebar.
+        press(lambda n: n.name.startswith("Прогони тесты"), "the host's chat")
+        wait_for(lambda: any("269" in n.name for n in b.nodes()), 5)
+        d.ctl("pointer", 1400, 900)
+        shot("s4-chat")
+
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = args[0] if args else tempfile.mkdtemp(prefix="brain-ssh-look-")
+    own_session_bus()
+    for t in themes:
+        scene(t, out)
+    print(out)
+
+
+if __name__ == "__main__":
+    main()

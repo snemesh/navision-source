@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the Помощник's layout, as Claude Code's (`docs/BRAIN-UI.md`,
+`docs/TEST-PLAN.md` «Помощник как Claude Code»), against a headless NovaOS
+with `fake_agentd`:
+
+- a wide window has three columns: the sessions on the left, the
+  transcript with its message field, the panes on the right once a pane's
+  button in the title row opens one;
+- the title row's «Боковая панель» hides the sessions and shows them again,
+  the transcript taking the room;
+- the panes open with their buttons, stack one under another, and a fourth
+  closes the one opened first (`nova_brain::layout::MOST_PANES`); the ×
+  in a pane's head closes it;
+- a press on an empty place of the title row moves the window (lower than
+  the strip's top 6 px, which are the compositor's resize band);
+- a narrower window hides the panes first and then the sessions, though
+  their buttons stay on; wide again, both come back.
+
+Everything is read from the window's accessibility tree (nova-mcp
+`ui_tree`, names and desktop px), so the check follows the design rather
+than pixel positions; frames of each state stay in OUT_DIR. What main does
+not have yet (one pane only, no fourth to fold) is skipped with a line
+«нет функции — пропуск», not failed, until its thread lands.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/check-brain-layout [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/). Needs a GPU render
+node, dbus-run-session and gdbus (the accessibility bus is its own).
+"""
+
+import os
+import json
+import re
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import Checks, Desk, metric, own_session_bus, skip, wait_for  # noqa: E402
+
+SIDEBAR = "Боковая панель"
+# The sidebar's first button, there while the sessions show: «Новая сессия»
+# since the sidebar took Claude Code's words (PR 339), «Новый чат» before.
+NEW_CHAT = ("Новая сессия", "Новый чат")
+FIELD = "Сообщение"
+# Window widths, logical px. WIDE leaves room for all three columns on the
+# 1600 px desk; MIDDLE is too narrow for the panes but not for the
+# sessions, NARROW for neither (`ui/mod.rs`: g::WITH_PANES 1100 and
+# g::WITH_SIDEBAR 680 on main). Far from both, so a nudged breakpoint
+# does not turn this check red; a moved one is a design change to write here.
+WIDE, MIDDLE, NARROW = 1500, 900, 560
+HEIGHT = 900
+# How far the drag moves the window: clear of rounding, inside the desk.
+DRAG = (-30, 40)
+
+c = Checks()
+skipped = []
+
+
+def new_chat(nodes):
+    """The sidebar's first button, by either of its names; the accessible
+    name may end with its key, as the keyboard names it («Новая сессия ⌘N»
+    on a Mac's, «Новая сессия Ctrl+N» on a PC's: `nova_words::keys`)."""
+    return next((n for n in nodes if without_key(n.name) in NEW_CHAT), None)
+
+
+def without_key(name):
+    """An accessible name without the shortcut it may end with."""
+    return re.split(r" (?:⌘|Ctrl\+)", name)[0]
+
+
+def absent(what):
+    """A part of the layout main does not have yet."""
+    print("  skip  %s — нет функции, пропуск" % what)
+    skipped.append(what)
+
+
+def named(nodes, name, role="toggle"):
+    return [n for n in nodes if n.name == name and role in n.role]
+
+
+def one(nodes, name, role=""):
+    got = [n for n in nodes if n.name == name and role in n.role]
+    return got[0] if got else None
+
+
+class Row:
+    """The title row as the sessions' button tells it: its y range."""
+
+    def __init__(self, side):
+        self.top, self.bottom = side.y - 14, side.y + side.h + 14
+
+    def holds(self, n):
+        return self.top <= n.centre[1] <= self.bottom
+
+
+def pane_buttons(nodes, row, win):
+    """The panes' buttons: toggles in the title row's right half."""
+    x, _, w, _ = win
+    return [n for n in nodes if "toggle" in n.role and row.holds(n) and n.name != SIDEBAR and n.centre[0] > x + w / 2]
+
+
+def pane_heads(nodes, row, names):
+    """Open panes: the × in a pane's head is a toggle of the pane's name below the title row."""
+    return sorted((n for n in nodes if "toggle" in n.role and n.name in names and n.centre[1] > row.bottom), key=lambda n: n.y)
+
+
+def main():
+    own_session_bus()
+    from brain_desk import Brain, frame  # after the re-run inside its own bus
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="brain-layout-")
+    with Desk("bl%d" % os.getpid(), out, size=(1600, 1000)) as d:
+        b = Brain(d)
+        try:
+            if not b.open(["--session", "4"]):
+                c.check(False, "the Помощник window opens")
+                c.finish(out)
+            b.place(40, 50, WIDE, HEIGHT)
+            win = frame(b.window())
+            nodes = b.nodes()
+            side = one(nodes, SIDEBAR, "toggle")
+            if side is None:
+                skip("нет функции — пропуск: в окне нет строки заголовка с «%s» (фундамент PR 337)" % SIDEBAR)
+            row = Row(side)
+            field = one(nodes, FIELD)
+            c.check(field is not None, "the message field is there: %s" % field)
+            c.check(side.checked, "the sessions' button is on in a wide window")
+            c.check(new_chat(nodes) is not None, "a wide window shows the sessions (%s)" % NEW_CHAT[0])
+            buttons = pane_buttons(nodes, row, win)
+            names = [n.name for n in buttons]
+            metric("brain_pane_buttons", len(buttons), "count")
+            c.check(bool(buttons), "the title row has the panes' buttons: %s" % names)
+            d.shot("1-wide", "--window", b.window()["id"], "--frame")
+
+            print("three columns")
+            if buttons and field:
+                first = buttons[0]
+                d.click(*first.centre)
+                nodes, ok = b.wait_nodes(lambda ns: pane_heads(ns, row, [first.name]))
+                heads = pane_heads(nodes, row, [first.name])
+                c.check(ok, "«%s» opens a pane under the title row: %s" % (first.name, heads))
+                c.check(bool(named(nodes, first.name)) and any(n.checked for n in named(nodes, first.name) if row.holds(n)),
+                        "its button in the title row is on")
+                now = one(nodes, FIELD)
+                c.check(new_chat(nodes) is not None, "the sessions stay on the left")
+                if now and heads:
+                    c.check(now.x + now.w < heads[0].x, "the transcript ends left of the pane (field right %d < pane × %d)" % (now.x + now.w, heads[0].x))
+                    c.check(now.centre[0] < field.centre[0] - 50, "the transcript gave the pane room (field centre %d → %d)" % (field.centre[0], now.centre[0]))
+                d.shot("2-three-columns", "--window", b.window()["id"], "--frame")
+                if heads:
+                    d.click(*heads[0].centre)
+                    nodes, ok = b.wait_nodes(lambda ns: not pane_heads(ns, row, [first.name]))
+                    c.check(ok, "the × in its head closes the pane")
+                    c.check(not any(n.checked for n in named(nodes, first.name)), "and its button goes off")
+
+            print("the sessions' button")
+            d.click(*side.centre)
+            nodes, ok = b.wait_nodes(lambda ns: new_chat(ns) is None)
+            c.check(ok, "«%s» hides the sessions" % SIDEBAR)
+            s = one(nodes, SIDEBAR, "toggle")
+            c.check(s is not None and not s.checked, "its button goes off and stays where it was: %s" % s)
+            now = one(nodes, FIELD)
+            if now and field:
+                c.check(now.centre[0] < field.centre[0] - 50, "the transcript takes the room (field centre %d → %d)" % (field.centre[0], now.centre[0]))
+            d.shot("3-no-sidebar", "--window", b.window()["id"], "--frame")
+            d.click(*side.centre)
+            nodes, ok = b.wait_nodes(lambda ns: new_chat(ns) is not None)
+            c.check(ok, "pressed again, the sessions come back")
+
+            print("panes stack")
+            if len(buttons) < 2:
+                absent("панели одна под другой: в строке заголовка одна панель (%s)" % names)
+            else:
+                for n in buttons:
+                    d.click(*n.centre)
+                    b.wait_nodes(lambda ns, n=n: any(h.name == n.name for h in pane_heads(ns, row, names)))
+                nodes = b.nodes()
+                heads = pane_heads(nodes, row, names)
+                most = min(len(buttons), 3)
+                c.check(len(heads) == most, "%d panes open at most: %s" % (most, [h.name for h in heads]))
+                c.check(len({h.x for h in heads}) == 1 and all(a.y < z.y for a, z in zip(heads, heads[1:])),
+                        "one under another in one column: %s" % heads)
+                d.shot("4-panes", "--window", b.window()["id"], "--frame")
+                if len(buttons) < 4:
+                    absent("четвёртая панель закрывает первую: панелей %d" % len(buttons))
+                else:
+                    c.check(buttons[0].name not in [h.name for h in heads], "the fourth closed the one opened first (%s)" % buttons[0].name)
+                for h in heads:
+                    d.click(*h.centre)
+                b.wait_nodes(lambda ns: not pane_heads(ns, row, names))
+
+            print("the title row moves the window")
+            nodes = b.nodes()
+            side = one(nodes, SIDEBAR, "toggle")
+            spot = (side.x + side.w + 60, side.centre[1])
+            under = [n for n in nodes if n.x <= spot[0] <= n.x + n.w and n.y <= spot[1] <= n.y + n.h and "frame" not in n.role]
+            before = frame(b.window())
+            c.check(spot[1] - before[1] > 6, "the spot is under the strip's 6 px resize band (%d px down)" % (spot[1] - before[1]))
+            if c.check(not under, "nothing is drawn at %d,%d of the title row: %s" % (spot[0], spot[1], under)):
+                r = d.ctl("gesture", '{"kind": "drag", "from": {"x": %d, "y": %d}, "to": {"x": %d, "y": %d}}'
+                          % (spot[0], spot[1], spot[0] + DRAG[0], spot[1] + DRAG[1]), "--pace", "fast", "--seed", "5")
+                d.settle()
+                after = frame(b.window())
+                moved = (round(after[0] - before[0]), round(after[1] - before[1]))
+                c.check(r.returncode == 0 and abs(moved[0] - DRAG[0]) <= 3 and abs(moved[1] - DRAG[1]) <= 3,
+                        "a drag there moved the window by %s (asked %s): %s" % (moved, DRAG, r.stderr.strip()))
+                c.check(abs(after[2] - before[2]) <= 1 and abs(after[3] - before[3]) <= 1, "and did not resize it: %s → %s" % (before[2:], after[2:]))
+
+            print("narrow windows")
+            if buttons:
+                d.click(*one(b.nodes(), buttons[0].name, "toggle").centre)
+                b.wait_nodes(lambda ns: pane_heads(ns, row, [buttons[0].name]))
+            b.place(40, 50, MIDDLE, HEIGHT)
+            nodes = b.nodes()
+            row = Row(one(nodes, SIDEBAR, "toggle") or side)
+            if buttons:
+                c.check(not pane_heads(nodes, row, names), "%d px: the panes hide" % MIDDLE)
+                c.check(any(n.checked for n in named(nodes, buttons[0].name)), "%d px: their button stays on" % MIDDLE)
+            c.check(new_chat(nodes) is not None, "%d px: the sessions still show" % MIDDLE)
+            d.shot("5-middle", "--window", b.window()["id"], "--frame")
+            b.place(40, 50, NARROW, HEIGHT)
+            nodes = b.nodes()
+            s = one(nodes, SIDEBAR, "toggle")
+            c.check(new_chat(nodes) is None, "%d px: the sessions hide" % NARROW)
+            c.check(s is not None and s.checked, "%d px: the sessions' button stays on" % NARROW)
+            c.check(one(nodes, FIELD) is not None, "%d px: the message field is there" % NARROW)
+            d.shot("6-narrow", "--window", b.window()["id"], "--frame")
+            b.place(40, 50, WIDE, HEIGHT)
+            nodes = b.nodes()
+            row = Row(one(nodes, SIDEBAR, "toggle") or side)
+            c.check(new_chat(nodes) is not None, "wide again: the sessions are back")
+            if buttons:
+                c.check(bool(pane_heads(nodes, row, [buttons[0].name])), "wide again: the pane is back")
+            c.check(b.p.poll() is None, "nova-brain is alive")
+
+            print("resizing the sessions column")
+            # Its top row ends 9 px before the edge; grab the 8 px band
+            # just outside it, below the title strip and inside the window.
+            original = new_chat(b.nodes())
+            if original:
+                for delta in (180, -100):
+                    start = new_chat(b.nodes())
+                    x, y = start.x + start.w + 5, start.centre[1]
+                    r = d.gesture({"kind": "drag", "from": {"x": x, "y": y},
+                                   "to": {"x": x + delta, "y": y}})
+                    nodes, ok = b.wait_nodes(lambda ns: new_chat(ns) and abs(new_chat(ns).w - start.w - delta) <= 2)
+                    c.check(r.returncode == 0 and ok, "dragging the edge changes width by %d px" % delta)
+                wider = new_chat(b.nodes())
+                c.check(abs(wider.w - original.w - 80) <= 2, "the sessions gain the dragged width")
+                d.shot("7-sidebar-wider", "--window", b.window()["id"], "--frame")
+                b.place(40, 50, 700, HEIGHT)
+                small = new_chat(b.nodes())
+                c.check(small is not None and small.w < wider.w, "a smaller window limits the column")
+                b.place(40, 50, WIDE, HEIGHT)
+                c.check(abs(new_chat(b.nodes()).w - wider.w) <= 2, "a wider window restores the preferred width")
+                side = one(b.nodes(), SIDEBAR, "toggle")
+                d.click(*side.centre)
+                c.check(new_chat(b.nodes()) is None, "the resized sidebar hides")
+                d.click(*side.centre)
+                c.check(abs(new_chat(b.nodes()).w - wider.w) <= 2, "showing it restores its width")
+                state = os.path.join(d.home, "state", "nova", "brain-sidebar-width.json")
+                c.check(wait_for(lambda: os.path.exists(state)), "the width is saved after release")
+                if os.path.exists(state):
+                    with open(state) as f:
+                        c.check(json.load(f) == 352, "the saved preferred width is 352 px")
+                b.close()
+                b.p.terminate()
+                b.p.wait()
+                wait_for(lambda: b.window() is None, alive=d.alive)
+                c.check(bool(b.open(["--session", "4"])), "the window reopens")
+                b.place(40, 50, WIDE, HEIGHT)
+                restored = new_chat(b.nodes())
+                c.check(restored is not None and abs(restored.w - wider.w) <= 2, "the width survives reopening")
+
+        finally:
+            b.close()
+    metric("brain_layout_skipped", len(skipped), "count")
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

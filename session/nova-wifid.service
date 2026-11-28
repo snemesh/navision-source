@@ -1,0 +1,24 @@
+# NovaOS's Wi-Fi service (crates/nova-wifid): searches for networks and joins
+# them as root for NovaOS's control centre. D-Bus starts it on the first call
+# to org.novaos.Wifi1 (org.novaos.Wifi1.service); it stops by itself after a
+# few idle seconds. Installed with scripts/install-wifi.
+[Unit]
+Description=NovaOS Wi-Fi joining service
+After=dbus.service
+
+[Service]
+Type=dbus
+BusName=org.novaos.Wifi1
+ExecStart=/usr/local/libexec/nova-wifid
+# Its sockets to wpa_supplicant live here.
+RuntimeDirectory=nova-wifid
+RuntimeDirectoryMode=0700
+# It writes /etc/netplan/90-nova-wifi.yaml and runs `netplan generate`, which
+# writes under /run and asks systemd to reload; nothing else is written.
+ProtectSystem=strict
+ReadWritePaths=/etc/netplan /run
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+UMask=0077

@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""«Доска проекта» in the Помощник of a NovaOS copy of one's own
+(`scripts/nova-sandbox`, `docs/brain-ui/board.md`), on that copy's real
+nova-agentd: a project «Сайт» whose dispatcher and task run on
+`scripts/fake-acp-agent` (no model, no subscription), a plan of three
+works, the first one's task at work. Then, in the window as a person:
+
+- the page opens (`nova-brain --board ID`): the goal, the plan, the notes;
+- a work's row opens its panel; its title changed there and saved reaches
+  the service, and the project's dispatcher is told what the user changed;
+- a note typed, made a finding for w1 and written reaches the service as
+  the user's, and w1's task is told it by the service;
+- the goal written on the page reaches the service;
+- the same page in the dark theme;
+- every work ended: the empty plan's words with «Показать завершённые»
+  under them (light, dark, a narrow window), then the ended works shown.
+
+Frames of each step in OUT_DIR, with the fake agents' log. Run inside the
+copy, never on the user's desktop:
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp -p nova-agentd --bins
+    scripts/nova-sandbox start NAME --build DIR
+    scripts/nova-sandbox run NAME -- scripts/brain-board-look OUT_DIR
+
+It writes the copy's agents.json (the fake agent) and restarts the copy's
+service. Exit 1 when a step fails.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from brain_desk import parse_tree  # noqa: E402
+from headless_desk import Mcp, wait_for  # noqa: E402
+import importlib.machinery  # noqa: E402
+import importlib.util  # noqa: E402
+
+WINDOW = (40, 40, 1500, 940)
+
+
+def script(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(HERE, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+acp = script("check-brain-acp")
+
+
+class Copy:
+    """The sandbox this runs in, as the desk helpers want it: its env, its build, a folder for frames."""
+
+    def __init__(self, out):
+        self.env = dict(os.environ)
+        self.out = out
+        self.build = os.environ["NOVA_SANDBOX_BUILD"]
+        self.runtime = os.environ["XDG_RUNTIME_DIR"]
+
+    def ctl(self, *args):
+        return subprocess.run([os.path.join(self.build, "nova-ctl"), *map(str, args)], env=self.env, capture_output=True, text=True)
+
+    def windows(self):
+        try:
+            return json.loads(self.ctl("windows", "--json").stdout)
+        except json.JSONDecodeError:
+            return []
+
+    def settle(self):
+        self.ctl("settle")
+
+
+def prompts(fake_log):
+    """What the fake agents were told: (their session, the words) of every turn."""
+    if not os.path.exists(fake_log):
+        return []
+    with open(fake_log) as file:
+        messages = [json.loads(line) for line in file if line.strip()]
+    return [(m["params"]["sessionId"], "".join(p.get("text", "") for p in m["params"]["prompt"]))
+            for m in messages if m.get("method") == "session/prompt"]
+
+
+def main():
+    if not os.environ.get("NOVA_SANDBOX"):
+        raise SystemExit("run it inside a copy: scripts/nova-sandbox run NAME -- scripts/brain-board-look OUT_DIR")
+    out = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="brain-board-look-"))
+    os.makedirs(out, exist_ok=True)
+    copy = Copy(out)
+    work = os.path.join(os.environ.get("NOVA_SANDBOX_HOME", out), "work", "site")
+    os.makedirs(work, exist_ok=True)
+    # The agents' cage lets them write in their project's folder: their log is kept there, copied out at the end.
+    fake_log = os.path.join(work, ".fake-acp.log")
+    if os.path.exists(fake_log):
+        os.remove(fake_log)
+    failed = []
+
+    def check(label, ok):
+        print(("ok   " if ok else "FAIL ") + label, flush=True)
+        if not ok:
+            failed.append(label)
+        return ok
+
+    # The copy's service on the fake agent: a restart reads agents.json.
+    config = os.path.join(os.environ["XDG_CONFIG_HOME"], "nova")
+    os.makedirs(config, exist_ok=True)
+    agents = {"github": "off", "agents": [{"id": "fake-acp", "label": "Fake ACP", "command": sys.executable, "args": [acp.FAKE],
+                                           "modes": {"auto": "yolo"}, "env": {"FAKE_ACP_LOG": fake_log}}]}
+    with open(os.path.join(config, "agents.json"), "w") as file:
+        json.dump(agents, file)
+    # nova-sandbox itself runs outside the copy: its state and systemd --user are the machine user's.
+    outside = {"HOME": os.environ["HOME"], "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "XDG_RUNTIME_DIR": "/run/user/%d" % os.getuid()}
+    subprocess.run([os.path.join(HERE, "nova-sandbox"), "agents", os.environ["NOVA_SANDBOX"], "restart"], check=True, env=outside)
+    sock = os.path.join(copy.runtime, "nova", "agent.sock")
+
+    def link():
+        try:
+            return acp.Link(sock)
+        except OSError:
+            return None
+    service = wait_for(link, 30)
+    if not check("the copy's service listens", service is not None):
+        return 1
+
+    roles = {"dispatcher": {"provider": "fake-acp"}, "tasks": {"provider": "fake-acp"}}
+    project = service.ask({"op": "save_project", "project": {"name": "Сайт", "folders": [work], "roles": roles}})["project"]
+    pid = project["id"]
+    disp = service.ask({"op": "dispatcher", "project": pid})["id"]
+
+    def board(ask):
+        return service.ask({"op": "board", "project": pid, "ask": ask})
+
+    board({"what": "plan", "goal": "Страницы сайта открываются за секунду"})
+    board({"what": "plan", "item": {"title": "Кэш страниц", "goal": "Страница берётся из кэша", "done_when": "второй заход быстрее 100 мс",
+                                    "owns": ["web/cache"]}})
+    board({"what": "plan", "item": {"title": "Клиент читает кэш", "goal": "Клиент спрашивает кэш первым", "owns": ["web/client"], "after": ["w1"]}})
+    board({"what": "plan", "item": {"title": "Замер скорости", "owns": ["scripts/bench"], "after": ["w2"]}})
+    task = service.ask({"op": "create", "provider": "fake-acp", "cwd": work, "model": None, "autonomy": "auto", "role": "chat"})["id"]
+    check("w1 is given to a task", board({"what": "start", "item": "w1", "id": task}).get("kind") == "board")
+    watch = acp.Watch(sock, task)
+    service.ask({"op": "say", "id": task, "text": "Сделай кэш страниц"})
+    watch.until("the task's first turn", acp.kind("turn_finished"))
+
+    brain = subprocess.Popen([os.path.join(copy.build, "nova-brain"), "--board", pid], env=copy.env,
+                             stdout=open(os.path.join(out, "nova-brain.log"), "w"), stderr=subprocess.STDOUT)
+    win = wait_for(lambda: next((w for w in copy.windows() if w.get("app_id") == "nova-brain"), None), 30)
+    if not check("the window opens", win is not None):
+        return 1
+    copy.ctl("move", win["id"], *WINDOW)
+    copy.settle()
+    mcp = Mcp(copy, os.path.join(copy.build, "nova-mcp"))
+
+    def nodes():
+        return parse_tree(mcp.call("ui_tree", window_id=win["id"]))
+
+    def find(pred, what):
+        found = wait_for(lambda: next((n for n in nodes() if pred(n)), None), 10)
+        if found is None:
+            check("the window shows %s" % what, False)
+            with open(os.path.join(out, "tree.txt"), "a") as file:
+                file.write("--- looking for %s\n%s\n" % (what, "\n".join(repr(n) + " role=" + n.role for n in nodes())))
+        return found
+
+    def press(pred, what):
+        n = find(pred, what)
+        if n is not None:
+            mcp.call("ui_act", window_id=win["id"], text=n.name, role=n.role)
+            copy.settle()
+        return n is not None
+
+    def fill(label, text):
+        n = find(lambda n: n.name == label and n.role in ("text", "entry", "text field"), "the field «%s»" % label)
+        if n is not None:
+            mcp.call("ui_act", window_id=win["id"], text=n.name, role=n.role, action="set_text", value=text)
+            copy.settle()
+
+    def shot(name, caption):
+        copy.ctl("pointer", 1500, 990)
+        copy.settle()
+        copy.ctl("screenshot", os.path.join(out, name + ".png"), "--window", win["id"], "--frame")
+        print("  shot %s.png — %s" % (name, caption))
+
+    check("the page shows the plan", find(lambda n: n.name.startswith("w2 · Клиент читает кэш"), "w2's row") is not None)
+    shot("b1-page", "the goal, the plan with w1 at its task, the notes")
+
+    # A work's panel: its title changed, saved.
+    press(lambda n: n.name.startswith("w2 · Клиент читает кэш"), "w2's row")
+    shot("b2-panel", "w2's panel beside the plan")
+    fill("Название", "Клиент берёт страницы из кэша")
+    press(lambda n: n.name == "Сохранить" and "button" in n.role, "«Сохранить»")
+    seen = board({"what": "read"})["board"]
+    check("the title saved in the panel reaches the service", seen["works"][1]["item"]["title"] == "Клиент берёт страницы из кэша")
+    heard = acp.Watch(sock, disp)
+    said = "человек поправил план — изменена работа w2 «Клиент берёт страницы из кэша»"
+    for _ in range(3):
+        if any(said in text for _, text in prompts(fake_log)):
+            break
+        heard.until("the dispatcher's turn", acp.kind("turn_finished"))
+    check("the project's dispatcher is told what the user changed", any(said in text for _, text in prompts(fake_log)))
+
+    # A note: typed, a finding for w1, written.
+    fill("Заметки", "Ключ кэша — путь страницы без параметров")
+    press(lambda n: n.name == "Это: находка", "«находка»")
+    press(lambda n: n.name.startswith("для w1"), "«для w1»")
+    press(lambda n: n.name == "Записать", "«Записать»")
+    notes = board({"what": "read"})["board"]["notes"]
+    mine = [t["note"] for t in notes if t["note"]["text"].startswith("Ключ кэша")]
+    check("the note reaches the service as the user's", len(mine) == 1 and "session" not in mine[0].get("author", {})
+          and mine[0]["kind"] == "finding" and mine[0]["for"] == ["w1"])
+    told = "находка #%d для w1: «Ключ кэша — путь страницы без параметров»" % (mine[0]["id"] if mine else 0)
+    for _ in range(3):
+        if any(sid and told in text for sid, text in prompts(fake_log)):
+            break
+        watch.until("w1's task's turn on the note", acp.kind("turn_finished"))
+    check("w1's task is told the note by the service", any(told in text for _, text in prompts(fake_log)))
+    shot("b3-note", "the note written, under the field")
+
+    # The goal.
+    press(lambda n: n.name == "Изменить цель проекта", "the goal")
+    fill("Цель проекта", "Страницы сайта открываются быстрее секунды")
+    press(lambda n: n.name == "Сохранить" and "button" in n.role, "«Сохранить» of the goal")
+    check("the goal written on the page reaches the service", board({"what": "read"})["board"]["goal"] == "Страницы сайта открываются быстрее секунды")
+    shot("b4-goal", "the new goal")
+
+    copy.ctl("theme", "dark")
+    copy.settle()
+    shot("b5-dark", "the page in the dark theme")
+    press(lambda n: n.name.startswith("w1 · Кэш страниц"), "w1's row")
+    shot("b6-dark-panel", "w1's panel: its task at work, its goal the task's")
+    copy.ctl("theme", "light")
+    press(lambda n: n.name.startswith("w1 · Кэш страниц"), "w1's row again: its panel closes")
+
+    # Every work ended (#2842): the empty plan's words, and «Показать завершённые» under them, not on them.
+    for item in ("w3", "w2", "w1"):
+        board({"what": "plan", "drop": item, "why": "проверка пустого плана"})
+
+    def apart(a, b):
+        return a.y + a.h <= b.y or b.y + b.h <= a.y or a.x + a.w <= b.x or b.x + b.w <= a.x
+
+    def ended_plan(shot_name, caption):
+        words = find(lambda n: n.name.startswith("Все работы завершены"), "the empty plan's words")
+        more = find(lambda n: n.name == "Показать завершённые (3)", "«Показать завершённые (3)»")
+        if words is not None and more is not None:
+            check("%s: the button lies under the empty plan's words, not on them" % shot_name, apart(words, more) and more.y >= words.y + words.h)
+        shot(shot_name, caption)
+
+    ended_plan("b7-ended", "every work ended: the words, the button under them")
+    copy.ctl("theme", "dark")
+    copy.settle()
+    ended_plan("b8-ended-dark", "the same in the dark theme")
+    copy.ctl("theme", "light")
+    copy.ctl("move", win["id"], 40, 40, 620, 700)
+    copy.settle()
+    ended_plan("b9-ended-narrow", "the same in a narrow window")
+    copy.ctl("move", win["id"], *WINDOW)
+    copy.settle()
+    press(lambda n: n.name == "Показать завершённые (3)", "«Показать завершённые (3)»")
+    hide = find(lambda n: n.name == "Скрыть завершённые", "«Скрыть завершённые»")
+    last = find(lambda n: n.name.startswith("w3 · Замер скорости"), "the ended w3's row")
+    if hide is not None and last is not None:
+        check("the ended works are shown, «Скрыть завершённые» under the last of them", hide.y >= last.y + last.h - 1)
+    shot("b10-ended-shown", "the ended works shown, «Скрыть завершённые» under them")
+
+    mcp.close()
+    brain.terminate()
+    if os.path.exists(fake_log):
+        with open(fake_log) as src, open(os.path.join(out, "fake.log"), "w") as dst:
+            dst.write(src.read())
+    print("%d failed; frames in %s" % (len(failed), out))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

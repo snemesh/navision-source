@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check minimizing against a headless NovaOS: a window's «—» sends it
+into the dock (flying there, a frame of the flight is kept), its dock icon
+brings it back where it was and sends it into the dock again while it is
+in front (a second click brings it back), Super+H minimizes the focused window and
+`nova-ctl focus` brings it back too; the control socket says which windows
+are minimized all along.
+
+The window is the test client of `crates/nova-comp/examples/pointer_client.rs`
+with NovaOS's frame (`--server-frame`); its app id has no dock icon of its
+own, so it gets one after the separator, third from the dock's right end.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example pointer_client
+    scripts/check-minimize [OUT_DIR]
+
+Frames stay in OUT_DIR (a temporary directory by default). The binaries come
+from $CARGO_TARGET_DIR (else target/). Needs a GPU render node.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_png import Png  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+CLIENT = os.path.join(TARGET, "release", "examples", "pointer_client")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-minimize-")
+os.makedirs(OUT, exist_ok=True)
+
+SHELL = json.load(open(os.path.join(ROOT, "design", "tokens.json")))["shell"]
+SIZE = (1920, 1080)
+TITLEBAR = 44
+FRAME = (300, 150, 900, 600)
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def minimize_button(x, y, w):
+    """The middle of a window's «—»: left of □ and ×, CONTROL_GAP apart."""
+    control, gap = SHELL["windowControl"], 6
+    close = x + w - 10 - control
+    return close - 2 * (gap + control) + control / 2, y + TITLEBAR / 2
+
+
+def dock_icon_of_a_running_app():
+    """The middle of the icon after the first separator when one app runs:
+    seven apps, |, the running one, |, Помощник, Программы."""
+    icon, gap, pad = SHELL["dockIcon"], SHELL["dockGap"], SHELL["dockPad"]
+    width = pad * 2 + 10 * icon + 2 + 11 * gap
+    right = SIZE[0] / 2 + width / 2 - pad
+    x = right - 2 * icon - 3 * gap - 1 - icon / 2
+    y = SIZE[1] - SHELL["dockBottom"] - SHELL["dockHeight"] / 2
+    return x, y
+
+
+class Desktop:
+    """A headless NovaOS of its own (the desktop on the monitor is never touched)."""
+
+    def __init__(self):
+        self.socket = "wayland-minicheck-%d" % os.getpid()
+        conf = tempfile.mkdtemp(prefix="check-minimize-conf-")
+        os.makedirs(os.path.join(conf, "config", "nova"))
+        os.makedirs(os.path.join(conf, "state"))
+        with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+            json.dump({"theme": "light", "dust": False}, f)
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(name, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+        self.log = open(os.path.join(OUT, "nova-comp.log"), "w")
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "%dx%d" % SIZE], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket)
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        self.clients = []
+        time.sleep(1.0)
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *map(str, args)], env=self.env, capture_output=True, text=True, timeout=30)
+
+    def window(self, title):
+        try:
+            windows = json.loads(self.ctl("windows", "--json").stdout)
+        except json.JSONDecodeError:
+            return None
+        return next((w for w in windows if w["title"] == title), None)
+
+    def open(self, title):
+        self.clients.append(subprocess.Popen([CLIENT, "--server-frame", "--title", title, "--for", "120"], env=self.env,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        until = time.time() + 10
+        while time.time() < until:
+            w = self.window(title)
+            if w:
+                self.ctl("move", w["id"], *FRAME)
+                time.sleep(0.6)
+                return w["id"]
+            time.sleep(0.1)
+        raise SystemExit("%s never showed a window" % title)
+
+    def click(self, x, y):
+        self.ctl("pointer", round(x), round(y))
+        time.sleep(0.25)
+        self.ctl("pointer", round(x), round(y), "--click")
+
+    def shot(self, name):
+        path = os.path.join(OUT, name + ".png")
+        p = self.ctl("screenshot", path)
+        check(p.returncode == 0, "%s captured %s" % (name, (p.stdout + p.stderr).strip()))
+        return Png(path) if p.returncode == 0 else None
+
+    def finish(self):
+        for p in self.clients:
+            p.kill()
+        self.comp.kill()
+        self.comp.wait()
+        self.log.close()
+
+
+def diff(a, b, box):
+    """Mean difference per channel of two frames over `box` (every 4th pixel)."""
+    x0, y0, x1, y1 = box
+    total = n = 0
+    for y in range(y0, y1, 4):
+        for x in range(x0, x1, 4):
+            total += sum(abs(p - q) for p, q in zip(a.rgba(x, y)[:3], b.rgba(x, y)[:3]))
+            n += 3
+    return total / max(n, 1)
+
+
+def main():
+    d = Desktop()
+    try:
+        x, y, w, h = FRAME
+        body = (x + 40, y + 80, x + w - 40, y + h - 40)
+        wid = d.open("Свернуть меня")
+        before = d.shot("1-before")
+
+        print("«—» on the title bar")
+        d.click(*minimize_button(x, y, w))
+        time.sleep(0.12)
+        flight = d.shot("2-flight")
+        time.sleep(0.8)
+        win = d.window("Свернуть меня")
+        check(win and win["minimized"] and not win["focused"], "the socket says minimized, not focused: %s" % win)
+        gone = d.shot("3-minimized")
+        check(diff(before, gone, body) > 8, "the window is off the screen (%.1f)" % diff(before, gone, body))
+        # Mid-flight the picture is somewhere between its place and the dock.
+        path = (x, y, SIZE[0] // 2 + 300, SIZE[1] - 20)
+        check(diff(flight, gone, path) > 0.5, "a frame of the flight shows it on its way (%.2f)" % diff(flight, gone, path))
+
+        print("its dock icon")
+        d.click(*dock_icon_of_a_running_app())
+        time.sleep(0.8)
+        win = d.window("Свернуть меня")
+        check(win and not win["minimized"] and win["focused"], "back and focused: %s" % win)
+        f = win["frame"] if win else {}
+        check(win and (round(f["x"]), round(f["y"]), round(f["w"]), round(f["h"])) == FRAME, "where it was: %s" % f)
+        back = d.shot("4-back")
+        check(diff(before, back, body) < 4, "drawn as before (%.1f)" % diff(before, back, body))
+
+        print("its dock icon again, while it is in front")
+        d.click(*dock_icon_of_a_running_app())
+        time.sleep(0.8)
+        win = d.window("Свернуть меня")
+        check(win and win["minimized"], "the icon of the window in front minimizes it: %s" % win)
+        d.click(*dock_icon_of_a_running_app())
+        time.sleep(0.8)
+        win = d.window("Свернуть меня")
+        check(win and not win["minimized"] and win["focused"], "and the next click brings it back: %s" % win)
+
+        print("Super+H and nova-ctl focus")
+        p = d.ctl("gesture", json.dumps({"kind": "keys", "combo": "super+h"}))
+        time.sleep(0.8)
+        win = d.window("Свернуть меня")
+        check(win and win["minimized"], "Super+H minimizes the focused window: %s %s" % (win, (p.stdout + p.stderr).strip()))
+        d.ctl("focus", wid)
+        time.sleep(0.8)
+        win = d.window("Свернуть меня")
+        check(win and not win["minimized"] and win["focused"], "nova-ctl focus brings it back: %s" % win)
+
+        print("nova-ctl minimize")
+        d.ctl("minimize", wid)
+        time.sleep(0.8)
+        listed = d.ctl("windows").stdout
+        check("_" in next((line for line in listed.splitlines() if "Свернуть меня" in line), ""), "nova-ctl windows marks it: %s" % listed.strip())
+    finally:
+        d.finish()
+    print("frames in", OUT)
+    if failures:
+        print("%d failed" % len(failures))
+        sys.exit(1)
+
+
+main()

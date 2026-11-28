@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the control centre's system state (Wi-Fi, Bluetooth, sound,
+brightness, batteries, watts) through the control socket of headless NovaOS
+instances: `nova-sysd` starts only when the state is wanted, answers in its
+fake mode (the headless backend never touches the real radios or volume),
+makes changes, and is stopped once nothing wants it.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-sysd
+    scripts/check-system
+
+The binaries come from $CARGO_TARGET_DIR (else target/).
+"""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import judges_time, wait_for  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+# nova-comp stops the service this long after the last want (system::IDLE).
+IDLE = 10
+CONF = tempfile.mkdtemp(prefix="system-conf-")
+os.makedirs(os.path.join(CONF, "config", "nova"))
+os.makedirs(os.path.join(CONF, "state"))
+with open(os.path.join(CONF, "config", "nova", "settings.json"), "w") as f:
+    json.dump({"dust": False, "motion": False, "theme": "light"}, f)
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def setting(name, want, timeout=5.0):
+    """settings.json's `name`, once it is `want` (or the time is up): NovaOS
+    writes the file a moment after the change, off its main thread
+    (`nova-comp/src/fs/disk.rs`)."""
+    until = time.time() + timeout
+    while True:
+        with open(os.path.join(CONF, "config", "nova", "settings.json")) as f:
+            value = json.load(f).get(name)
+        if value == want or time.time() > until:
+            return value
+        time.sleep(0.05)
+
+
+class Run:
+    """One headless NovaOS on a socket of its own."""
+
+    def __init__(self, name, **env_extra):
+        self.socket = "wayland-syscheck-%d-%s" % (os.getpid(), name)
+        env = dict(os.environ)
+        env.pop("NOVA_COMP_SOCKET", None)
+        env.pop("WAYLAND_DISPLAY", None)
+        env.pop("NOVA_SYSD_FAKE", None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(CONF, "config"), XDG_STATE_HOME=os.path.join(CONF, "state"))
+        env.update(env_extra)
+        self.log = tempfile.NamedTemporaryFile(prefix="system-%s-" % name, suffix=".log", delete=False)
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "1280x800", "--scale", "1"], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.sock = os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket)
+        self.env = dict(env, NOVA_COMP_SOCKET=self.sock)
+        until = time.time() + 15
+        while not os.path.exists(self.sock):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("%s: nova-comp did not start, see %s" % (name, self.log.name))
+            time.sleep(0.05)
+
+    def ipc(self, req):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(10)
+        s.connect(self.sock)
+        s.sendall((json.dumps(req) + "\n").encode())
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = s.recv(1 << 20)
+            if not chunk:
+                break
+            data += chunk
+        s.close()
+        return json.loads(data)
+
+    def ctl(self, *args):
+        p = subprocess.run([CTL, *args], env=self.env, capture_output=True, text=True, timeout=30)
+        return p.returncode, p.stdout + p.stderr
+
+    def services(self):
+        """The nova-sysd children of this compositor."""
+        p = subprocess.run(["pgrep", "-P", str(self.comp.pid), "-x", "nova-sysd"], capture_output=True, text=True)
+        return [int(pid) for pid in p.stdout.split()]
+
+    def finish(self):
+        self.comp.terminate()
+        try:
+            self.comp.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.comp.kill()
+
+
+def laptop():
+    print("laptop (the kit's)")
+    r = Run("laptop")
+    try:
+        time.sleep(1)
+        check(r.services() == [], "nothing runs until the state is wanted")
+        t0 = time.time()
+        state = r.ipc({"op": "system"})
+        took = time.time() - t0
+        check(state.get("kind") == "system", "the state comes back: %s" % state.get("kind"))
+        s = state.get("state", {})
+        check(all(s.get(k, {}).get("status") == "ready" for k in ("wifi", "bluetooth", "sound", "brightness", "batteries")), "every part is read")
+        check(s.get("wifi", {}).get("value", {}).get("network") == "Nova Studio", "the fake Wi-Fi network")
+        # On the software renderer (the CI VM) the machine's load sets this,
+        # not NovaOS (`judges_time`): told there, judged on a GPU.
+        if judges_time():
+            check(took < 3, "answered in %.2f s" % took)
+        else:
+            print("  info  answered in %.2f s — software render, not judged" % took)
+        check(len(r.services()) == 1, "one nova-sysd while it is wanted")
+
+        check(r.ipc({"op": "set_system", "change": {"volume": 30}}) == {"kind": "ok"}, "a volume change is made")
+        check(r.ipc({"op": "system"})["state"]["sound"]["value"]["volume"] == 30, "and shows")
+        check(r.ipc({"op": "set_system", "change": {"wifi": False}}) == {"kind": "ok"}, "Wi-Fi off")
+        wifi = r.ipc({"op": "system"})["state"]["wifi"]["value"]
+        check(wifi["on"] is False and wifi.get("network") is None, "off forgets the network")
+        bad = r.ipc({"op": "set_system", "change": {"radio": True}})
+        check(bad.get("kind") == "error", "an unknown change is refused")
+
+        code, out = r.ctl("system")
+        check(code == 0 and "sound       30%" in out, "nova-ctl system: %s" % out.strip().splitlines()[2:3])
+
+        sound = r.ipc({"op": "system"})["state"]["sound"]["value"]
+        check([o["id"] for o in sound.get("outputs", [])] == [31, 32, 33], "the outputs: %s" % sound.get("outputs"))
+        check(r.ipc({"op": "set_system", "change": {"output": 32}}) == {"kind": "ok"}, "sound goes to another output")
+        sound = r.ipc({"op": "system"})["state"]["sound"]["value"]
+        check(sound["output"] == "Монитор LG" and [o["current"] for o in sound["outputs"]] == [False, True, False], "and it is the current one")
+        check(r.ipc({"op": "set_system", "change": "toggle_mute"}) == {"kind": "ok"}, "a mute toggled")
+        check(r.ipc({"op": "system"})["state"]["sound"]["value"]["muted"] is True, "muted")
+        check(r.ipc({"op": "set_system", "change": {"volume_step": 5}}) == {"kind": "ok"}, "a step up")
+        sound = r.ipc({"op": "system"})["state"]["sound"]["value"]
+        check(sound["volume"] == 35 and sound["muted"] is False, "up 5 and unmuted: %s %s" % (sound["volume"], sound["muted"]))
+        code, out = r.ctl("system")
+        check(code == 0 and "*32 Монитор LG (HDMI)" in out, "nova-ctl system lists the outputs")
+        # The inputs: the microphones, the headphones' among them.
+        check([(i["id"], i["kind"], i["current"]) for i in sound.get("inputs", [])] == [(41, "builtin", True), (42, "usb", False), (43, "bluetooth", False)],
+              "the inputs: %s" % sound.get("inputs"))
+        check(r.ipc({"op": "set_system", "change": {"input": 43}}) == {"kind": "ok"}, "recording moves to the headphones' microphone")
+        inputs = r.ipc({"op": "system"})["state"]["sound"]["value"].get("inputs", [])
+        check([i["current"] for i in inputs] == [False, False, True], "and it is the current one: %s" % inputs)
+        chose, _ = r.ctl("system", "input", "41")
+        listed_code, listed = r.ctl("system")
+        check(chose == 0 and listed_code == 0 and "*41 Встроенный микрофон (Встроенный), 42 HyperX QuadCast (USB), 43 Наушники Sails (Bluetooth)" in listed,
+              "nova-ctl system input 41 and its list: %s" % [l for l in listed.splitlines() if l.startswith("inputs")])
+        # The programs that play: Chrome stuck low (#1353), music the voice lowers now.
+        streams = {p["id"]: p for p in sound.get("streams", [])}
+        check(sorted(streams) == [90, 91], "the programs' streams: %s" % sound.get("streams"))
+        check(streams.get(90, {}).get("volume") == 20 and not streams.get(90, {}).get("ducked"), "Chrome at 20 %, not lowered by the voice")
+        check(streams.get(91, {}).get("ducked") is True, "the music lowered by the voice")
+        check("90 Google Chrome 20% suspiciously quiet" in out and "lowered by the voice" in out, "nova-ctl system lists the streams")
+        check(r.ipc({"op": "set_system", "change": {"stream_volume": {"id": 90, "volume": 100}}}) == {"kind": "ok"}, "Chrome back to 100 %")
+        check(r.ipc({"op": "set_system", "change": {"stream_muted": {"id": 91, "muted": True}}}) == {"kind": "ok"}, "the music muted")
+        streams = {p["id"]: p for p in r.ipc({"op": "system"})["state"]["sound"]["value"].get("streams", [])}
+        check(streams.get(90, {}).get("volume") == 100 and streams.get(91, {}).get("muted") is True, "and both show: %s" % list(streams.values()))
+        code, out = r.ctl("system", "stream", "90", "40")
+        streams = {p["id"]: p for p in r.ipc({"op": "system"})["state"]["sound"]["value"].get("streams", [])}
+        check(code == 0 and streams.get(90, {}).get("volume") == 40, "nova-ctl system stream 90 40: %s" % out.strip())
+        code, out = r.ctl("system", "brightness", "45")
+        check(code == 0, "nova-ctl system brightness 45")
+        check(r.ipc({"op": "system"})["state"]["brightness"]["value"]["percent"] == 45, "brightness follows")
+
+        time.sleep(IDLE + 2)
+        check(r.services() == [], "stopped %d s after the last want" % IDLE)
+        check(r.ipc({"op": "system"}).get("kind") == "system", "and started again when wanted")
+        check(len(r.services()) == 1, "one service again")
+    finally:
+        r.finish()
+
+
+def control():
+    print("the control centre (its keys, as an agent presses them)")
+    r = Run("control")
+    try:
+        key = lambda k: r.ipc({"op": "control", "key": k})
+        check(r.ipc({"op": "control", "open": True}) == {"kind": "ok"}, "it opens")
+        time.sleep(0.5)
+        check(len(r.services()) == 1, "and holds nova-sysd")
+        # The first arrow shows the ring on the network tile; Enter steps in, Enter
+        # on Wi-Fi opens its sheet; there an arrow lands on the switch and Enter flips it.
+        for k in ("down", "enter", "enter", "down", "enter"):
+            key(k)
+        time.sleep(0.3)
+        check(r.ipc({"op": "system"})["state"]["wifi"]["value"]["on"] is False, "the Wi-Fi sheet's switch turns it off")
+        # Esc closes the sheet (the ring back on the tile); down to the sliders, in, two steps right.
+        for k in ("escape", "down", "enter", "right", "right"):
+            key(k)
+        time.sleep(0.3)
+        check(r.ipc({"op": "system"})["state"]["sound"]["value"]["volume"] == 72, "the arrows move the volume by 5")
+        # Enter on the volume opens Звук: «Выход | Вход» first, then the switch that mutes,
+        # the next row is another output.
+        for k in ("enter", "down", "down", "enter", "down", "enter"):
+            key(k)
+        time.sleep(0.3)
+        sound = r.ipc({"op": "system"})["state"]["sound"]["value"]
+        check(sound["muted"] is True, "the Звук sheet's switch mutes")
+        check(sound["output"] == "Монитор LG", "and its row sends sound to the monitor: %s" % sound["output"])
+        # Under the outputs (the other two now), Chrome's «Вернуть 100%» first: it was stuck at 20 %.
+        for k in ("down", "down", "enter"):
+            key(k)
+        chrome_at = lambda: [p for p in r.ipc({"op": "system"})["state"]["sound"]["value"].get("streams", []) if p["id"] == 90]
+        chrome = wait_for(lambda: (lambda c: c if c and c[0]["volume"] == 100 else None)(chrome_at())) or chrome_at()
+        check(chrome and chrome[0]["volume"] == 100, "«Вернуть 100%%» on the Звук sheet brings Chrome back: %s" % chrome)
+        # Up to «Выход | Вход» (Chrome's «Вернуть 100%» is gone): Enter turns the sheet to the
+        # inputs, the ring stays on the switch between the sides; the next row is HyperX's microphone.
+        for k in ("up", "up", "up", "up", "enter", "down", "enter"):
+            key(k)
+        current = lambda: [i["id"] for i in r.ipc({"op": "system"})["state"]["sound"]["value"].get("inputs", []) if i["current"]]
+        mic = wait_for(lambda: (lambda c: c if c == [42] else None)(current())) or current()
+        check(mic == [42], "the Вход side of Звук chooses the microphone: %s" % mic)
+        # Esc closes the sheet, the ring back on the sliders; over to Фокус, its sheet, the second mode («Работа»).
+        for k in ("escape", "up", "right", "enter", "down", "down", "enter", "escape"):
+            key(k)
+        focus = setting("focus_mode", "work")
+        check(focus == "work", "the Фокус sheet sets «Работа»: %s" % focus)
+        check(r.ipc({"op": "set_focus", "on": True}) == {"kind": "ok"}, "Фокус from the socket")
+        key("escape")
+        key("escape")
+        time.sleep(IDLE + 2)
+        check(r.services() == [], "closed with Esc, it lets the service go %d s later" % IDLE)
+    finally:
+        r.finish()
+
+
+def keys():
+    print("the volume keys")
+    r = Run("keys")
+    try:
+        press = lambda combo: r.ctl("gesture", json.dumps({"kind": "keys", "combo": combo}))
+        check(r.services() == [], "nothing runs before a key")
+        code, out = press("volumeup")
+        check(code == 0, "volume up pressed: %s" % out.strip())
+        time.sleep(1.5)
+        check(len(r.services()) == 1, "the key starts nova-sysd")
+        check(r.ipc({"op": "system"})["state"]["sound"]["value"]["volume"] == 67, "up by 5 from 62")
+        press("mute")
+        time.sleep(0.5)
+        check(r.ipc({"op": "system"})["state"]["sound"]["value"]["muted"] is True, "mute mutes")
+        press("volumedown")
+        time.sleep(0.5)
+        sound = r.ipc({"op": "system"})["state"]["sound"]["value"]
+        check(sound["volume"] == 62 and sound["muted"] is True, "down by 5 and still muted: %s %s" % (sound["volume"], sound["muted"]))
+        with open(r.log.name) as f:
+            log = f.read()
+        check("panicked" not in log, "no panic in the compositor's log")
+    finally:
+        r.finish()
+
+
+def popover():
+    print("the top bar's speaker (its popover, clicked and keyed)")
+    r = Run("pop")
+    try:
+        key = lambda k: r.ipc({"op": "control", "key": k})
+        # The left pill's third icon (System Brain, Wi-Fi, sound: `top_bar.rs`), 12 px in
+        # from a pill 12 px in from the screen's edge, 16 px icons 14 apart.
+        code, out = r.ctl("gesture", json.dumps({"kind": "click", "at": {"x": 12 + 12 + 2 * (16 + 14) + 8, "y": 25}}), "--pace", "instant")
+        check(code == 0, "the speaker clicked: %s" % out.strip())
+        time.sleep(1)
+        check(len(r.services()) == 1, "the popover holds nova-sysd")
+        # The ring on the switch, then the volume: → turns it up; down to the monitor, Enter.
+        for k in ("down", "down", "right"):
+            key(k)
+        time.sleep(0.3)
+        sound = r.ipc({"op": "system"})["state"]["sound"]["value"]
+        check(sound["volume"] == 67, "→ on the volume: %s" % sound["volume"])
+        for k in ("down", "enter"):
+            key(k)
+        time.sleep(0.3)
+        check(r.ipc({"op": "system"})["state"]["sound"]["value"]["output"] == "Монитор LG", "Enter on a row sends sound there")
+        key("escape")
+        time.sleep(IDLE + 2)
+        check(r.services() == [], "closed with Esc, it lets the service go %d s later" % IDLE)
+    finally:
+        r.finish()
+
+
+def desktop():
+    print("desktop (like the development server)")
+    r = Run("desktop", NOVA_SYSD_FAKE="desktop")
+    try:
+        s = r.ipc({"op": "system"})["state"]
+        batteries = s["batteries"]["value"]
+        check([b["kind"] for b in batteries] == ["mouse", "keyboard"] and not any(b["system"] for b in batteries), "a mouse's and a keyboard's battery, none of its own")
+        check(s["draw"] == {"status": "ready", "value": {"watts": None}}, "a meter, read only while shown: %s" % s["draw"])
+        check(r.ipc({"op": "control", "open": True}) == {"kind": "ok"}, "the control centre opens")
+        watts = None
+        until = time.time() + 5
+        while watts is None and time.time() < until:
+            time.sleep(0.1)
+            watts = r.ipc({"op": "system"})["state"]["draw"]["value"]["watts"]
+        check(watts == 42, "and the watts are measured while it is open: %s" % watts)
+        code, out = r.ctl("system")
+        check(code == 0 and "draw        42 W" in out, "nova-ctl system tells them")
+        check(r.ipc({"op": "control", "open": False}) == {"kind": "ok"}, "it closes")
+        time.sleep(0.5)
+        draw = r.ipc({"op": "system"})["state"]["draw"]["value"]
+        check(draw["watts"] is None, "and the meter stops: %s" % draw)
+        check(s["bluetooth"]["value"]["connected"] == [], "Bluetooth with nothing connected")
+        # A monitor without DDC/CI: NovaOS dims the frame itself and keeps the value.
+        check(s["brightness"]["status"] == "ready", "brightness is NovaOS's own: %s" % s["brightness"])
+        check(r.ipc({"op": "set_system", "change": {"brightness": 40}}) == {"kind": "ok"}, "a brightness change is taken")
+        check(r.ipc({"op": "system"})["state"]["brightness"]["value"]["percent"] == 40, "and shows")
+        kept = setting("soft_brightness", 40)
+        check(kept == 40, "and is kept in settings.json: %s" % kept)
+    finally:
+        r.finish()
+
+
+for path in (COMP, CTL, os.path.join(TARGET, "release", "nova-sysd")):
+    if not os.path.exists(path):
+        raise SystemExit("%s is missing: cargo build --release -p nova-comp -p nova-ctl -p nova-sysd" % path)
+laptop()
+control()
+keys()
+popover()
+desktop()
+if failures:
+    print("\n%d failed" % len(failures))
+    sys.exit(1)
+print("\nall passed")

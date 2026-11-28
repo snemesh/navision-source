@@ -1,0 +1,553 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""The control socket's protocol, nova-ctl's commands and nova-mcp's tools
+must not change in the rework: a golden of their shapes.
+
+On a scripted headless NovaOS (two windows of examples/pointer_client, a
+layer surface of examples/shell_client started through `spawn`) it sends
+every request that only reads and every request that is safe on a private
+headless desk, straight to the control socket (one JSON object per line,
+`$XDG_RUNTIME_DIR/nova/comp-<wayland socket>.sock`), runs the same through
+nova-ctl, follows the pushed events, and lists nova-mcp's tools over its
+stdio. For each it records what does not vary from run to run: the reply's
+`kind`, nova-ctl's exit code, and the JSON shape — keys and value types,
+recursively, never the values (ids, pids, times, sizes).
+
+    cargo build --release --workspace --bins --examples
+    scripts/check-ipc-surface --record FILE     # write the golden
+    scripts/check-ipc-surface [--against FILE] [OUT_DIR]
+                                                # compare (FILE defaults to
+                                                # docs/test-baseline/ipc-surface.json)
+
+Compare: a reply of another kind, another exit code, a key gone or a value
+of another type → FAIL; a key, an event or a tool that is new → ok and
+listed (new fields are allowed: `#[serde(default)]`, unknown ones ignored).
+It also checks the protocol's rules on a raw connection: a request with an
+unknown extra field is answered as without it, an unknown request and a
+line that is not JSON get an `error` reply, and the same connection keeps
+answering after them.
+
+The binaries come from $CARGO_TARGET_DIR (else target/); NOVA_COMP, NOVA_CTL
+and NOVA_MCP override them. Needs a GPU render node. The desktop runs in a
+private XDG_RUNTIME_DIR and config home: the desktop on the monitor is never
+touched.
+"""
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, ROOT, UI_WAIT, Checks, Desk, need, wait_for  # noqa: E402
+
+MCP = os.environ.get("NOVA_MCP") or os.path.join(RELEASE, "nova-mcp")
+VOXD = os.path.join(RELEASE, "nova-voxd")
+POINTER_CLIENT = os.path.join(RELEASE, "examples", "pointer_client")
+SHELL_CLIENT = os.path.join(RELEASE, "examples", "shell_client")
+DEFAULT_FILE = os.path.join(ROOT, "docs", "test-baseline", "ipc-surface.json")
+SIZE = (1600, 1000)
+# A reply to one request. Most come within the loop turn they are read in;
+# the slow ones here are a screenshot, `wait_settled` (bounded by its own
+# timeout_ms below) and the apps' scan off the main thread. The machine
+# builds a dozen branches at once, so the bound is the desk's own UI_WAIT;
+# hitting it fails the request with what was asked and how long it waited.
+REPLY_WAIT = UI_WAIT
+# `wait_settled` asked over the socket: a short quiet, a bound well under
+# REPLY_WAIT so its reply always comes (settled or not).
+SETTLE_QUIET_MS, SETTLE_TIMEOUT_MS = 300, 10000
+# nova-mcp's replies over stdio: tools/list is answered from a static table,
+# but its start (connecting to the desk) shares the loaded machine.
+MCP_WAIT = UI_WAIT
+
+
+# ---------------------------------------------------------------- shapes
+
+def shape(v):
+    """The type skeleton of a JSON value: "string", "number", "bool",
+    "null", {"{}": {key: shape}} or {"[]": shape of every item merged}."""
+    if isinstance(v, bool):
+        return "bool"
+    if isinstance(v, (int, float)):
+        return "number"
+    if isinstance(v, str):
+        return "string"
+    if v is None:
+        return "null"
+    if isinstance(v, dict):
+        return {"{}": {k: shape(x) for k, x in sorted(v.items())}}
+    item = None
+    for x in v:
+        item = merge(item, shape(x))
+    return {"[]": item}
+
+
+def merge(a, b):
+    if a is None or a == "null":
+        return b
+    if b is None or b == "null":
+        return a
+    if isinstance(a, dict) and isinstance(b, dict) and a.keys() == b.keys():
+        if "{}" in a:
+            keys = dict(a["{}"])
+            for k, s in b["{}"].items():
+                keys[k] = merge(keys.get(k), s)
+            return {"{}": dict(sorted(keys.items()))}
+        return {"[]": merge(a["[]"], b["[]"])}
+    if a == b:
+        return a
+    kinds = set(a.split("|") if isinstance(a, str) else [json.dumps(a, sort_keys=True)]) | set(b.split("|") if isinstance(b, str) else [json.dumps(b, sort_keys=True)])
+    return "|".join(sorted(kinds))
+
+
+def diff_shape(base, new, path, problems, added):
+    """Removed keys and changed types of `new` against `base` into
+    `problems`, keys only `new` has into `added`. Null and empty arrays
+    carry no type: they match anything."""
+    if base in (None, "null") or new in (None, "null"):
+        return
+    if isinstance(base, dict) and isinstance(new, dict) and "{}" in base and "{}" in new:
+        for k, s in base["{}"].items():
+            if k not in new["{}"]:
+                problems.append("%s.%s is gone" % (path, k))
+            else:
+                diff_shape(s, new["{}"][k], "%s.%s" % (path, k), problems, added)
+        added.extend("%s.%s" % (path, k) for k in new["{}"] if k not in base["{}"])
+    elif isinstance(base, dict) and isinstance(new, dict) and "[]" in base and "[]" in new:
+        diff_shape(base["[]"], new["[]"], path + "[]", problems, added)
+    elif isinstance(base, str) and isinstance(new, str):
+        b, n = set(base.split("|")) - {"null"}, set(new.split("|")) - {"null"}
+        if b and n and not (b & n):
+            problems.append("%s was %s, is %s" % (path, base, new))
+    else:
+        problems.append("%s was %s, is %s" % (path, short(base), short(new)))
+
+
+def short(s):
+    return s if isinstance(s, str) else ("object" if "{}" in s else "array")
+
+
+# ---------------------------------------------------------------- the socket
+
+class Conn:
+    """One connection to the control socket: a JSON line out, a line back."""
+
+    def __init__(self, path):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(REPLY_WAIT)
+        self.sock.connect(path)
+        self.file = self.sock.makefile("rb")
+
+    def send_raw(self, line):
+        self.sock.sendall(line if line.endswith(b"\n") else line + b"\n")
+
+    def read(self):
+        try:
+            line = self.file.readline()
+        except (socket.timeout, OSError) as err:
+            return {"kind": "<no reply: %s after %.0f s>" % (type(err).__name__, REPLY_WAIT)}
+        if not line:
+            return {"kind": "<connection closed>"}
+        return json.loads(line)
+
+    def ask(self, req):
+        self.send_raw(json.dumps(req).encode())
+        return self.read()
+
+    def close(self):
+        self.file.close()
+        self.sock.close()
+
+
+class Surface:
+    """What is recorded: replies, nova-ctl, events, nova-mcp and the rules."""
+
+    def __init__(self):
+        self.data = {"about": "Shapes of the control socket, nova-ctl and nova-mcp (scripts/check-ipc-surface): reply kinds, exit codes, keys and value types, never values.",
+                     "requests": {}, "cli": {}, "events": {}, "rules": {}, "mcp": {}}
+
+
+def run_requests(d, conn, ids, surface, checks):
+    a, b = ids["a"], ids["b"]
+    shot = os.path.join(d.out, "socket-shot.png")
+    out_name = []
+
+    def new_output():
+        return out_name[0] if out_name else "?"
+
+    steps = [
+        ("version", {"op": "version"}),
+        ("windows", {"op": "windows"}),
+        ("workspaces", {"op": "workspaces"}),
+        ("outputs", {"op": "outputs"}),
+        ("shortcuts", {"op": "shortcuts"}),
+        ("apps", {"op": "apps"}),
+        ("app_list", {"op": "app_list"}),
+        ("shell_hits", {"op": "shell_hits"}),
+        ("pointer_position", {"op": "pointer_position"}),
+        ("tray", {"op": "tray"}),
+        ("media", {"op": "media"}),
+        ("system", {"op": "system"}),
+        ("voices", {"op": "voices"}),
+        ("speech_status", {"op": "speech_status"}),
+        ("wait_settled", {"op": "wait_settled", "quiet_ms": SETTLE_QUIET_MS, "timeout_ms": SETTLE_TIMEOUT_MS}),
+        ("focus", {"op": "focus", "id": a}),
+        ("set_frame", {"op": "set_frame", "id": a, "frame": {"x": 120, "y": 140, "w": 520, "h": 340}}),
+        ("toggle_maximize", {"op": "toggle_maximize", "id": a}),
+        ("toggle_maximize back", {"op": "toggle_maximize", "id": a}),
+        ("toggle_fullscreen", {"op": "toggle_fullscreen", "id": a}),
+        ("toggle_fullscreen back", {"op": "toggle_fullscreen", "id": a}),
+        ("minimize", {"op": "minimize", "id": b}),
+        ("focus minimized", {"op": "focus", "id": b}),
+        ("move_to_workspace", {"op": "move_to_workspace", "id": b, "workspace": 2}),
+        ("switch_workspace", {"op": "switch_workspace", "workspace": 2}),
+        ("switch_workspace back", {"op": "switch_workspace", "workspace": 1}),
+        ("toggle_tiling", {"op": "toggle_tiling"}),
+        ("toggle_tiling back", {"op": "toggle_tiling"}),
+        ("add_output", {"op": "add_output", "mode": "800x600"}),
+        ("focus_output", lambda: {"op": "focus_output", "output": new_output()}),
+        ("move_to_output", lambda: {"op": "move_to_output", "id": a, "output": new_output()}),
+        ("focus_output back", lambda: {"op": "focus_output", "output": ids["output"]}),
+        ("move_to_output back", lambda: {"op": "move_to_output", "id": a, "output": ids["output"]}),
+        ("remove_output", lambda: {"op": "remove_output", "output": new_output()}),
+        ("set_theme", {"op": "set_theme", "theme": "dark"}),
+        ("set_theme back", {"op": "set_theme", "theme": "light"}),
+        ("set_wallpaper", {"op": "set_wallpaper", "wallpaper": "dawn"}),
+        ("set_accent", {"op": "set_accent", "accent": "indigo"}),
+        ("set_glass", {"op": "set_glass", "transparency": 50}),
+        ("set_dock", {"op": "set_dock", "dock": "always"}),
+        ("set_bar", {"op": "set_bar", "bar": "full"}),
+        ("set_auto_layout", {"op": "set_auto_layout", "auto": True}),
+        ("set_music_bar", {"op": "set_music_bar", "on": True}),
+        ("set_shortcut", {"op": "set_shortcut", "action": "terminal", "chords": ["Super+Enter"]}),
+        ("reset_shortcut", {"op": "reset_shortcut"}),
+        ("pointer", {"op": "pointer", "x": 800, "y": 500}),
+        ("gesture", {"op": "gesture", "gesture": {"kind": "move", "to": {"x": 700, "y": 450}}, "pace": "instant"}),
+        ("screenshot to file", {"op": "screenshot", "path": shot}),
+        ("screenshot inline", {"op": "screenshot", "max_size": 160}),
+        ("screenshot window", {"op": "screenshot", "window": a, "max_size": 160}),
+        ("open_settings", {"op": "open_settings", "section": "dock"}),
+        ("command_bar open", {"op": "command_bar", "open": True}),
+        ("command_bar close", {"op": "command_bar", "open": False}),
+        ("control open", {"op": "control", "open": True}),
+        ("control close", {"op": "control", "open": False}),
+        ("spawn", {"op": "spawn", "command": "%s layer --layer top --anchor top,left --size 120x40 --namespace ipc-layer" % SHELL_CLIENT}),
+        ("close", {"op": "close", "id": b}),
+        ("focus unknown id", {"op": "focus", "id": 987654321}),
+        ("switch_workspace 0", {"op": "switch_workspace", "workspace": 0}),
+        ("open_settings unknown", {"op": "open_settings", "section": "no-such-section"}),
+    ]
+    for label, req in steps:
+        req = req() if callable(req) else req
+        reply = conn.ask(req)
+        if label == "system":
+            # The first ask starts nova-sysd --fake; its parts read "unknown"
+            # until it has answered, and an unknown part has no value to shape.
+            def known():
+                got = conn.ask(req)
+                parts = (got.get("state") or {}).values()
+                return got if parts and all(p.get("status") != "unknown" for p in parts) else None
+            reply = wait_for(known, alive=d.alive) or reply
+        if label == "add_output" and reply.get("kind") == "outputs":
+            names = [o.get("name") for o in reply.get("outputs", [])]
+            out_name[:] = [n for n in names if n != ids["output"]][-1:]
+        if label == "spawn":
+            d.settle()
+        # The request by its op and fields, not its values (ids, paths vary).
+        surface["requests"][label] = {"op": req["op"], "fields": sorted(k for k in req if k != "op"), "kind": reply.get("kind"), "shape": shape(reply)}
+    checks.check(len(surface["requests"]) == len(steps), "%d requests sent on one connection" % len(steps))
+
+
+def run_rules(conn, surface, checks):
+    """The protocol's rules on the raw connection."""
+    plain = conn.ask({"op": "windows"})
+    extra = conn.ask({"op": "windows", "zz_not_a_field": {"nested": [1, 2]}, "another": True})
+    rules = surface["rules"]
+    rules["unknown field ignored"] = {"kind": extra.get("kind"), "same_as_without": extra.get("kind") == plain.get("kind") and shape(extra) == shape(plain)}
+    unknown = conn.ask({"op": "zz_no_such_request", "x": 1})
+    rules["unknown request"] = {"kind": unknown.get("kind"), "shape": shape(unknown)}
+    conn.send_raw(b"this is not json")
+    bad = conn.read()
+    rules["not json"] = {"kind": bad.get("kind"), "shape": shape(bad)}
+    after = conn.ask({"op": "version"})
+    rules["answers after errors"] = {"kind": after.get("kind")}
+    checks.check(rules["unknown field ignored"]["same_as_without"], "a request with unknown extra fields is answered as without them (%s)" % extra.get("kind"))
+    checks.check(unknown.get("kind") == "error", "an unknown request gets an error reply (%s)" % unknown.get("message", unknown.get("kind")))
+    checks.check(bad.get("kind") == "error", "a line that is not JSON gets an error reply")
+    checks.check(after.get("kind") == "version", "the same connection answers after them")
+
+
+def ctl_steps(ids, d):
+    a, c = str(ids["a"]), str(ids["c"])
+    shot = os.path.join(d.out, "ctl-shot.png")
+    return [
+        ("version", ["version"], False),
+        ("windows", ["windows"], False),
+        ("windows --json", ["windows", "--json"], True),
+        ("workspaces --json", ["workspaces", "--json"], True),
+        ("outputs --json", ["outputs", "--json"], True),
+        ("outputs --modes", ["outputs", "--modes"], False),
+        ("shortcuts --json", ["shortcuts", "--json"], True),
+        ("hits --json", ["hits", "--json"], True),
+        ("apps", ["apps"], False),
+        ("settle", ["settle", str(SETTLE_QUIET_MS), str(SETTLE_TIMEOUT_MS)], False),
+        ("pointer-at", ["pointer-at"], False),
+        ("focus", ["focus", a], False),
+        ("move xy", ["move", a, "100", "120"], False),
+        ("move xywh", ["move", a, "100", "120", "560", "360"], False),
+        ("resize", ["resize", a, "540", "350"], False),
+        ("maximize", ["maximize", a], False),
+        ("maximize back", ["maximize", a], False),
+        ("fullscreen", ["fullscreen", a], False),
+        ("fullscreen back", ["fullscreen", a], False),
+        ("minimize", ["minimize", c], False),
+        ("focus minimized", ["focus", c], False),
+        ("move --workspace", ["move", c, "--workspace", "3"], False),
+        ("workspace", ["workspace", "3"], False),
+        ("workspace back", ["workspace", "1"], False),
+        ("tile", ["tile"], False),
+        ("tile back", ["tile"], False),
+        ("output-add", ["output-add", "640x480"], False),
+        ("theme", ["theme", "dark"], False),
+        ("theme back", ["theme", "light"], False),
+        ("wallpaper", ["wallpaper", "dawn"], False),
+        ("accent", ["accent", "indigo"], False),
+        ("glass", ["glass", "--transparency", "60", "--blur", "20"], False),
+        ("dock", ["dock", "always"], False),
+        ("bar", ["bar", "full"], False),
+        ("autolayout", ["autolayout", "--auto", "on"], False),
+        ("shortcuts set", ["shortcuts", "set", "terminal", "Super+Enter"], False),
+        ("shortcuts reset", ["shortcuts", "reset"], False),
+        ("pointer", ["pointer", "640", "400"], False),
+        ("gesture", ["gesture", json.dumps({"kind": "move", "to": {"x": 600, "y": 380}}), "--pace", "instant"], False),
+        ("screenshot", ["screenshot", shot], False),
+        ("screenshot --window", ["screenshot", os.path.join(d.out, "ctl-window.png"), "--window", a, "--frame"], False),
+        ("screenshot --region", ["screenshot", os.path.join(d.out, "ctl-region.png"), "--region", "0,200,300,200"], False),
+        ("spawn", ["spawn", POINTER_CLIENT, "--app-id", "ipc-spawned", "--title", "spawned", "--size", "300x200"], False),
+        ("close", ["close", c], False),
+        ("unknown command", ["zz-no-such-command"], False),
+        ("focus unknown id", ["focus", "987654321"], False),
+        ("bad usage", ["move", a], False),
+    ]
+
+
+def run_cli(d, ids, surface, checks):
+    added = None
+    for label, argv, is_json in ctl_steps(ids, d):
+        r = d.ctl(*argv)
+        entry = {"argv": argv[:1], "exit": r.returncode}
+        if is_json:
+            try:
+                entry["shape"] = shape(json.loads(r.stdout))
+            except json.JSONDecodeError:
+                entry["shape"] = "<not json>"
+        surface["cli"][label] = entry
+        if label == "output-add" and r.returncode == 0:
+            outs = d.ctl_json("outputs") or []
+            added = next((o["name"] for o in outs if o.get("name") != ids["output"]), None)
+    if added:
+        for label, argv in (("output", ["output", added]), ("move --output", ["move", str(ids["a"]), "--output", added]),
+                            ("output back", ["output", ids["output"]]), ("move --output back", ["move", str(ids["a"]), "--output", ids["output"]]),
+                            ("output-remove", ["output-remove", added])):
+            surface["cli"][label] = {"argv": argv[:1], "exit": d.ctl(*argv).returncode}
+    checks.check(added is not None, "output-add plugged in a monitor (%s)" % added)
+
+
+def run_events(d, sock_path, ids, surface, checks):
+    """Subscribe, do what makes every window and desktop event, then a
+    `version` on the same connection: every event before its reply."""
+    sub = Conn(sock_path)
+    first = sub.ask({"op": "subscribe"})
+    surface["events"]["subscribe reply"] = {"kind": first.get("kind"), "shape": shape(first)}
+    p = d.spawn([POINTER_CLIENT, "--app-id", "ipc-event", "--title", "event window", "--size", "300x200"])
+    w = d.wait_window(lambda w: w["app_id"] == "ipc-event", alive=lambda: p.poll() is None)
+    if w:
+        d.ctl("focus", ids["a"])
+        d.ctl("move", w["id"], "--workspace", "2")
+        d.ctl("workspace", "2")
+        d.ctl("workspace", "1")
+        d.ctl("close", w["id"])
+        wait_for(lambda: not d.window(lambda x: x["app_id"] == "ipc-event"), alive=d.alive)
+    seen = {}
+    sub.send_raw(json.dumps({"op": "version"}).encode())
+    while True:
+        line = sub.read()
+        if line.get("kind") != "event":
+            surface["events"]["request after subscribe"] = {"kind": line.get("kind")}
+            break
+        ev = line.get("event", {})
+        seen[ev.get("type")] = merge(seen.get(ev.get("type")), shape(line))
+    sub.close()
+    surface["events"]["types"] = dict(sorted(seen.items()))
+    checks.check(w is not None, "an event window opened")
+    checks.check(bool(seen), "events pushed: %s" % ", ".join(sorted(seen)))
+
+
+def run_mcp(d, surface, checks):
+    env = dict(d.env)
+    env.pop("NOVA_WAYLAND_SOCKET", None)
+    err = open(os.path.join(d.out, "nova-mcp.err"), "w")
+    mcp = subprocess.Popen([MCP], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True)
+    seq = [0]
+
+    def rpc(method, params=None, notify=False):
+        msg = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        if not notify:
+            seq[0] += 1
+            msg["id"] = seq[0]
+        mcp.stdin.write(json.dumps(msg) + "\n")
+        mcp.stdin.flush()
+        while not notify:
+            line = mcp.stdout.readline()
+            if not line:
+                return None
+            reply = json.loads(line)
+            if reply.get("id") == seq[0]:
+                return reply
+
+    try:
+        init = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check-ipc-surface", "version": "1"}})
+        rpc("notifications/initialized", notify=True)
+        surface["mcp"]["initialize"] = shape((init or {}).get("result"))
+        tools, cursor = {}, None
+        while True:
+            reply = rpc("tools/list", {"cursor": cursor} if cursor else {})
+            result = (reply or {}).get("result", {})
+            for t in result.get("tools", []):
+                schema = t.get("inputSchema") or {}
+                tools[t["name"]] = {"props": sorted((schema.get("properties") or {}).keys()), "required": sorted(schema.get("required") or [])}
+            cursor = result.get("nextCursor")
+            if not cursor:
+                break
+        surface["mcp"]["tools"] = dict(sorted(tools.items()))
+        checks.check(len(tools) > 0, "nova-mcp lists %d tools" % len(tools))
+    finally:
+        mcp.stdin.close()
+        mcp.terminate()
+        try:
+            mcp.wait(timeout=10)  # SIGTERM sent; a hang is killed
+        except subprocess.TimeoutExpired:
+            mcp.kill()
+        err.close()
+
+
+def capture(out, checks):
+    for path, what in ((POINTER_CLIENT, "examples/pointer_client"), (SHELL_CLIENT, "examples/shell_client"), (MCP, "nova-mcp"), (VOXD, "nova-voxd")):
+        need(path, what)
+    fake = os.path.join(out, "nova-voxd-fake")
+    with open(fake, "w") as f:
+        f.write("#!/bin/sh\nexec %s --fake \"$@\"\n" % VOXD)
+    os.chmod(fake, 0o755)
+    surface = Surface().data
+    with Desk("ipc%d" % os.getpid(), out, size=SIZE, settings={"theme": "light", "dust": False, "motion": False, "accent": "indigo", "wallpaper": "dawn"},
+              env={"NOVA_VOXD": fake, "NOVA_SYSD_FAKE": ""}) as d:
+        if not wait_for(lambda: d.ctl("version").returncode == 0, alive=d.alive):
+            checks.check(False, "nova-comp answers (waited %.0f s), see %s" % (UI_WAIT, d.log_path))
+            return surface
+        ids = {}
+        for key, title in (("a", "IPC A"), ("b", "IPC B"), ("c", "IPC C")):
+            p = d.spawn([POINTER_CLIENT, "--app-id", "ipc-" + key, "--title", title, "--size", "420x280"], log="client-%s.log" % key)
+            w = d.wait_window(lambda w, k=key: w["app_id"] == "ipc-" + k, alive=lambda p=p: p.poll() is None)
+            if not checks.check(w is not None, "window %s opened" % title):
+                return surface
+            ids[key] = w["id"]
+        d.settle()
+        ids["output"] = ((d.ctl_json("outputs") or [{}])[0]).get("name", "?")
+        sock_path = os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket)
+        conn = Conn(sock_path)
+        run_requests(d, conn, ids, surface, checks)
+        run_rules(conn, surface, checks)
+        conn.close()
+        run_cli(d, ids, surface, checks)
+        run_events(d, sock_path, ids, surface, checks)
+        run_mcp(d, surface, checks)
+        checks.check(d.alive(), "nova-comp is still running")
+    return surface
+
+
+def compare(base, new, checks):
+    added = []
+    for part in ("requests", "cli"):
+        for label, want in base[part].items():
+            got = new[part].get(label)
+            if got is None:
+                checks.check(False, "%s %r was not run" % (part, label))
+                continue
+            problems = []
+            for field in ("kind", "exit"):
+                if field in want and want[field] != got.get(field):
+                    problems.append("%s was %r, is %r" % (field, want[field], got.get(field)))
+            if "shape" in want:
+                diff_shape(want["shape"], got.get("shape"), "", problems, added_here := [])
+                added.extend("%s %s: %s" % (part, label, a) for a in added_here)
+            checks.check(not problems, "%s %s%s" % (part, label, (": " + "; ".join(problems)) if problems else ""))
+    for name, want in base["rules"].items():
+        got = new["rules"].get(name, {})
+        same = want.get("kind") == got.get("kind") and want.get("same_as_without", True) == got.get("same_as_without", True)
+        checks.check(same, "rule: %s (%s)" % (name, got.get("kind")))
+    ev_base, ev_new = base["events"], new["events"]
+    for key in ("subscribe reply", "request after subscribe"):
+        checks.check(ev_base.get(key, {}).get("kind") == ev_new.get(key, {}).get("kind"), "events: %s is %s" % (key, ev_new.get(key, {}).get("kind")))
+    for t, s in ev_base.get("types", {}).items():
+        problems = []
+        if t not in ev_new.get("types", {}):
+            problems.append("not pushed any more")
+        else:
+            diff_shape(s, ev_new["types"][t], "", problems, added_here := [])
+            added.extend("event %s: %s" % (t, a) for a in added_here)
+        checks.check(not problems, "event %s%s" % (t, (": " + "; ".join(problems)) if problems else ""))
+    added.extend("event %s is new" % t for t in ev_new.get("types", {}) if t not in ev_base.get("types", {}))
+    problems = []
+    diff_shape(base["mcp"].get("initialize"), new["mcp"].get("initialize"), "", problems, added_here := [])
+    added.extend("mcp initialize: " + a for a in added_here)
+    checks.check(not problems, "mcp initialize%s" % ((": " + "; ".join(problems)) if problems else ""))
+    tb, tn = base["mcp"].get("tools", {}), new["mcp"].get("tools", {})
+    for name, want in tb.items():
+        got = tn.get(name)
+        if got is None:
+            checks.check(False, "mcp tool %s is gone" % name)
+            continue
+        gone = sorted(set(want["props"]) - set(got["props"]))
+        newly_required = sorted(set(got["required"]) - set(want["required"]))
+        checks.check(not gone and not newly_required, "mcp tool %s%s%s" % (name, (": properties gone " + ", ".join(gone)) if gone else "", (": now requires " + ", ".join(newly_required)) if newly_required else ""))
+        added.extend("mcp tool %s: property %s" % (name, p) for p in sorted(set(got["props"]) - set(want["props"])))
+    added.extend("mcp tool %s is new" % n for n in tn if n not in tb)
+    for a in added:
+        print("  new   " + a)
+
+
+def main():
+    p = argparse.ArgumentParser(description="Golden shapes of the control socket, nova-ctl and nova-mcp.")
+    p.add_argument("--record", metavar="FILE")
+    p.add_argument("--against", metavar="FILE", default=DEFAULT_FILE)
+    p.add_argument("out", nargs="?")
+    args = p.parse_args()
+    out = args.out or tempfile.mkdtemp(prefix="ipc-surface-")
+    os.makedirs(out, exist_ok=True)
+    checks = Checks()
+    surface = capture(out, checks)
+    with open(os.path.join(out, "ipc-surface.json"), "w") as f:
+        json.dump(surface, f, ensure_ascii=False, indent=1, sort_keys=True)
+    if args.record:
+        if checks.failures:
+            print("not recorded: the run itself failed")
+        else:
+            os.makedirs(os.path.dirname(os.path.abspath(args.record)), exist_ok=True)
+            with open(args.record, "w") as f:
+                json.dump(surface, f, ensure_ascii=False, indent=1, sort_keys=True)
+                f.write("\n")
+            print("recorded " + args.record)
+    else:
+        with open(args.against) as f:
+            compare(json.load(f), surface, checks)
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

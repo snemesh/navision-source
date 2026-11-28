@@ -1,0 +1,17 @@
+[package]
+name = "nova-disks"
+description = "NovaOS disk utility model («Диски»): drives, volumes, operations, the udisks2 adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-paths.workspace = true
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[lints]
+workspace = true

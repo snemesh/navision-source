@@ -1,0 +1,116 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# The CI virtual machine on the build server (docs/CI-VM.md), as root: starts it
+# and keeps it behind the desk. scripts/install-ci-vm installs it as
+# /usr/local/lib/nova/ci-vm; nova-ci-vm.service and the game session's
+# drop-in call it.
+#
+#   ci-vm start      start the machine, its qemu into novaci.slice
+#   ci-vm watch      start it, put each new qemu (a restart) into the slice,
+#                    and start it again when it stops by itself
+#   ci-vm stop       stop it (its runners finish nothing: jobs on it fail)
+#   ci-vm game on    a game runs: the machine gets two threads at most
+#   ci-vm game off   the game ended: back to all of its threads
+#   ci-vm status     the machine, its slice, where its qemu is
+#
+# Behind the desk, three ways:
+# - its vCPUs run only on the host threads incus pins them to (limits.cpu,
+#   chosen by install-ci-vm: the second CCD), so the desk keeps the first;
+# - novaci.slice has CPUWeight=10: on a thread both want, the desk (100)
+#   gets ten times the time;
+# - while a game session runs its slice has CPUQuota=200%. Not paused: a job
+#   that stops answering GitHub for minutes is lost, a slow one is not.
+set -eu
+
+VM=${NOVA_CI_VM:-nova-ci}
+SLICE=novaci.slice
+# While a game runs: two host threads' worth, enough for a job to keep
+# answering GitHub and to go on slowly.
+GAME_QUOTA=200%
+# Written by `ci-vm stop` (nova-ci-vm.service's ExecStop): the stop that
+# follows is wanted, and watch leaves the machine off.
+RUN=${NOVA_CI_RUN:-/run}
+STOPPING=$RUN/nova-ci-vm.stopping
+
+qemu_pid() {
+    incus info "$VM" 2>/dev/null | awk '/^PID:/ { print $2; exit }'
+}
+
+# Incus starts qemu in a cgroup of its own choosing; the slice's weight and
+# quota apply only once qemu is in it. A transient scope moves a running
+# process (systemd-run cannot), and goes with it when qemu ends.
+into_slice() {
+    pid=$(qemu_pid)
+    [ -n "$pid" ] || { echo "ci-vm: $VM has no qemu (not running)" >&2; return 1; }
+    case "$(cat "/proc/$pid/cgroup")" in *"/$SLICE/"*) return 0 ;; esac
+    busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager \
+        StartTransientUnit 'ssa(sv)a(sa(sv))' "nova-ci-vm-$pid.scope" fail 3 \
+        PIDs au 1 "$pid" Slice s "$SLICE" Description s "CI virtual machine $VM (qemu)" 0 >/dev/null
+}
+
+case "${1:-}" in
+    start)
+        [ "$(incus list "$VM" -c s -f csv 2>/dev/null)" = RUNNING ] || incus start "$VM"
+        into_slice
+        ;;
+    watch)
+        rm -f "$STOPPING"
+        [ "$(incus list "$VM" -c s -f csv 2>/dev/null)" = RUNNING ] || incus start "$VM"
+        into_slice || true
+        # Asleep until incus reports something; a started or restarted
+        # machine has a new qemu, outside the slice. The loop reads a fifo,
+        # not a pipe, so that it runs in this shell: its exit ends the script
+        # at once, not when the monitor next writes.
+        fifo=$RUN/nova-ci-vm.events
+        rm -f "$fifo" && mkfifo -m 600 "$fifo"
+        incus monitor --type=lifecycle --format=json >"$fifo" &
+        monitor=$!
+        exec 3<"$fifo"
+        rm -f "$fifo"
+        while IFS= read -r event <&3; do
+            case "$event" in
+                *'"instance-started"'*"$VM"* | *'"instance-restarted"'*"$VM"* | \
+                *"$VM"*'"instance-started"'* | *"$VM"*'"instance-restarted"'*) into_slice || true ;;
+                # Stopped, and not by `ci-vm stop`: its qemu died (the
+                # kernel's OOM killer took it on 2026-11-06 23:55) or it was
+                # shut down from inside. Ending the pipe with a failure lets
+                # systemd start this again in RestartSec, which starts the
+                # machine: the same way back as after an incus restart.
+                *'"instance-stopped"'*"$VM"* | *'"instance-shutdown"'*"$VM"* | \
+                *"$VM"*'"instance-stopped"'* | *"$VM"*'"instance-shutdown"'*)
+                    [ -e "$STOPPING" ] && continue
+                    echo "ci-vm: $VM stopped by itself (OOM? see journalctl -k); exiting to start it again" >&2
+                    kill "$monitor" 2>/dev/null || true
+                    exit 1 ;;
+            esac
+        done
+        # The monitor ends only when incus itself goes (an upgrade restarts
+        # it, and its machines stop with it). A failure, so that systemd
+        # (Restart=on-failure) runs this again and starts the machine: an
+        # end with 0 left the VM off for 1.5 days on 2026-11-05.
+        echo "ci-vm: incus monitor ended (incus restarted?); exiting to start $VM again" >&2
+        exit 1
+        ;;
+    stop)
+        touch "$STOPPING"
+        incus stop "$VM" 2>/dev/null || true
+        ;;
+    game)
+        case "${2:-}" in
+            on) quota=$GAME_QUOTA ;;
+            off) quota= ;;
+            *) sed -n '12,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+        esac
+        # A machine started again (a reboot inside it) has a new qemu.
+        into_slice 2>/dev/null || true
+        systemctl set-property --runtime "$SLICE" CPUQuota="$quota"
+        ;;
+    status)
+        incus list "$VM" -c ns4 -f compact 2>/dev/null || echo "no $VM"
+        systemctl show "$SLICE" -p CPUWeight -p CPUQuotaPerSecUSec
+        pid=$(qemu_pid)
+        [ -z "$pid" ] || echo "qemu $pid: $(cat "/proc/$pid/cgroup")"
+        ;;
+    *) sed -n '9,14p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

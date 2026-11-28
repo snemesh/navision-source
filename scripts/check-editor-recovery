@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that the text editor (nova-editor) keeps text not saved yet for
+the editor after it (`crates/nova-editor-app/src/recover.rs`), against a
+headless NovaOS of its own, with a state folder of its own:
+
+- a file is opened and typed into, a new document too: within a few
+  seconds, with nothing more pressed, both texts are in the editor's
+  folder of kept texts, and the file itself is as it was;
+- the editor is killed (SIGKILL, as a crash or the power ends it);
+- the next editor opens both again, changed (the title's ●), the file's
+  under its own name; ⌘S over the file asks first and «Перезаписать»
+  writes it; once it is saved its kept text is gone;
+- the window is closed and «Не сохранять» answered for the rest: nothing
+  is kept, and an editor started after that opens only a new document.
+
+⌘ is Ctrl here: the headless desk is not in Mac mode (as check-editor).
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-editor-app --bins
+    scripts/check-editor-recovery [OUT_DIR]
+
+Binaries from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP, NOVA_CTL
+and NOVA_EDITOR name them. Needs a GPU render node.
+"""
+
+import glob
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, UI_WAIT, Checks, Desk, need, wait_for  # noqa: E402
+
+EDITOR = os.environ.get("NOVA_EDITOR") or os.path.join(RELEASE, "nova-editor")
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-editor-recovery-")
+# How long a changed text may take to reach the disk: the editor writes it
+# 3 s after it changed (window/keep.rs, EVERY), on its worker. Ten times
+# that covers a runner drawing on its CPU with other jobs beside it.
+KEEP_WAIT = 30.0
+
+c = Checks()
+
+
+def kept(d):
+    """The texts kept under the desk's state folder, by any editor."""
+    texts = []
+    for path in glob.glob(os.path.join(d.home, "state", "nova-editor", "recovery", "*", "*.txt")):
+        with open(path, "rb") as f:
+            texts.append(f.read().split(b"\n", 2)[-1].decode(errors="replace"))
+    return sorted(texts)
+
+
+def editors():
+    """The pids of this check's editors (the desk's runtime folder is theirs alone)."""
+    out = subprocess.run(["pgrep", "-f", EDITOR], capture_output=True, text=True).stdout.split()
+    return [int(p) for p in out]
+
+
+def title(d):
+    w = d.window(lambda w: w.get("app_id") == "nova-editor")
+    return w["title"] if w else None
+
+
+def wait_title(d, want):
+    return wait_for(lambda: (lambda t: t if t is not None and want(t) else None)(title(d)), UI_WAIT, d.alive)
+
+
+def main():
+    need(EDITOR, "nova-editor")
+    folder = tempfile.mkdtemp(prefix="check-editor-recovery-files-")
+    file = os.path.join(folder, "notes.txt")
+    with open(file, "w") as f:
+        f.write("on the disk\n")
+    with Desk("edrec%d" % os.getpid(), OUT) as d:
+        mine = set(editors())
+        d.ctl("spawn", EDITOR, "--line", "1", file)
+        c.check(wait_title(d, lambda t: t.startswith("notes.txt · ")) is not None, "notes.txt opens")
+        # Its first frame, with which it gets the keys.
+        d.settle()
+        d.type("TYPED ")
+        c.check(wait_title(d, lambda t: t.startswith("● notes.txt")) is not None, "typing marks it changed")
+        d.keys("ctrl+n")
+        c.check(wait_title(d, lambda t: "Без названия" in t) is not None, "a new document")
+        d.type("never saved")
+        # Nothing more is pressed: the editor keeps them by itself.
+        both = wait_for(lambda: kept(d) == ["TYPED on the disk\n", "never saved"], KEEP_WAIT, d.alive)
+        c.check(bool(both), "both texts are kept within %.0f s with nothing pressed: %r" % (KEEP_WAIT, kept(d)))
+        c.check(open(file).read() == "on the disk\n", "the file itself is as it was")
+        d.shot("1-before-the-kill")
+
+        pids = [p for p in editors() if p not in mine]
+        c.check(len(pids) == 1, "one editor runs: %s" % pids)
+        for p in pids:
+            os.kill(p, signal.SIGKILL)
+        gone = wait_for(lambda: title(d) is None, UI_WAIT, d.alive)
+        c.check(bool(gone), "killed: its window is gone")
+        c.check(kept(d) == ["TYPED on the disk\n", "never saved"], "what it kept stays: %r" % kept(d))
+
+        d.ctl("spawn", EDITOR)
+        back = wait_title(d, lambda t: t.startswith("● "))
+        c.check(back is not None, "the next editor opens a changed text: %r" % title(d))
+        d.settle()
+        d.shot("2-recovered")
+        # The file's text, in whichever tab it is; ⌘S over the file asks first.
+        if not (title(d) or "").startswith("● notes.txt"):
+            d.keys("ctrl+tab")
+        c.check(wait_title(d, lambda t: t.startswith("● notes.txt")) is not None, "the file's text under its own name: %r" % title(d))
+        d.keys("ctrl+s")
+        d.settle()
+        d.shot("3-asks")
+        c.check(open(file).read() == "on the disk\n", "⌘S does not write over the file unasked")
+        d.keys("enter")  # «Перезаписать»
+        saved = wait_for(lambda: open(file).read() == "TYPED on the disk\n", UI_WAIT, d.alive)
+        c.check(bool(saved), "«Перезаписать» writes the recovered text: %r" % open(file).read())
+        let_go = wait_for(lambda: kept(d) == ["never saved"], KEEP_WAIT, d.alive)
+        c.check(bool(let_go), "saved: its kept text is gone, the other stays: %r" % kept(d))
+
+        w = d.window(lambda w: w.get("app_id") == "nova-editor")
+        d.ctl("close", w["id"])
+        d.settle()
+        d.shot("4-close-asks")
+        c.check(title(d) is not None, "closing with a changed text asks first")
+        d.keys("ctrl+d")  # «Не сохранять»
+        closed = wait_for(lambda: title(d) is None, UI_WAIT, d.alive)
+        c.check(bool(closed), "«Не сохранять» closes the window")
+        nothing = wait_for(lambda: kept(d) == [], UI_WAIT, d.alive)
+        c.check(bool(nothing), "nothing is kept after the user's own answer: %r" % kept(d))
+
+        d.ctl("spawn", EDITOR)
+        fresh = wait_title(d, lambda t: True)
+        c.check(fresh is not None and not fresh.startswith("● "), "the editor after it opens only a new document: %r" % fresh)
+    c.finish(OUT)
+
+
+if __name__ == "__main__":
+    main()

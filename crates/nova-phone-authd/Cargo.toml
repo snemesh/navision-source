@@ -1,0 +1,38 @@
+[package]
+name = "nova-phone-authd"
+description = "The phone's registration authority (docs/phone/b2-production-plan.md, D-A): the pairing automaton behind ports, its root-owned adapters (key, registry, kernel randomness) and the registry feed of D-C"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# The test doubles and the honest phone of `testing`, for the service's own tests (main.rs). Never in a product build.
+testing = []
+
+[[bin]]
+name = "nova-phone-authd"
+path = "src/main.rs"
+
+[dependencies]
+async-channel = "2"
+futures-lite = "2"
+libc = "0.2"
+nova-envguard = { path = "../nova-envguard" }
+nova-log.workspace = true
+nova-panic.workspace = true
+tracing.workspace = true
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+nova-phone = { path = "../nova-phone", features = ["contract"] }
+nova-phone-feed = { path = "../nova-phone-feed" }
+nova-private-dir = { path = "../nova-private-dir" }
+ring = "0.17.14"
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+nova-phone-authd = { path = ".", features = ["testing"] }
+nova-polkit = { path = "../nova-polkit" }
+nova-private-dir = { path = "../nova-private-dir", features = ["faults"] }
+
+[lints]
+workspace = true

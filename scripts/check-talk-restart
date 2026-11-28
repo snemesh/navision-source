@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that «Разговор» survives a restart of the Помощник window
+(`docs/system-brain/features.md`, «Разговор после перезапуска окна»)
+against a headless NovaOS whose voice is `nova-voxd --fake` and whose
+service is `fake_agentd`, with the real `nova-brain` window:
+
+- talk turned on (⌘⇧R) in chat 5: the compositor's microphone listens for
+  the window, and what is kept beside the control socket names chat 5;
+- the window killed (as after an install) and started again with no
+  arguments: talk is on again by itself — the microphone listens, the
+  window shows chat 5, and the service has one voice companion of chat 5,
+  not two;
+- kept paused: the window started again resumes with the microphone
+  paused — the panel offers «Включить»;
+- the window closed by the user (its close button): nothing is kept, and
+  the next window starts silent — the microphone stays off.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-voxd -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/check-talk-restart [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/). Needs a GPU render
+node, dbus-run-session and gdbus (the accessibility bus is its own).
+"""
+
+import json
+import os
+import signal
+import socket
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from check_agent_env import agent_env  # noqa: E402
+from headless_desk import RELEASE, Checks, Desk, need, own_session_bus, wait_for  # noqa: E402
+from brain_desk import Brain  # noqa: E402
+
+VOXD = os.path.join(RELEASE, "nova-voxd")
+CHAT = 5
+
+c = Checks()
+
+
+def ask(path, req):
+    """One request on a connection of its own (the control socket or the service's)."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(30)
+    s.connect(path)
+    s.sendall((json.dumps(req) + "\n").encode())
+    buf = b""
+    while b"\n" not in buf:
+        chunk = s.recv(1 << 16)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    return json.loads(buf.split(b"\n", 1)[0] or b"{}")
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-talk-restart-")
+    need(VOXD, "nova-voxd (cargo build --release -p nova-voxd)")
+    fake = os.path.join(tempfile.mkdtemp(prefix="talk-voxd-"), "nova-voxd")
+    with open(fake, "w") as f:
+        f.write("#!/bin/sh\nexec %s --fake \"$@\"\n" % VOXD)
+    os.chmod(fake, 0o755)
+    own_session_bus()
+    settings = {"theme": "light", "dust": False, "motion": False, "speech": {"engine": "soniox", "voice": "Kirill", "agents": False}}
+    env = {"NOVA_VOXD": fake, "NOVA_FAKE_KEYS": "soniox"}
+    with Desk("talkrestart", out, settings=settings, env=env) as d:
+        b = Brain(d)
+        control = os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket)
+        kept = os.path.join(d.runtime, "nova", "comp-%s.talk.json" % d.socket)
+
+        def listening():
+            return ask(control, {"op": "speech_status"}).get("listening")
+
+        def kept_now():
+            # With whom and paused; an answer being said (`speaking`, #1709) is check-talk-task-words's.
+            try:
+                with open(kept) as f:
+                    k = json.load(f)
+            except (OSError, ValueError):
+                return None
+            k.pop("speaking", None)
+            return k
+
+        def companions():
+            listed = ask(b.sock, {"op": "list"}).get("sessions", [])
+            return [s["id"] for s in listed if s.get("role") == "companion" and s.get("parent") == CHAT]
+
+        def window_gone():
+            return wait_for(lambda: b.window() is None, alive=d.alive)
+
+        def restart(kill=True):
+            if kill:
+                b.p.send_signal(signal.SIGKILL)
+                b.p.wait()
+            window_gone()
+            b.close()
+            return b.open([])
+
+        c.check(b.open(["--session", str(CHAT)]) is not None, "the window shows chat %d" % CHAT)
+        if not b.wait_nodes(bool)[1]:
+            raise SystemExit("Cannot read the Помощник accessibility tree; see " + os.path.join(out, "mcp.txt"))
+        title = (b.window() or {}).get("title")
+        d.keys("super+shift+r")
+        c.check(wait_for(lambda: listening() in ("starting", "on"), alive=d.alive), "⌘⇧R: the microphone listens for the window")
+        c.check(wait_for(lambda: kept_now() == {"with": "chat", "id": CHAT, "paused": False}, alive=d.alive),
+                "kept beside the control socket: talk about chat %d (%s)" % (CHAT, kept_now()))
+        c.check(wait_for(lambda: len(companions()) == 1, alive=d.alive), "chat %d has its voice companion" % CHAT)
+        first = companions()
+
+        c.check(restart() is not None, "the window killed and opened again with no arguments")
+        c.check(wait_for(lambda: listening() in ("starting", "on"), alive=d.alive), "talk is on again by itself: the microphone listens")
+        c.check(wait_for(lambda: (b.window() or {}).get("title") == title, alive=d.alive), "the window shows chat %d again (%s)" % (CHAT, (b.window() or {}).get("title")))
+        c.check(companions() == first, "the same companion, none made anew (%s, was %s)" % (companions(), first))
+        c.check(kept_now() == {"with": "chat", "id": CHAT, "paused": False}, "still kept")
+
+        # The microphone paused when the window went.
+        b.p.send_signal(signal.SIGKILL)
+        b.p.wait()
+        window_gone()
+        with open(kept, "w") as f:
+            json.dump({"with": "chat", "id": CHAT, "paused": True}, f)
+        c.check(restart(kill=False) is not None, "opened again, the microphone kept paused")
+        nodes, ok = b.wait_nodes(lambda ns: any(n.name == "Включить" for n in ns))
+        c.check(ok, "resumed paused: the panel offers «Включить»")
+        c.check(listening() in ("starting", "on"), "the microphone dozes for the window, not off")
+
+        # Closed by the user: nothing kept, the next window is silent.
+        d.ctl("close", b.window()["id"])
+        c.check(wait_for(lambda: b.p.poll() is not None, alive=d.alive), "closed by its button: the process ends")
+        c.check(kept_now() is None and not os.path.exists(kept), "nothing kept after the user closed it")
+        c.check(restart(kill=False) is not None, "opened again")
+        # The window has listed its sessions once it shows them: talk would have resumed by then.
+        nodes, ok = b.wait_nodes(lambda ns: any(n.name.startswith("Диспетчер") or n.role == "list item" for n in ns))
+        c.check(ok, "the window has listed its sessions")
+        c.check(listening() == "off", "the microphone stays off (%s)" % listening())
+        b.close()
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="talk-restart-home-") as home:
+        os.environ.update(agent_env(os.environ, home))
+        main()

@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the launch card on a headless NovaOS: an installed program that
+takes long to show a window (as Lutris does while umu downloads a Proton
+and Proton upgrades the prefix, 2026-11-10) gets a card over the dock
+with the steps its output names; a second launch while it starts starts
+nothing; «Остановить» ends it with what it started; one that exits with
+an error before its window says so; a window of its scope ends the card.
+
+The programs are .desktop files in a folder of the check's own whose
+command is a shell script writing umu's and Proton's lines.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-launch --bins
+    scripts/check-launch-card [SHOTS_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/). Screenshots of
+the card go to SHOTS_DIR when given.
+"""
+
+import json
+import re
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+TEE = os.path.join(TARGET, "release", "nova-launch-tee")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+SHOTS = sys.argv[1] if len(sys.argv) > 1 else None
+W, H = 1280, 800
+# How long the compositor may take to see what a program did (a line it
+# wrote, its window, its exit) on a loaded machine before the check gives up.
+SEEN_WAIT = 20.0
+# Between two looks while waiting: soon enough, without loading the machine.
+POLL = 0.1
+
+failures = []
+
+
+def check(ok, what):
+    print(("ok    " if ok else "FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+for path in (COMP, CTL, TEE):
+    if not os.path.exists(path):
+        raise SystemExit("%s is missing: cargo build --release -p nova-comp -p nova-ctl -p nova-launch --bins" % path)
+
+TMP = tempfile.mkdtemp(prefix="launch-card-")
+HOME = os.path.join(TMP, "home")
+APPS = os.path.join(TMP, "share")
+MARKS = os.path.join(TMP, "marks")
+os.makedirs(os.path.join(APPS, "applications"))
+os.makedirs(MARKS)
+
+# A starter that says what umu and Proton say, then: opens a window
+# (foot, a Wayland client), hangs, or fails.
+SLOW = os.path.join(TMP, "slow-start")
+with open(SLOW, "w") as f:
+    f.write("""#!/bin/sh
+touch "%s/$1.$$"
+echo "[umu.umu_proton:414] INFO: Downloading GE-Proton11-12-x86_64.tar.gz..."
+sleep 2.5
+echo "[umu.umu_proton:617] INFO: Extracting GE-Proton11-12-x86_64.tar.gz..."
+echo "Proton: Upgrading prefix from GE-Proton11-11 to 11.0-100 with GE-Proton11-12 (/tmp/pfx/)"
+sleep 1
+case "$1" in
+  window) exec foot -o "colors.alpha=1" sh -c "sleep 600" ;;
+  hang) sleep 600 ;;
+  fail) echo "something broke" >&2; exit 3 ;;
+esac
+""" % MARKS)
+os.chmod(SLOW, 0o755)
+
+
+def desktop(file, name, mode):
+    with open(os.path.join(APPS, "applications", file), "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=%s\nExec=%s %s\nIcon=application-x-executable\n" % (name, SLOW, mode))
+
+
+desktop("slow-window.desktop", "Медленная игра", "window")
+desktop("slow-hang.desktop", "Зависшая игра", "hang")
+desktop("slow-fail.desktop", "Падающая игра", "fail")
+
+
+class Run:
+    """One headless NovaOS on a socket of its own."""
+
+    def __init__(self):
+        self.socket = "wayland-launchcard-%d" % os.getpid()
+        env = dict(os.environ)
+        for key in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(key, None)
+        env.update(
+            NOVA_WAYLAND_SOCKET=self.socket,
+            HOME=HOME,
+            XDG_CONFIG_HOME=os.path.join(TMP, "config"),
+            XDG_STATE_HOME=os.path.join(TMP, "state"),
+            XDG_DATA_HOME=os.path.join(HOME, ".local", "share"),
+            XDG_DATA_DIRS=APPS,
+            LANG="ru_RU.UTF-8",
+        )
+        self.log_path = os.path.join(TMP, "comp.log")
+        self.log = open(self.log_path, "w")
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "%dx%d" % (W, H), "--scale", "1"], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.sock = os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket)
+        self.env = dict(env, NOVA_COMP_SOCKET=self.sock)
+        until = time.time() + 15
+        while not os.path.exists(self.sock):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log_path)
+            time.sleep(0.05)
+        time.sleep(1)
+
+    def ctl(self, *args):
+        p = subprocess.run([CTL, *args], env=self.env, capture_output=True, text=True, timeout=30)
+        return p.returncode, p.stdout + p.stderr
+
+    def hits(self, action):
+        code, out = self.ctl("hits", "--json", action)
+        return json.loads(out) if code == 0 and out.strip().startswith("[") else []
+
+    def until(self, what, test):
+        end = time.time() + SEEN_WAIT
+        while time.time() < end:
+            if test():
+                return True
+            time.sleep(POLL)
+        print("      waited %.0f s for %s" % (SEEN_WAIT, what))
+        return False
+
+    def logged(self, words):
+        with open(self.log_path, errors="replace") as f:
+            return words in re.sub(r"\x1b\[[0-9;]*m", "", f.read())
+
+    def click(self, action):
+        hits = self.hits(action)
+        if not hits:
+            return False
+        h = hits[0]
+        self.ctl("pointer", str(round(h["x"] + h["w"] / 2)), str(round(h["y"] + h["h"] / 2)), "--click")
+        return True
+
+    def shot(self, name):
+        if SHOTS:
+            os.makedirs(SHOTS, exist_ok=True)
+            self.ctl("screenshot", os.path.join(SHOTS, name + ".png"))
+
+    def finish(self):
+        self.comp.terminate()
+        try:
+            self.comp.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.comp.kill()
+        self.log.close()
+
+
+def running(mode):
+    """The pids of the starter in `mode` that still run."""
+    alive = []
+    for mark in os.listdir(MARKS):
+        if mark.startswith(mode + "."):
+            pid = int(mark.split(".")[1])
+            try:
+                os.kill(pid, 0)
+                alive.append(pid)
+            except ProcessLookupError:
+                pass
+    return alive
+
+
+def card_shown():
+    return bool(r.hits("LaunchCard(Hide)"))
+
+
+r = Run()
+try:
+    print("a slow start: the card, then the window ends it")
+    r.ctl("launch", "Медленная игра")
+    check(not card_shown(), "no card at once: most programs show their window within a second")
+    check(r.until("the card", card_shown), "the card shows while it has no window")
+    time.sleep(0.5)
+    r.shot("1-download")
+    shown = 'launch card over name="Медленная игра" why="shown"'
+    check(r.until("the window", lambda: r.logged(shown)), "a window of its scope ends the card")
+    check(r.logged('"Загрузка GE-Proton11-12", "Распаковка GE-Proton11-12", "Обновление префикса Wine"'), "the card had umu's and Proton's steps")
+    check(r.until("no card", lambda: not card_shown()), "the card is gone with the window")
+    with open(os.path.join(TMP, "state", "nova", "launches", "Медленная_игра.log"), errors="replace") as f:
+        check("Downloading GE-Proton11-12" in f.read(), "its output is kept for «Подробнее»")
+
+    print("a second click while it starts")
+    r.ctl("launch", "Зависшая игра")
+    check(r.until("the card", card_shown), "the card of the hanging start")
+    r.ctl("launch", "Зависшая игра")
+    check(r.until("the log line", lambda: r.logged("a second click on a program that is starting")), "the second click starts nothing")
+    time.sleep(1)
+    check(len(running("hang")) == 1, "one copy runs: %s" % running("hang"))
+    r.shot("2-again")
+    print("«Остановить»")
+    check(r.click("LaunchCard(Stop)"), "the card has «Остановить»")
+    check(r.until("the start to end", lambda: not running("hang")), "it ended the program and what it started")
+    check(r.until("no card", lambda: not card_shown()), "and the card went")
+
+    print("an error before the window")
+    r.ctl("launch", "Падающая игра")
+    check(r.until("the failure", lambda: card_shown() and r.hits("LaunchCard(Details)") and not r.hits("LaunchCard(Stop)")), "the card says it closed, with «Подробнее»")
+    r.shot("3-failed")
+    check(r.click("LaunchCard(Hide)"), "«Закрыть»")
+    check(r.until("no card", lambda: not card_shown()), "puts the card away")
+finally:
+    r.finish()
+    for mode in ("window", "hang", "fail"):
+        for pid in running(mode):
+            os.kill(pid, 15)
+    if failures:
+        print("compositor log: %s" % r.log_path)
+    else:
+        shutil.rmtree(TMP, ignore_errors=True)
+
+if failures:
+    print("%d failed" % len(failures))
+    sys.exit(1)
+print("check-launch-card: all passed")

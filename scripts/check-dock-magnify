@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""The Dock under a moving pointer (`docs/TEST-PLAN.md`, «Отклик»,
+dock-magnify): the agent's hands sweep the pointer along the Dock and back
+SWEEPS times at a person's pace while the frame probe
+(`examples/frame_probe.rs`) counts the frames NovaOS shows; then the
+pointer stops over each icon in turn and the shell's hit map (`nova-ctl
+hits`, what a click does where) must put that icon under it — with the
+icons grown, a click still lands on the one the person sees.
+
+Measured: the probe's frames per second, missed vblanks and hitches over
+the sweep (`scripts/frame_probe.py`), the compositor's frame cost over it
+(`NOVA_PROFILE` `frame stats`: build and render avg/max, full frames), and
+how many icons the hit map put under the pointer. Holds: the probe drew
+through the sweep and every icon is hit where it is shown; the numbers go
+out as METRIC lines, judged by `scripts/check-response` against the
+baseline and the plan's targets.
+
+The icons are read on a Dock at rest: the pointer goes off it first, to the
+middle of the work area. Headless, the check starts with the pointer on the
+Dock's first icon, where `check-hitch` leaves it (#594), so a Dock read
+magnified fails here and not only after another check in a sandbox.
+
+`--live` measures on this session's NovaOS (nothing restarted): the probe
+is a small window on the user's desktop, the hands move the user's
+pointer, the statistics are turned on for the sweep and back off if they
+were off.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example frame_probe
+    scripts/check-dock-magnify [--live] [OUT_DIR]
+"""
+
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, Checks, Desk, metric, need, wait_for  # noqa: E402
+import frame_probe as fp  # noqa: E402
+
+PROBE = os.environ.get("FRAME_PROBE") or os.path.join(RELEASE, "examples", "frame_probe")
+SWEEPS = 3
+# The Dock's own items in the hit map (`nova-shell-ui` chrome actions).
+DOCK = re.compile(r"^(Launch|Open|Settings|Unavailable|Restore|Focus)")
+# A statistics line covers one period (`profile.rs` PERIOD, 5 s); a fresh
+# one is waited for at most two periods. On a machine so loaded that it
+# does not come, the cost is left out and said so; nothing else waits on it.
+PERIOD_WAIT = 10.0
+FRAME_COST = re.compile(r"frames (\d+) \(full (\d+).*?build avg ([\d.]+) max ([\d.]+) ms.*?render avg ([\d.]+) max ([\d.]+) ms")
+
+
+def dock_items(d):
+    hits = d.ctl_json("hits") or []
+    items = [h for h in hits if DOCK.match(h.get("action", "")) and h["w"] == h["h"]]
+    if not items:
+        return []
+    # Icons stand on one line and grow up from it: a magnified one's top
+    # is higher, its bottom where the others' are.
+    bottom = max(h["y"] + h["h"] for h in items)
+    return sorted((h for h in items if abs(h["y"] + h["h"] - bottom) < 1), key=lambda h: h["x"])
+
+
+def rest(d):
+    """The pointer off the Dock, in the middle of the work area, and the
+    Dock shrunk back: its icons where they stand at rest. A check before
+    may have left the pointer on the Dock (`check-hitch` ends its
+    dock-after-focus on an end of it, #594): read there, the icons are the
+    magnified row's, and the pointer resting at those places grows other
+    icons under it."""
+    outs = d.ctl_json("outputs") or []
+    o = next((o for o in outs if o.get("active")), outs[0] if outs else {})
+    a = o.get("work_area") or {"x": 0, "y": 0, "w": 1600, "h": 1000}
+    hands(d, (a["x"] + a["w"] / 2, a["y"] + a["h"] / 2))
+    d.settle()
+
+
+def hands(d, to):
+    r = d.ctl("gesture", json.dumps({"kind": "move", "to": {"x": to[0], "y": to[1]}}), "--pace", "human")
+    if r.returncode != 0:
+        raise SystemExit("the hands stopped: %s" % (r.stderr or r.stdout).strip())
+
+
+def profile_last(d):
+    return (d.ctl_json("profile") or {}).get("last") or ""
+
+
+def main():
+    args = sys.argv[1:]
+    live = "--live" in args
+    args = [a for a in args if a != "--live"]
+    out = args[0] if args else tempfile.mkdtemp(prefix="check-dock-magnify-")
+    os.makedirs(out, exist_ok=True)
+    need(PROBE, "frame_probe")
+    c = Checks()
+    marks = []
+    if live:
+        from live_desk import LiveDesk
+        desk = LiveDesk(out)
+    else:
+        desk = Desk("dockmag", out, size=(1600, 1000))
+    res = {"live": live}
+    with desk as d:
+        was_on = (d.ctl_json("profile") or {}).get("on", False)
+        d.ctl("profile", "on")
+        try:
+            if not live:
+                # Headless, the check starts where a check before it left
+                # the pointer (#594): on the Dock's first icon, magnified.
+                first = dock_items(d)[:1]
+                if first:
+                    hands(d, (first[0]["x"] + 4, first[0]["y"] + first[0]["h"] / 2))
+                    d.settle()
+            rest(d)
+            items = dock_items(d)
+            if not c.check(len(items) >= 2, "the Dock has icons in the hit map: %d" % len(items)):
+                c.finish(out)
+            y = items[0]["y"] + items[0]["h"] / 2
+            left, right = items[0]["x"] + items[0]["w"] / 2, items[-1]["x"] + items[-1]["w"] / 2
+            probe = d.spawn([PROBE], log="probe.txt")
+            if not d.wait_window(lambda w: w.get("app_id") == "nova-frame-probe", alive=lambda: d.alive() and probe.poll() is None):
+                raise SystemExit("the probe showed no window")
+            hands(d, (left - 120, y - 200))
+            d.settle()
+            # The sweep starts on a fresh statistics period, so the line
+            # read after it holds the sweep only (a sweep is ~3 s).
+            prev = profile_last(d)
+            wait_for(lambda: profile_last(d) != prev, PERIOD_WAIT)
+            start_line = profile_last(d)
+            marks.append((time.monotonic_ns(), "sweep"))
+            for _ in range(SWEEPS):
+                hands(d, (left, y))
+                hands(d, (right, y))
+                hands(d, (left, y))
+            marks.append((time.monotonic_ns(), "after"))
+            line = wait_for(lambda: (lambda now: now if now != start_line else None)(profile_last(d)), PERIOD_WAIT) or ""
+            hands(d, (left - 120, y - 200))
+            d.settle()
+            probe.terminate()
+            wait_for(lambda: probe.poll() is not None)
+            # Each icon under a resting pointer: the hit map has it there.
+            hit = 0
+            for item in items:
+                at = (item["x"] + item["w"] / 2, item["y"] + item["h"] / 2)
+                hands(d, at)
+                d.settle()
+                under = [h for h in dock_items(d) if h["x"] <= at[0] < h["x"] + h["w"] and h["y"] <= at[1] < h["y"] + h["h"]]
+                hit += bool(under and under[0]["action"] == item["action"])
+            hands(d, (left - 120, y - 200))
+        finally:
+            if not was_on:
+                d.ctl("profile", "off")
+    shown, discarded = fp.read_probe(os.path.join(out, "probe.txt"))
+    steps = fp.slices(shown, discarded, marks)
+    sweep = steps.get("sweep") or {}
+    print("        " + fp.line("sweep", sweep))
+    res.update(sweep=sweep, icons=len(items), hit=hit, profile=line)
+    ok = "fps" in sweep
+    c.check(ok, "the probe drew through the sweep")
+    if ok:
+        for k in ("fps", "missed_vblanks", "missed_percent", "hitch_ms_per_s", "worst_gap_ms"):
+            metric("dock_sweep_%s" % k, sweep[k], "")
+    m = FRAME_COST.search(line)
+    if m:
+        cost = dict(zip(("frames", "full", "build_avg_ms", "build_max_ms", "render_avg_ms", "render_max_ms"), map(float, m.groups())))
+        res["cost"] = cost
+        print("        frame cost over the sweep: %s" % cost)
+        for k, v in cost.items():
+            metric("dock_sweep_%s" % k, v, "ms" if k.endswith("_ms") else "")
+    else:
+        print("        no statistics line covered the sweep (waited %.0f s): frame cost left out" % PERIOD_WAIT)
+    metric("dock_icons_hit_percent", round(100.0 * hit / len(items), 1), "%")
+    c.check(hit == len(items), "every icon is under the pointer where it is shown: %d of %d" % (hit, len(items)))
+    with open(os.path.join(out, "dock.json"), "w") as f:
+        json.dump(res, f, indent=1, ensure_ascii=False)
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

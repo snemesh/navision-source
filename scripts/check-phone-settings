@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Настройки → Телефон on a computer never paired: the page, pressed as a person presses it.
+
+On a headless NovaOS of its own, with the real `nova-phone-authd` (`--session
+--fake-allow` on a private dbus-daemon the desk takes for its system bus, an
+empty state: no declaration of the owner's keys) and a stand-in for the agents'
+service on the desk's own socket, which answers `projects` and `phone_access`
+as the check tells it:
+
+- «Доступ с телефона» on writes the access file and asks the service to bring
+  access up;
+- under a service older than the request (#2097) «Подключить телефон» makes no
+  code and says to wait for the service — not «typed semantics» (#2091);
+- when the person did not confirm the keys, it says so and the button stays;
+- once the service listens (the stand-in declares keys at the authority, as the
+  owner does), the same button shows the code.
+
+Each step leaves a picture of the page in OUT_DIR: what it says is read by eye
+(a row of words has no control to list), the flow by `nova-ctl hits`.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-settings-app -p nova-phone-authd
+    scripts/check-phone-settings [OUT_DIR]
+
+Needs a GPU render node, dbus-daemon and gdbus. The desk runs in a private
+XDG_RUNTIME_DIR and config home and on a bus of its own: the desktop on the
+monitor, the user's access file and the installed authority are never touched.
+"""
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, UI_WAIT, Checks, Desk, need, skip, wait_for  # noqa: E402
+
+APP = os.path.join(RELEASE, "nova-settings")
+AUTHD = os.path.join(RELEASE, "nova-phone-authd")
+SIZE = (1920, 1080)
+SETTINGS = {"theme": "light", "dust": False, "motion": False, "autotile": False}
+NAME, PATH = "org.novaos.Phone1", "/org/novaos/Phone1"
+OLDER = {"kind": "error", "message": "bad request: unknown variant `phone_access`, expected one of `list`, `create`"}
+# What the person waits for at most: a press, the worker's call to the stand-in and the authority, a frame.
+STEP = 4 * UI_WAIT
+
+
+class Authority:
+    """The real authority on a private bus. It ends by itself when idle (10 s), and nothing on this bus starts
+    it again by name: a thread does, for as long as the check runs. Its state stays in its folder."""
+
+    def __init__(self):
+        self.daemon = subprocess.Popen(["dbus-daemon", "--session", "--nofork", "--print-address"], stdout=subprocess.PIPE, text=True)
+        self.address = self.daemon.stdout.readline().strip()
+        self.dir = tempfile.mkdtemp(prefix="phone-authd-")
+        # The private directory refuses a group-writable ancestor.
+        os.chmod(self.dir, 0o755)
+        self.state = os.path.join(self.dir, "authority")
+        subprocess.run([AUTHD, "init", "--owner", str(os.getuid()), "--state", self.state], check=True)
+        self.env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS=self.address)
+        self.stop = False
+        self.proc = None
+        self.log = open(os.path.join(self.dir, "authd.log"), "w")
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while not self.stop:
+            self.proc = subprocess.Popen([AUTHD, "--session", "--fake-allow", "--state", self.state], env=self.env, stdout=self.log, stderr=self.log)
+            self.proc.wait()
+
+    def call(self, method, *args):
+        return subprocess.run(["gdbus", "call", "--address", self.address, "--dest", NAME, "--object-path", PATH, "--method",
+                               "%s.%s" % (NAME, method), *args], capture_output=True, text=True, timeout=STEP)
+
+    def named(self):
+        return self.call("Declaration").returncode == 0
+
+    def declare(self):
+        """The owner's keys declared, as `nova-agentd` does when it brings access up (any two keys will do here)."""
+        key = "[%s]" % ", ".join("0x%02x" % b for b in range(1, 33))
+        done = self.call("Declare", "1", key, key)
+        return done.returncode == 0, (done.stderr or done.stdout).strip()
+
+    def close(self):
+        self.stop = True
+        for p in (self.proc, self.daemon):
+            if p and p.poll() is None:
+                p.terminate()
+                p.wait()
+        self.log.close()
+        shutil.rmtree(self.dir, True)
+
+
+class Agents:
+    """The stand-in for the agents' service: one JSON line in, one out. `mode` is what `phone_access` answers:
+    "older" (the request is unknown to it), "declined", or "listening" (after declaring keys at the authority)."""
+
+    def __init__(self, path, authority, access_file):
+        self.mode, self.asked, self.authority, self.access_file = "older", [], authority, access_file
+        self.declared = None
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(path)
+        self.sock.listen(8)
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.client, args=(conn,), daemon=True).start()
+
+    def client(self, conn):
+        with conn, conn.makefile("rb") as lines:
+            for line in lines:
+                op = json.loads(line).get("op")
+                self.asked.append(op)
+                conn.sendall(json.dumps(self.answer(op), ensure_ascii=False).encode() + b"\n")
+
+    def answer(self, op):
+        if op == "projects":
+            return {"kind": "projects", "projects": [{"id": "p1", "name": "Сайт", "folders": ["/home/user/site"]}]}
+        if op != "phone_access":
+            return {"kind": "error", "message": "the stand-in service knows only projects and phone access"}
+        if self.mode == "older":
+            return OLDER
+        if self.mode == "declined":
+            return {"kind": "phone_access", "access": {"state": "declined"}}
+        if self.declared is None:
+            self.declared = self.authority.declare()
+        with open(self.access_file) as f:
+            return {"kind": "phone_access", "access": {"state": "listening", "addresses": json.load(f).get("listen", [])}}
+
+    def asks(self, op):
+        return self.asked.count(op)
+
+
+class Conn:
+    def __init__(self, d):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(UI_WAIT)
+        self.sock.connect(os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket))
+        self.file = self.sock.makefile("rb")
+
+    def ask(self, req):
+        self.sock.sendall(json.dumps(req).encode() + b"\n")
+        return json.loads(self.file.readline() or b"null")
+
+
+def hits(d, what=""):
+    try:
+        return json.loads(d.ctl("hits", "--json", what).stdout) or []
+    except json.JSONDecodeError:
+        return []
+
+
+def press(d, what):
+    """A click at the middle of the place doing `what`; False when there is none."""
+    h = wait_for(lambda: next(iter(hits(d, what)), None))
+    if h:
+        d.click(h["x"] + h["w"] / 2, h["y"] + h["h"] / 2)
+    return bool(h)
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="phone-settings-")
+    need(APP, "nova-settings")
+    need(AUTHD, "nova-phone-authd")
+    for tool in ("dbus-daemon", "gdbus"):
+        if not shutil.which(tool):
+            skip("%s is missing" % tool)
+    checks = Checks()
+    authority = Authority()
+    try:
+        checks.check(wait_for(authority.named, limit=STEP), "the real authority serves on the check's own bus")
+        offer = authority.call("Offer", "['p1']", "false", "false")
+        checks.check(offer.returncode != 0 and "typed semantics" in offer.stderr, "with an empty state it makes no offer, as on 2026-11-23: %s"
+                     % offer.stderr.strip()[-80:])
+        with Desk("ph", out, size=SIZE, settings=dict(SETTINGS), env={"DBUS_SYSTEM_BUS_ADDRESS": authority.address}) as d:
+            access_file = os.path.join(d.config, "nova", "phone.json")
+            agents = Agents(os.path.join(d.runtime, "nova", "agent.sock"), authority, access_file)
+            c = Conn(d)
+            checks.check(c.ask({"op": "open_settings", "section": "phone"}).get("kind") == "ok", "open_settings phone is taken")
+            checks.check(d.wait_window(lambda w: w.get("app_id") == "nova-settings") is not None, "the app's window opens")
+            switch = wait_for(lambda: next((h for h in hits(d, "Phone(") if "Access(" in h["action"]), None), limit=STEP)
+            if switch is None:
+                print("  hits: %s" % sorted({h["action"] for h in hits(d)}))
+                checks.check(False, "the page shows «Доступ с телефона»")
+                checks.finish(out)
+            checks.check(wait_for(lambda: agents.asks("projects") > 0, limit=STEP), "the page reads the projects from the agents' service")
+            d.idle()
+            d.shot("1-new-computer")
+
+            # Access on: the file is written and the service is asked at once.
+            checks.check(press(d, switch["action"]), "a press on «Доступ с телефона»")
+            checks.check(wait_for(lambda: os.path.exists(access_file), limit=STEP), "the access file is written")
+            checks.check(wait_for(lambda: agents.asks("phone_access") == 1, limit=STEP), "and the service is asked to bring access up")
+            d.idle()
+            d.shot("2-access-on-older-service")
+
+            project = wait_for(lambda: next((h for h in hits(d, "Phone(") if "Project(0)" in h["action"]), None), limit=STEP)
+            checks.check(project is not None and press(d, project["action"]), "a press on the project")
+            connect = lambda: next((h for h in hits(d, "Phone(") if "Connect" in h["action"]), None)  # noqa: E731
+            closes = lambda: any("CloseCode" in h["action"] for h in hits(d, "Phone("))  # noqa: E731
+
+            def pressed(n, what):
+                """«Подключить телефон», pressed for the `n`-th time: the service is asked again each time."""
+                ok = wait_for(connect, limit=STEP) is not None and press(d, connect()["action"])
+                checks.check(ok and wait_for(lambda: agents.asks("phone_access") == n + 1, limit=STEP), what)
+
+            # An older service cannot be asked, and the authority has no declaration: no code, and the button stays.
+            pressed(1, "«Подключить телефон» under an older service asks it first")
+            checks.check(wait_for(connect, limit=STEP) is not None and not closes(), "no code is shown, the button is there to press again")
+            d.idle()
+            d.shot("3-no-code-older-service")
+
+            agents.mode = "declined"
+            pressed(2, "pressed again once the service knows the request: the keys are asked about")
+            checks.check(wait_for(connect, limit=STEP) is not None and not closes(), "not confirmed: no code, the button stays")
+            d.idle()
+            d.shot("4-no-code-keys-not-confirmed")
+
+            agents.mode = "listening"
+            pressed(3, "pressed a third time: the service brings access up")
+            checks.check(agents.declared is not None and agents.declared[0], "the keys are declared at the real authority: %s" % (agents.declared,))
+            checks.check(wait_for(closes, limit=STEP), "and the code is on the page")
+            # No wait for a still screen here: the code's minutes tick every second.
+            d.shot("5-code")
+            print("  the stand-in was asked: %s" % agents.asked)
+    finally:
+        authority.close()
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

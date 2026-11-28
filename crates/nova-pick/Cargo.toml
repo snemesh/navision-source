@@ -1,0 +1,15 @@
+[package]
+name = "nova-pick"
+description = "NovaOS's file picker protocol: what the portal backend (nova-portal) asks Files (nova-files --pick) to pick, and the answer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-jobs.workspace = true
+nova-launch.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

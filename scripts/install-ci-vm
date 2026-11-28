@@ -1,0 +1,207 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# CI of NovaOS on the build server instead of GitHub's machines (docs/CI-VM.md):
+# an incus virtual machine with GitHub runners inside, which run the Linux
+# jobs of ci.yml, headless.yml and done.yml (the repository variable
+# CI_RUNS_ON set to "ubuntu-24.04" sends them back to GitHub). The code of
+# a pull request runs there, walled off from the user's files, session and
+# root by the machine itself.
+#
+#   scripts/install-ci-vm            install incus, make the machine, register its runners
+#   scripts/install-ci-vm --status   the machine, its slice and its runners
+#   scripts/install-ci-vm --remove   unregister the runners, delete the machine
+#
+# Run as the user, signed in with `gh` as an admin of the repo. Root is asked
+# once, through nova-sudo (its window shows the command); the registration
+# token goes to the machine on stdin, never a command line or a file.
+#
+# NOVA_CI_CPUS     host threads the machine runs on (default: the second CCD)
+# NOVA_CI_MEM      its memory (default 16GiB)
+# NOVA_CI_DISK     its disk (default 400GiB)
+# NOVA_CI_POOL     where the disk lives (default /srv/pool/nova-ci)
+# NOVA_CI_RUNNERS  runners inside (default 5)
+set -eu
+
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+REPO="${NOVA_RUNNER_REPO:?Set the repository that owns your runner}"
+VM=nova-ci
+IMAGE=images:ubuntu/24.04/cloud
+LIB=/usr/local/lib/nova
+# The jobs' files, shared into the machine as /srv/ci-artifacts (scripts/ci-artifacts).
+ARTIFACTS=/srv/pool/ci-artifacts
+POOL_DIR="${NOVA_CI_POOL:-/srv/pool/nova-ci}"
+# All of it stays resident on the host once touched (qemu's memory never
+# goes back), beside the desk, the threads' builds and Claude on 64 GB. At
+# 24GiB the host ran out on 2026-11-06 and the kernel killed qemu; the
+# machine's own swap (ci-vm-provision) takes a job's peak instead.
+MEM="${NOVA_CI_MEM:-16GiB}"
+DISK="${NOVA_CI_DISK:-400GiB}"
+RUNNERS="${NOVA_CI_RUNNERS:-5}"
+# How long a fresh machine may take to boot until its agent answers. A cloud
+# image boots in well under a minute; five give a loaded host room. Hitting it
+# says so and leaves the machine as it is, to look at with `incus console`.
+AGENT_WAIT=300
+
+die() { printf 'install-ci-vm: %s\n' "$*" >&2; exit 1; }
+
+# The host threads of the second L3 cache (the second CCD of a Ryzen): the
+# first, where the desk and games run, stays the host's. One L3 only: the
+# upper half of the cores, both threads of each.
+second_ccd() {
+    lscpu -p=CPU,CORE,CACHE | awk -F, '
+        /^#/ { next }
+        { n = split($3, c, ":"); l3[$1] = c[n]; core[$1] = $2; if (c[n] > max) max = c[n]; if ($2 > maxcore) maxcore = $2 }
+        END {
+            for (cpu in l3) if ((max > 0 && l3[cpu] == max) || (max == 0 && core[cpu] * 2 > maxcore)) list = list (list ? "," : "") cpu
+            print list
+        }' | tr , '\n' | sort -n | paste -sd, -
+}
+
+# Waits until the agent in the machine answers. A fresh cloud image restarts
+# itself once a few seconds into its first boot (cloud-init), so a moment of
+# STOPPED is no failure; still stopped after STOPPED_WAIT is.
+STOPPED_WAIT=60
+wait_agent() {
+    t=0 stopped=0
+    until incus exec "$VM" -- true 2>/dev/null; do
+        if [ "$(incus list "$VM" -c s -f csv)" = RUNNING ]; then
+            stopped=0
+        else
+            stopped=$((stopped + 2))
+            [ "$stopped" -lt "$STOPPED_WAIT" ] || die "$VM stopped for ${STOPPED_WAIT} s while booting: incus console $VM --show-log"
+        fi
+        [ "$t" -lt "$AGENT_WAIT" ] || die "$VM did not answer in ${AGENT_WAIT} s; it is left running: incus console $VM --show-log"
+        sleep 2
+        t=$((t + 2))
+    done
+}
+
+# --- as root, through nova-sudo -------------------------------------------
+if [ "${1:-}" = --root ]; then
+    [ "$(id -u)" -eq 0 ] || die "--root is the part nova-sudo runs"
+    [ $# -eq 6 ] || die "--root CPUS MEM DISK RUNNERS POOL"
+    cpus=$2 MEM=$3 DISK=$4 RUNNERS=$5 POOL_DIR=$6
+    read -r token
+    export DEBIAN_FRONTEND=noninteractive
+    command -v incus >/dev/null || { apt-get update -q && apt-get install -y -q incus qemu-system-x86 ovmf >/dev/null; }
+    systemctl enable --now incus.socket >/dev/null 2>&1 || true
+    incus storage show default >/dev/null 2>&1 || incus admin init --minimal
+    if ! incus storage show nova-ci >/dev/null 2>&1; then
+        mkdir -p "$POOL_DIR"
+        incus storage create nova-ci dir source="$POOL_DIR"
+    fi
+
+    install -Dm755 "$HERE/ci-vm" "$LIB/ci-vm"
+    # No dash in its name: systemd reads nova-ci.slice as a child of
+    # nova.slice, where its weight would count only against its siblings.
+    if [ -f /etc/systemd/system/nova-ci.slice ]; then
+        rm -f /etc/systemd/system/nova-ci.slice
+        systemctl daemon-reload
+    fi
+    cat >/etc/systemd/system/novaci.slice <<'EOF'
+# The CI virtual machine (docs/CI-VM.md): a tenth of the desk's weight on any
+# thread both want. ci-vm puts its qemu here and halves it more during games.
+[Unit]
+Description=NovaOS CI virtual machine
+
+[Slice]
+CPUWeight=10
+IOWeight=10
+EOF
+    cat >/etc/systemd/system/nova-ci-vm.service <<EOF
+# Starts the CI virtual machine at boot, behind the desk (docs/CI-VM.md).
+[Unit]
+Description=NovaOS CI virtual machine ($VM)
+After=incus.service incus.socket network-online.target
+Wants=incus.service
+
+# It stays, asleep on incus's events: a restart of the machine (its own
+# reboot, a kernel update) is a new qemu, which goes back into the slice.
+[Service]
+Type=simple
+ExecStart=$LIB/ci-vm watch
+ExecStop=$LIB/ci-vm stop
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    # Game mode: the machine steps back while Steam runs, and comes back.
+    mkdir -p /etc/systemd/system/nova-game@.service.d
+    cat >/etc/systemd/system/nova-game@.service.d/nova-ci.conf <<EOF
+[Service]
+ExecStartPre=-+$LIB/ci-vm game on
+ExecStopPost=-+$LIB/ci-vm game off
+EOF
+    systemctl daemon-reload
+
+    if ! incus info "$VM" >/dev/null 2>&1; then
+        incus init "$IMAGE" "$VM" --vm -s nova-ci \
+            -c limits.cpu="$cpus" -c limits.memory="$MEM" -c boot.autostart=false \
+            -d root,size="$DISK"
+    else
+        # A machine made before: its memory as asked now, from its next boot.
+        incus config set "$VM" limits.memory="$MEM"
+    fi
+    # The jobs' files (logs, frames, reports, main's release) on the host's
+    # disk instead of GitHub's artifact storage (scripts/ci-artifacts): one
+    # folder of the host, root's, the only one the machine sees.
+    install -d -m 755 -o root -g root "$ARTIFACTS"
+    if ! incus config device get "$VM" ci-artifacts source >/dev/null 2>&1; then
+        incus config device add "$VM" ci-artifacts disk source="$ARTIFACTS" path=/srv/ci-artifacts
+    fi
+    systemctl enable nova-ci-vm.service
+    systemctl restart nova-ci-vm.service
+    wait_agent
+    incus file push "$HERE/ci-vm-provision" "$VM/root/ci-vm-provision" --mode 0755
+    code=0
+    printf '%s\n' "$token" | incus exec "$VM" -- /root/ci-vm-provision "$REPO" "$RUNNERS" || code=$?
+    case $code in
+        0) ;;
+        # It installed the generic kernel: boot into it. A new qemu, so back into the slice.
+        10) incus restart "$VM" && wait_agent && sleep 2 ;;
+        *) die "ci-vm-provision failed ($code)" ;;
+    esac
+    "$LIB/ci-vm" status
+    exit 0
+fi
+
+# --- as the user ----------------------------------------------------------
+command -v gh >/dev/null || die "нет gh: sudo apt install gh && gh auth login"
+gh auth status >/dev/null 2>&1 || die "gh не вошёл: gh auth login"
+
+as_root=sudo
+for s in /usr/lib/novaos/current/target/release/nova-sudo; do
+    [ -x "$s" ] && as_root=$s
+done
+
+case "${1:-}" in
+    --status)
+        $as_root "$LIB/ci-vm" status
+        gh api "repos/$REPO/actions/runners" --jq '.runners[] | select(.labels | any(.name == "novaos-ci")) | "\(.name)  \(.status)  busy=\(.busy)"'
+        exit 0
+        ;;
+    --remove)
+        gh api "repos/$REPO/actions/runners" --jq '.runners[] | select(.labels | any(.name == "novaos-ci")) | .id' |
+            while read -r id; do gh api -X DELETE "repos/$REPO/actions/runners/$id"; done
+        $as_root sh -c "systemctl disable --now nova-ci-vm.service; incus delete --force $VM;
+            rm -f /etc/systemd/system/novaci.slice /etc/systemd/system/nova-ci-vm.service \
+                  /etc/systemd/system/nova-game@.service.d/nova-ci.conf $LIB/ci-vm; systemctl daemon-reload"
+        echo "CI-машина снята. Чтобы CI шёл на GitHub: gh variable set CI_RUNS_ON --body '\"ubuntu-24.04\"'"
+        exit 0
+        ;;
+    '') ;;
+    *) sed -n '10,12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+
+[ -e /dev/kvm ] || die "нет /dev/kvm: виртуализация выключена в BIOS"
+cpus="${NOVA_CI_CPUS:-$(second_ccd)}"
+[ -n "$cpus" ] || die "не нашёл потоков для машины: задай NOVA_CI_CPUS"
+mkdir -p "$(dirname "$POOL_DIR")" 2>/dev/null || true
+echo "Машина $VM: потоки $cpus, память $MEM, диск $DISK в $POOL_DIR, runner'ов $RUNNERS"
+token=$(gh api -X POST "repos/$REPO/actions/runners/registration-token" --jq .token) \
+    || die "GitHub не дал токен: нужен admin в $REPO"
+printf '%s\n' "$token" | $as_root "$HERE/install-ci-vm" --root "$cpus" "$MEM" "$DISK" "$RUNNERS" "$POOL_DIR"
+echo "Готово: Linux-задачи CI идут в $VM. Вернуть на GitHub: gh variable set CI_RUNS_ON --body '\"ubuntu-24.04\"'"

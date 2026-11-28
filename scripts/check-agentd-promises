@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that System Brain's promises survive a restart of the service
+(`crates/nova-agentd/src/hub/promises.rs`, `docs/system-brain/dispatcher.md`,
+«Обещания службы»): a nova-agentd of this checkout on a socket and state of
+its own (never the user's), a project whose dispatcher and tasks run on
+`scripts/fake-acp-agent`, and, through the service's socket:
+
+- the dispatcher rests and nobody listens to it: a task that ends and one
+  that asks permission leave their lines in its updates, and it asks for a
+  round in 30 minutes;
+- `promises.json` beside the sessions says so;
+- the service is stopped (SIGTERM, as systemd does for a new binary) and
+  started again on the same state;
+- the round is due at the same moment, read back from the file;
+- the user opens the dispatcher: it is told both tasks' lines, once, as
+  the service's updates, and answers;
+- a second restart tells it nothing again;
+- the dispatcher archives the finished task through its own tools
+  (`nova-dispatch`, by its door) and records a card in its chat; the tools
+  list it in the archive with its date before and after a restart, then
+  bring it back (`reopen_task`); `tell_task` wakes it and it answers.
+
+The queue of a model's server (`hub/queue.rs`) needs a profile on Claude
+Code: its restart is covered by the unit tests (`hub::promises`).
+
+    cargo build -p nova-agentd -p nova-ctl -p nova-mcp   # nova-mcp builds nova-dispatch
+    scripts/check-agentd-promises [--bin DIR] [OUT_DIR]
+
+DIR: where the binaries are (the newer of target/debug and target/release).
+Needs python3 only: no GPU, no display, no subscription. Exit 0 passed, 1 failed.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+from check_agent_env import agent_env
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_script(name):
+    """A script without the .py suffix as a module (its helpers, not its main)."""
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(SCRIPTS, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+# The service's link, a journal followed and the step's limit: those of check-brain-acp.
+acp = load_script("check-brain-acp")
+Fail, Link, Watch, kind, STEP, FAKE = acp.Fail, acp.Link, acp.Watch, acp.kind, acp.STEP, acp.FAKE
+UPDATES = "[обновления задач]"
+
+
+def dispatch_tools(program, env, calls):
+    """`nova-dispatch` with these tool calls in turn: the text of each answer
+    (an error's too, after «error: »)."""
+    lines = [json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                         "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check", "version": "0"}}})]
+    for i, (name, arguments) in enumerate(calls, 1):
+        lines.append(json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": name, "arguments": arguments}}))
+    p = subprocess.Popen([program], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    answers = {}
+    try:
+        # One call at a time: each waits for the one before. Each tool
+        # returns at once; a tool that hangs fails the check at STEP.
+        for i, line in enumerate(lines):
+            p.stdin.write(line + "\n")
+            p.stdin.flush()
+            while i not in answers:
+                out = p.stdout.readline()
+                if not out:
+                    raise Fail("nova-dispatch ended before answering %s" % line)
+                reply = json.loads(out)
+                if "id" in reply:
+                    result = reply.get("result", {})
+                    said = " ".join(c.get("text", "") for c in result.get("content", []))
+                    answers[reply["id"]] = ("error: " if result.get("isError") else "") + said
+        p.stdin.close()
+        p.wait(STEP)
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+    return [answers[i] for i in range(1, len(lines))]
+
+
+def start_service(bin_dir, sock, agents_dir, env, service_log, out, *, fixtures=None):
+    """nova-agentd of `bin_dir` on `sock` with its state in `agents_dir`,
+    once its socket is there. The scenario supplies its private HOME and any fixture executables."""
+    if os.path.exists(sock):
+        os.unlink(sock)
+    service = subprocess.Popen([os.path.join(bin_dir, "nova-agentd"), "--socket", sock, "--state", agents_dir],
+                               env=agent_env(env, env["HOME"], fixtures), stdout=service_log, stderr=subprocess.STDOUT)
+    deadline = time.monotonic() + STEP
+    while not os.path.exists(sock) and time.monotonic() < deadline and service.poll() is None:
+        time.sleep(0.05)
+    if not os.path.exists(sock):
+        raise Fail("nova-agentd did not start: see %s/agentd.log" % out)
+    return service
+
+
+def stop_service(service):
+    """SIGTERM, as systemd stops it for a new binary."""
+    service.send_signal(signal.SIGTERM)
+    try:
+        service.wait(STEP)
+    except subprocess.TimeoutExpired:
+        service.kill()
+        service.wait()
+
+
+def main():
+    args = sys.argv[1:]
+    checks, failed = [], []
+
+    def check(name, ok, detail=""):
+        checks.append((name, ok, detail))
+        print(("ok    " if ok else "FAIL  ") + name + ("" if ok else ": " + detail), flush=True)
+        if not ok:
+            failed.append(name)
+
+    try:
+        bin_dir = acp.bins(args)
+    except Fail as e:
+        print(e)
+        return 1
+    out = args[0] if args else tempfile.mkdtemp(prefix="check-agentd-promises-")
+    os.makedirs(out, exist_ok=True)
+    # A short private folder: a socket path has 108 bytes at most.
+    run = tempfile.mkdtemp(prefix="nprm-", dir="/tmp")
+    os.chmod(run, 0o700)
+    home = tempfile.mkdtemp(prefix="check-agentd-promises-home-")
+    config, state, work = (os.path.join(home, d) for d in ("config", "state", "work"))
+    for d in (os.path.join(config, "nova"), state, work):
+        os.makedirs(d)
+    # The fake agent writes its log in a folder of the check's home: in the
+    # cage (nova_cage) the home's own files are read-only (#845), and so is
+    # /tmp when the home lies in it.
+    os.makedirs(os.path.join(home, "log"))
+    log = os.path.join(home, "log", "fake-acp.log")
+    open(log, "w").close()
+    agents = {"github": "off", "agents": [
+        {"id": "fake-acp", "label": "Fake ACP", "command": shutil.which("python3"), "args": [FAKE], "env": {"FAKE_ACP_LOG": log},
+         "modes": {"auto": "yolo"}},
+    ]}
+    with open(os.path.join(config, "nova", "agents.json"), "w") as f:
+        json.dump(agents, f)
+    env = dict(os.environ, NOVA_SANDBOX=acp.CAGED, HOME=home, XDG_CONFIG_HOME=config, XDG_STATE_HOME=state, NOVA_AGENT_SOCKET=os.path.join(run, "agent.sock"))
+    sock = env["NOVA_AGENT_SOCKET"]
+    agents_dir = os.path.join(state, "agents")
+    promises = os.path.join(agents_dir, "promises.json")
+    service_log = open(os.path.join(out, "agentd.log"), "w")
+
+    def start():
+        return start_service(bin_dir, sock, agents_dir, env, service_log, out)
+
+    stop = stop_service
+
+    def kept():
+        with open(promises) as f:
+            return json.load(f)
+
+    def updates_told():
+        """The messages of updates the fake agents were told."""
+        told = []
+        for m in map(json.loads, open(log)):
+            if m.get("method") == "session/prompt":
+                text = "".join(p.get("text", "") for p in m["params"]["prompt"])
+                # The message itself, after the session's instructions: a
+                # task's instructions name the updates' mark too (what a
+                # message that begins with it is), and are no update.
+                said = text.rsplit("</instructions>", 1)[-1]
+                if said.startswith(UPDATES):
+                    told.append(said)
+        return told
+
+    service = None
+    try:
+        service = start()
+        link = Link(sock)
+        project = {"id": "", "name": "Обещания", "folders": [work], "instructions": "",
+                   "roles": {"dispatcher": {"provider": "fake-acp"}, "tasks": {"provider": "fake-acp"}}}
+        pid = link.ask({"op": "save_project", "project": project})["project"]["id"]
+        disp = link.ask({"op": "dispatcher", "project": pid})["id"]
+        check("the dispatcher rests", link.ask({"op": "rest", "id": disp, "rest": True}).get("kind") == "ok")
+
+        def task(text):
+            tid = link.ask({"op": "create", "provider": "fake-acp", "cwd": work, "model": None, "autonomy": "ask", "parent": disp})["id"]
+            watch = Watch(sock, tid)
+            link.ask({"op": "say", "id": tid, "text": text})
+            return tid, watch
+
+        done, watch = task("hello")
+        watch.until("the first task's turn end", kind("turn_finished"))
+        asks, watch = task("run make")
+        watch.until("the second task's question", kind("approval"))
+        reply = link.ask({"op": "check_back", "id": disp, "minutes": 30, "reason": "сборка"})
+        check("the dispatcher asks for a round in 30 min", reply.get("kind") == "ok", str(reply))
+        # The writer thread writes after the hub's tick: wait for the file to say it.
+        deadline = time.monotonic() + STEP
+        before = {}
+        while time.monotonic() < deadline:
+            if os.path.exists(promises):
+                before = next((d for d in kept()["dispatchers"] if d["id"] == disp), {})
+                if len(before.get("updates", {}).get("lines", [])) == 2 and before.get("round", {}).get("due_ms"):
+                    break
+            time.sleep(0.05)
+        lines = [l for _, l in before.get("updates", {}).get("lines", [])]
+        check("promises.json keeps both tasks' lines", len(lines) == 2 and "ждёт разрешения: $ make" in lines[1], str(lines))
+        due = before.get("round", {}).get("due_ms") or 0
+        in_minutes = (due / 1000 - time.time()) / 60
+        check("promises.json keeps the round, in about 30 min", 29 < in_minutes <= 30, "%.1f min" % in_minutes)
+        check("nobody listens: the dispatcher was told nothing yet", updates_told() == [], str(updates_told()))
+
+        stop(service)
+        service = start()
+        link = Link(sock)
+        after = next((d for d in kept()["dispatchers"] if d["id"] == disp), {})
+        check("after the restart: the round's moment is the same", after.get("round", {}).get("due_ms") == due, str(after.get("round")))
+        sessions = {s["id"]: s for s in link.ask({"op": "list"})["sessions"]}
+        check("after the restart: both tasks are there, asleep", sessions[done]["state"] == "asleep" and sessions[asks]["state"] == "asleep",
+              str({i: sessions[i]["state"] for i in (done, asks)}))
+        watch = Watch(sock, disp)
+        watch.until("the dispatcher's answer to its updates", kind("turn_finished"))
+        told = updates_told()
+        # The second task's question did not outlive the restart: its turn
+        # was cut, and its line says so (one line per task's end, #1124).
+        check("the dispatcher is told both lines once the user opens it", len(told) == 1 and "Задача %d" % done in told[0]
+              and "Задача %d" % asks in told[0] and "прерван перезапуском" in told[0], str(told))
+        check("its answer is in its chat", watch.text().startswith("echo: " + UPDATES), watch.text()[:120])
+
+        stop(service)
+        service = start()
+        link = Link(sock)
+        # Attached: the journal read back comes with it (in either order).
+        opened = Link(sock)
+        msg = opened.ask({"op": "attach", "id": disp, "after": 0})
+        while msg.get("kind") != "attached":
+            msg = opened.next()
+        # A message the service would send goes as the attach is taken in;
+        # a second's grace for the fake agent to log it.
+        time.sleep(1)
+        check("a second restart tells it nothing again", len(updates_told()) == 1, str(updates_told()))
+        left = next((d for d in kept()["dispatchers"] if d["id"] == disp), {})
+        check("promises.json: no lines left", not left.get("updates", {}).get("lines"), str(left))
+        shutil.copy(promises, os.path.join(out, "promises.json"))
+
+        # The dispatcher answers its own archive card. Check the archive
+        # through its door, before and after restarting the service.
+        tools = os.path.join(bin_dir, "nova-dispatch")
+        door = os.path.join(os.path.dirname(sock), "dispatch", "agent.sock")
+        tools_env = dict(env, NOVA_AGENT_SOCKET=door, NOVA_DISPATCHER_ID=str(disp), NOVA_DISPATCHER_PROJECT=pid)
+        archived_prefix = "%d «" % done
+
+        def check_archived(name):
+            listed, = dispatch_tools(tools, tools_env, [("archived_tasks", {})])
+            check(name, any(line.startswith(archived_prefix) and " — archived " in line for line in listed.splitlines()), listed)
+
+        cards = Watch(sock, disp)
+        dispatch_tools(tools, tools_env, [("close_task", {"id": done})])
+        cards.until("the archive card in the dispatcher's chat",
+                    lambda e: e["type"] == "approval" and e["data"]["id"].startswith("archive-"))
+        check_archived("close_task archives it with its date without a user answer")
+        check("it left the list", done not in {s["id"] for s in link.ask({"op": "list"})["sessions"]})
+        stop(service)
+        service = start()
+        link = Link(sock)
+        check_archived("after a restart, archived_tasks still lists it with its date")
+        back, = dispatch_tools(tools, tools_env, [("reopen_task", {"id": done})])
+        check("after a restart, reopen_task brings it back from the archive", back.startswith("Task %d " % done) and "back from the archive" in back, back)
+        sessions = {s["id"]: s for s in link.ask({"op": "list"})["sessions"]}
+        check("it is in the list again, asleep, the dispatcher's task", done in sessions and sessions[done]["state"] == "asleep"
+              and sessions[done].get("parent") == disp, str(sessions.get(done)))
+        again, = dispatch_tools(tools, tools_env, [("archived_tasks", {})])
+        check("and no longer in the archive", "\n%d «" % done not in "\n" + again, again)
+        # Attached: its journal read back comes with it, in either order; its
+        # answer is the text that echoes the new words.
+        follow = Link(sock)
+        follow.ask({"op": "attach", "id": done, "after": 0})
+        told, = dispatch_tools(tools, tools_env, [("tell_task", {"id": done, "text": "ещё раз"})])
+        check("tell_task reaches it", told == "Told task %d." % done, told)
+        answer, deadline = "", time.monotonic() + STEP
+        while "echo: ещё раз" not in answer and time.monotonic() < deadline:
+            item = follow.next().get("entry", {}).get("item", {})
+            event = item.get("event") or {} if item.get("type") == "agent" else {}
+            if event.get("type") == "text":
+                answer += event["data"]["delta"]
+        check("it woke up and answered", "echo: ещё раз" in answer, answer[-200:])
+    except (Fail, StopIteration, KeyError, subprocess.TimeoutExpired, OSError, ValueError) as e:
+        check("ran to the end", False, repr(e))
+    finally:
+        if service:
+            stop(service)
+        shutil.rmtree(run, ignore_errors=True)
+        if os.path.exists(log):
+            shutil.copy(log, os.path.join(out, "fake-acp.log"))
+        shutil.rmtree(home, ignore_errors=True)
+    with open(os.path.join(out, "report.md"), "w") as f:
+        f.write("# check-agentd-promises\n\n" + "\n".join("- %s %s%s" % ("✓" if ok else "✗", n, "" if ok else ": " + d) for n, ok, d in checks) + "\n")
+    print("%d checks, %d failed; %s/report.md" % (len(checks), len(failed), out))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

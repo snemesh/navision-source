@@ -1,0 +1,50 @@
+[package]
+name = "nova-mcp"
+description = "NovaOS as an MCP server for AI agents: windows, desktops, apps, folders, the screenshotter (see, pick, mark up, open, copy), human-like hands, test sessions with UX reports, what is inside windows (AT-SPI), a test browser's DevTools as eyes, projects and system state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-paths.workspace = true
+nova-panic.workspace = true
+nova-words.workspace = true
+nova-agent = { path = "../nova-agent" }
+nova-anim.workspace = true
+nova-ipc.workspace = true
+nova-watch.workspace = true
+nova-ocr.workspace = true
+# `vet_package`: the check «Настроить» runs before an install.
+nova-vet.workspace = true
+nova-record = { path = "../nova-record" }
+# Shell quoting of the test browser's command line (`nova_root::quote`).
+nova-root = { path = "../nova-root" }
+nova-cage = { path = "../nova-cage" }
+nova-shot = { path = "../nova-shot" }
+# Where the user's screenshots go and under what name, the picture fitted as
+# the compositor fits it: a published screenshot is kept by nova-mcp itself.
+nova-screenshot = { path = "../nova-screenshot" }
+# The picture a screenshot reply carries, decoded (`screenshot` background and blur).
+nova-image.workspace = true
+# The accents and wallpapers of this build's design tokens, by name (`settings`).
+nova-theme.workspace = true
+# Settings' section models, read by section (`settings`).
+nova-settings.workspace = true
+base64 = "0.23"
+jiff = { workspace = true }
+nova-time = { workspace = true }
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+# The test browser's DevTools: where they listen, the websocket.
+nova-devtools = { path = "../nova-devtools" }
+# Its frames, read on the client's own thread: plain ws:// on localhost, no TLS.
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[dev-dependencies]
+# The compositor's own reading of a command line, for the launcher's test.
+nova-launch.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,158 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# End to end, as root: the real greetd runs NovaOS's login screen
+# (`nova-comp --greeter`, headless, in folders of its own) and our PAM stack
+# of the users' sessions (session/pam-novaos); a throwaway user with a
+# fresh random password logs in by typed keys, and greetd starts its session.
+# Nothing of the running desktop is touched: no console (greetd's vt =
+# "none"), no runtime folder of a real user. The user and the PAM files are
+# removed at the end.
+#
+#   cargo build --release -p nova-comp -p nova-ctl
+#   sudo scripts/check-greetd                 greetd from PATH (apt install greetd)
+#   sudo NOVA_GREETD=/path/to/greetd scripts/check-greetd
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
+COMP="$TARGET/release/nova-comp"
+CTL="$TARGET/release/nova-ctl"
+GREETD="${NOVA_GREETD:-$(command -v greetd || true)}"
+# Not root: through sudo when it asks no password (CI's runner, a sandbox
+# copy), else skipped (77), as a check without what it needs is.
+if [ "$(id -u)" -ne 0 ]; then
+    if sudo -n true 2>/dev/null; then
+        exec sudo -n env CARGO_TARGET_DIR="$TARGET" ${NOVA_GREETD:+NOVA_GREETD="$NOVA_GREETD"} PATH="$PATH" "$0" "$@"
+    fi
+    echo "SKIP: needs root: sudo $0" >&2
+    exit 77
+fi
+[ -x "$GREETD" ] || { echo "SKIP: no greetd: apt install greetd, or NOVA_GREETD=/path/to/greetd" >&2; exit 77; }
+for b in "$COMP" "$CTL"; do [ -x "$b" ] || { echo "not built: $b" >&2; exit 1; }; done
+
+USER_NAME=novacheck
+created_user=0
+T=$(mktemp -d /tmp/nova-greetd-XXXX)
+chmod 755 "$T"
+# The session writes what it started as here.
+mkdir "$T/out"
+chmod 1777 "$T/out"
+pid=
+cleanup() {
+    [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+    wait 2>/dev/null || true
+    rm -f /etc/pam.d/nova-check-session /etc/pam.d/nova-check-greeter
+    if [ "$created_user" = 1 ]; then
+        loginctl terminate-user "$USER_NAME" 2>/dev/null || true
+        # Its systemd --user may still be going down: -f removes it anyway.
+        userdel -f -r "$USER_NAME" 2>/dev/null || true
+    fi
+    rm -rf "$T"
+}
+trap cleanup EXIT
+
+failed=0
+ok() { echo "  ok    $1"; }
+bad() { echo "  FAIL  $1${2:+: $2}"; failed=$((failed + 1)); }
+
+# The throwaway user: the last in the login screen's row (its uid is the highest).
+useradd -m -s /bin/sh -c "Nova Check" "$USER_NAME"
+created_user=1
+password=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+printf '%s:%s\n' "$USER_NAME" "$password" | chpasswd
+# Its ~/.profile has NovaOS's autostart condition (scripts/install-novaos):
+# greetd sources it before the session, and it must step aside.
+cat >>"/home/$USER_NAME/.profile" <<EOF
+if [ -z "\${XDG_CURRENT_DESKTOP:-}" ]; then echo ran >$T/out/profile-autostart; fi
+EOF
+install -m 644 "$ROOT/session/pam-novaos" /etc/pam.d/nova-check-session
+install -m 644 "$ROOT/session/pam-nova-greeter" /etc/pam.d/nova-check-greeter
+
+# The greeter runs as the user who started this check (sudo's), in folders
+# of its own; its control socket is where nova-ctl looks.
+GREETER_USER="${SUDO_USER:-root}"
+G="$T/greeter"
+mkdir -p "$G/config/nova" "$G/state"
+chown -R "$GREETER_USER" "$G"
+cat >"$T/greeter.sh" <<EOF
+#!/bin/sh
+export XDG_RUNTIME_DIR=$G XDG_CONFIG_HOME=$G/config XDG_STATE_HOME=$G/state NOVA_WAYLAND_SOCKET=wayland-greetd
+export NOVA_COMP_SOCKET=$G/nova/comp-wayland-greetd.sock
+unset WAYLAND_DISPLAY
+exec "$COMP" --greeter --session "$T/session.sh" --backend headless --size 1280x800 --tokens "$ROOT/design/tokens.json" >>$G/greeter.log 2>&1
+EOF
+cat >"$T/session.sh" <<EOF
+#!/bin/sh
+echo "\$(id -un) \${XDG_CURRENT_DESKTOP:-unset} \${NOVA_LOGIN:-unset}" >$T/out/started
+EOF
+chmod 755 "$T/greeter.sh" "$T/session.sh"
+cat >"$T/greetd.toml" <<EOF
+[terminal]
+vt = "none"
+[general]
+service = "nova-check-session"
+runfile = "$T/greetd.run"
+source_profile = true
+[default_session]
+command = "$T/greeter.sh"
+user = "$GREETER_USER"
+service = "nova-check-greeter"
+EOF
+
+"$GREETD" --config "$T/greetd.toml" >"$T/greetd.log" 2>&1 &
+pid=$!
+# nova-ctl as the greeter's user: its control socket is that user's.
+ctl() { runuser -u "$GREETER_USER" -- env NOVA_COMP_SOCKET="$G/nova/comp-wayland-greetd.sock" "$CTL" "$@"; }
+n=0
+until ctl version >/dev/null 2>&1; do
+    n=$((n + 1))
+    if [ "$n" -gt 100 ] || ! kill -0 "$pid" 2>/dev/null; then
+        echo "the login screen did not come up; greetd:" >&2
+        cat "$T/greetd.log" "$G/greeter.log" >&2 2>/dev/null
+        exit 1
+    fi
+    sleep 0.1
+done
+ok "greetd starts NovaOS's login screen"
+ctl screenshot "$T/greeter.png" >/dev/null 2>&1 || true
+
+# The row of people: → to the last, which is the throwaway user.
+people=$(awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/' /etc/passwd | wc -l)
+i=1
+while [ "$i" -lt "$people" ]; do ctl keyboard 106 >/dev/null; i=$((i + 1)); done
+# «wrong», Enter: PAM turns it down (and waits its delay).
+ctl keyboard 17 19 24 49 34 28 >/dev/null
+n=0
+until grep -q "password was wrong" "$G/greeter.log" 2>/dev/null || [ "$n" -gt 100 ]; do n=$((n + 1)); sleep 0.1; done
+grep -q "password was wrong" "$G/greeter.log" && ok "greetd's PAM turns a wrong password down" || bad "greetd's PAM turns a wrong password down"
+# Type the same random password via Linux evdev key codes, then Enter.
+keys=$(printf '%s' "$password" | python3 -c '
+import sys
+codes = dict(zip("0123456789abcdef", [11, 2, 3, 4, 5, 6, 7, 8, 9, 10, 30, 48, 46, 32, 18, 33]))
+print(" ".join(str(codes[c]) for c in sys.stdin.read()))
+')
+unset password
+for key in $keys; do ctl keyboard "$key" >/dev/null; done
+unset keys
+ctl keyboard 28 >/dev/null
+n=0
+until [ -s "$T/out/started" ] || [ "$n" -gt 100 ]; do n=$((n + 1)); sleep 0.1; done
+if [ -s "$T/out/started" ]; then
+    ok "the right password starts the session"
+    read -r who desktop login <"$T/out/started"
+    [ "$who" = "$USER_NAME" ] && ok "as the user picked" || bad "as the user picked" "$who"
+    [ "$desktop" = unset ] && [ "$login" = greeter ] && ok "NOVA_LOGIN=greeter, XDG_CURRENT_DESKTOP unset again for nova-session" || bad "NOVA_LOGIN set, XDG_CURRENT_DESKTOP unset" "$desktop $login"
+    [ ! -e "$T/out/profile-autostart" ] && ok "~/.profile's autostart stepped aside: NovaOS starts once" || bad "~/.profile's autostart stepped aside"
+else
+    bad "the right password starts the session" "$(tail -5 "$T/greetd.log")"
+fi
+grep -q "greetd starts the session; the login screen leaves" "$G/greeter.log" && ok "and the login screen leaves first" || bad "and the login screen leaves first"
+
+if [ "$failed" -gt 0 ]; then
+    echo "check-greetd: $failed failed"
+    sed 's/^/  greetd: /' "$T/greetd.log" | tail -20
+    tail -20 "$G/greeter.log" | sed 's/^/  greeter: /'
+    exit 1
+fi
+echo "check-greetd: all passed"

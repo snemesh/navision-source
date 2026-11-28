@@ -1,0 +1,6 @@
+# Lessons of the novaos-dev skill: nearly every pull request adds one, and
+# parallel ones add them at the end of the same section. A union merge keeps
+# both sides' new lines with no conflict — locally and in the train, which
+# merges with git (scripts/ci-train) and reads this file from main. Edit an
+# old lesson in a pull request of its own: union would keep both versions.
+.claude/skills/novaos-dev/lessons.md merge=union

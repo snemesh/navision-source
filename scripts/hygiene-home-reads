@@ -1,0 +1,20 @@
+# Code that reads the home folder itself instead of nova_paths::xdg (scripts/hygiene.d/test_isolation.py).
+# The numbers only go down (scripts/check-hygiene, rule 9; scripts/hygiene.d/test_isolation.py).
+crates/nova-agent/src/detect.rs 1
+crates/nova-agentd/src/cli_dir.rs 1
+crates/nova-agentd/src/hub/guard/mod.rs 1
+crates/nova-agentd/src/hub/guard/replay.rs 1
+crates/nova-agentd/src/main.rs 1
+crates/nova-brain-app/src/ui/tasks_page.rs 1
+crates/nova-brain/src/aim.rs 1
+crates/nova-brain/src/complete/skills.rs 1
+crates/nova-brain/src/models.rs 1
+crates/nova-brain/src/remote/mod.rs 1
+crates/nova-brain/src/terminal.rs 1
+crates/nova-brain/src/tree/group.rs 1
+crates/nova-cage/src/place.rs 1
+crates/nova-comp/src/chrome/command_bar/ask.rs 1
+crates/nova-comp/src/ipc/mod.rs 1
+crates/nova-disks-app/src/sheet/image.rs 1
+crates/nova-editor-app/src/doc/mod.rs 1
+crates/nova-editor-app/src/main.rs 1

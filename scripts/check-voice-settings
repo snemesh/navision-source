@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check Settings → Голос against a headless NovaOS whose voice service is
+`nova-voxd --fake` (`NOVA_VOXD`): providers as cards, each provider's panel
+built from what it offers, voices heard and chosen, the key typed, saved,
+refused and accepted, the manner of OpenAI, a voice of one's own recorded,
+named, agreed to, made and listed, a file picked for it (a fake picker,
+`NOVA_FILES_PICKER`), and plain-words errors; then Settings → Голосовой ввод:
+the engine that hears chosen by its segment and by `nova-ctl voice-input` —
+in the light and the dark theme. Nothing is played, recorded or sent anywhere: the fake service
+"speaks" silence and "records" a tone's levels into a silent WAV.
+
+The section's buttons are found by what they do (`nova-ctl hits`), the
+pointer clicks them (`nova-ctl pointer`), keys are typed with the agent's
+hands (`nova-ctl gesture`), and `nova-ctl screenshot` takes the frames.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-voxd -p nova-settings-app --bins
+    scripts/check-voice-settings [OUT_DIR]
+
+Frames stay in OUT_DIR (a temporary directory by default). The binaries come
+from $CARGO_TARGET_DIR (else target/). Needs a GPU render node.
+"""
+
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import headless_wait  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+VOXD = os.path.join(TARGET, "release", "nova-voxd")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="voice-settings-")
+os.makedirs(OUT, exist_ok=True)
+SECTION = "10"
+SIZE = (1920, 1080)
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def wav(path, seconds):
+    """A silent 48 kHz mono WAV, as a sample file to pick."""
+    frames = int(48000 * seconds)
+    with open(path, "wb") as f:
+        f.write(b"RIFF" + struct.pack("<I", 36 + 2 * frames) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 48000, 96000, 2, 16))
+        f.write(b"data" + struct.pack("<I", 2 * frames) + b"\0" * (2 * frames))
+
+
+class Run:
+    """A headless NovaOS of its own in `theme` (the desktop on the monitor is never touched)."""
+
+    def __init__(self, theme):
+        self.theme = theme
+        self.conf = tempfile.mkdtemp(prefix="voice-settings-conf-")
+        os.makedirs(os.path.join(self.conf, "config", "nova"))
+        os.makedirs(os.path.join(self.conf, "state"))
+        self.settings = os.path.join(self.conf, "config", "nova", "settings.json")
+        with open(self.settings, "w") as f:
+            json.dump({"theme": theme, "dust": False, "motion": False, "speech": {"engine": "soniox", "voice": "Nina", "agents": True}}, f)
+        fake = os.path.join(self.conf, "nova-voxd")
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\nexec %s --fake \"$@\"\n" % VOXD)
+        os.chmod(fake, 0o755)
+        self.sample = os.path.join(self.conf, "Мой голос.wav")
+        wav(self.sample, 12)
+        picker = os.path.join(self.conf, "picker")
+        with open(picker, "w") as f:
+            f.write("#!/bin/sh\nread -r line\nprintf '%%s\\n' '%s'\n" % json.dumps({"answer": "picked", "paths": [self.sample]}, ensure_ascii=False))
+        os.chmod(picker, 0o755)
+        self.socket = "wayland-voicecheck-%d-%s" % (os.getpid(), theme)
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(name, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(self.conf, "config"), XDG_STATE_HOME=os.path.join(self.conf, "state"),
+                   NOVA_VOXD=fake, NOVA_FAKE_KEYS="soniox", NOVA_FAKE_PACE="40", NOVA_FILES_PICKER=picker, XDG_RUNTIME_DIR=RUNTIME)
+        self.log = open(os.path.join(OUT, "comp-%s.log" % theme), "w")
+        args = [COMP, "--backend", "headless", "--size", "%dx%d" % SIZE, "--scale", "1", "--settings", SECTION]
+        self.comp = subprocess.Popen(args, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket)
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        time.sleep(1.0)
+
+    def ctl(self, *argv):
+        p = subprocess.run([CTL, *argv], env=self.env, capture_output=True, timeout=30)
+        return p.returncode, (p.stdout + p.stderr).decode(errors="replace")
+
+    def hits(self):
+        code, out = self.ctl("hits", "--json", "Speech")
+        return json.loads(out) if code == 0 else []
+
+    def find(self, action, timeout=4.0):
+        """The place of the press doing `action`, waiting for it to show."""
+        until = time.time() + timeout
+        while True:
+            for h in self.hits():
+                if h["action"] == "Settings(Speech(%s))" % action:
+                    return h
+            if time.time() > until:
+                return None
+            time.sleep(0.1)
+
+    def gone(self, action):
+        """Whether the press doing `action` goes from the window: waited for
+        as an event (headless_wait.until), not looked at once — a look just
+        after a click saw the window as it was before it (run 43202292144:
+        «tts-1 takes no manner: its field is gone»)."""
+        try:
+            return headless_wait.until(lambda: all(h["action"] != "Settings(Speech(%s))" % action for h in self.hits()), "%s gone" % action)
+        except headless_wait.Stuck:
+            return False
+
+    def click(self, action, timeout=4.0):
+        h = self.find(action, timeout)
+        check(h is not None, "a place for %s" % action)
+        if h:
+            code, out = self.ctl("pointer", str(round(h["x"] + h["w"] / 2)), str(round(h["y"] + h["h"] / 2)), "--click")
+            if code != 0:
+                check(False, "click %s: %s" % (action, out.strip()))
+            time.sleep(0.25)
+        return h is not None
+
+    def type(self, text):
+        code, out = self.ctl("gesture", json.dumps({"kind": "type", "text": text}), "--pace", "fast")
+        check(code == 0, "typed %r (%s)" % (text, out.strip()))
+        time.sleep(0.2)
+
+    def keys(self, combo):
+        code, out = self.ctl("gesture", json.dumps({"kind": "keys", "combo": combo}), "--pace", "fast")
+        check(code == 0, "keys %s (%s)" % (combo, out.strip()))
+        time.sleep(0.25)
+
+    def shot(self, name):
+        time.sleep(0.45)
+        path = os.path.join(OUT, "%s-%s.png" % (self.theme, name))
+        code, out = self.ctl("screenshot", path)
+        check(code == 0, "%s-%s.png captured" % (self.theme, name))
+
+    # 4 s, as find(): a press shows within a frame or two of the click that
+    # opens it; past that it is not coming and the caller's check says which.
+    def hit(self, action, timeout=4.0):
+        """The place of any press doing `action` (not only Settings → Голос's)."""
+        until = time.time() + timeout
+        while True:
+            code, out = self.ctl("hits", "--json", action)
+            for h in (json.loads(out) if code == 0 else []):
+                if h["action"] == action:
+                    return h
+            if time.time() > until:
+                return None
+            time.sleep(0.1)  # between looks; `timeout` bounds the wait
+
+    def press(self, action):
+        h = self.hit(action)
+        check(h is not None, "a place for %s" % action)
+        if h:
+            code, out = self.ctl("pointer", str(round(h["x"] + h["w"] / 2)), str(round(h["y"] + h["h"] / 2)), "--click")
+            check(code == 0, "click %s %s" % (action, out.strip()))
+            # A pause by nature: what the press opens slides in, and a place
+            # the next hit() finds mid-slide would be clicked where it was.
+            # What the press changes is waited for by whole()/hit() after it.
+            time.sleep(0.35)
+
+    # settings.json is written off the main thread within a frame or so of
+    # the change; 3 s is a loaded machine, then the caller's check shows
+    # the file as it is.
+    def whole(self, ok, timeout=3.0):
+        """settings.json as a whole once `ok` holds (or the timeout passes)."""
+        until = time.time() + timeout
+        while True:
+            with open(self.settings) as f:
+                s = json.load(f)
+            if ok(s) or time.time() > until:
+                return s
+            time.sleep(0.05)  # between reads of the file; `timeout` bounds the wait
+
+    def saved(self, ok, timeout=3.0):
+        until = time.time() + timeout
+        while True:
+            with open(self.settings) as f:
+                s = json.load(f).get("speech", {})
+            if ok(s) or time.time() > until:
+                return s
+            time.sleep(0.05)
+
+    def finish(self):
+        self.comp.kill()
+        self.comp.wait()
+        self.log.close()
+
+
+def scenario(r):
+    print("[%s] Soniox: its voices, natives first, one chosen" % r.theme)
+    check(r.find("Voice(0)", 8) is not None, "Soniox's voices came")
+    check(r.find("Provider(2)") is not None and r.find("Tab(3)") is not None, "three cards and four tabs")
+    s = r.saved(lambda s: s.get("provider") == "soniox")
+    check(s.get("providers", {}).get("soniox", {}).get("voice") == "Nina" or s.get("engine") == "soniox", "the older shape still reads: %s" % s)
+    r.shot("soniox-voices")
+    r.click("Play(1)")
+    r.shot("soniox-playing")
+    r.click("Play(1)")
+    r.click("Voice(2)")
+    s = r.saved(lambda s: s.get("providers", {}).get("soniox", {}).get("voice") not in (None, "Nina"))
+    check(s.get("provider") == "soniox" and s.get("providers", {}).get("soniox", {}).get("voice") not in (None, "Nina"), "the chosen voice is saved: %s" % s)
+    r.click("Filter(1)")
+    r.shot("soniox-female")
+    r.click("Filter(0)")
+
+    print("[%s] Soniox: how it sounds, its key" % r.theme)
+    r.click("Tab(2)")
+    r.shot("soniox-tune")
+    r.click("Choice(Language, 1)")
+    s = r.saved(lambda s: s.get("providers", {}).get("soniox", {}).get("language") == "en")
+    check(s.get("providers", {}).get("soniox", {}).get("language") == "en", "the language is saved")
+    r.click("Choice(Language, 0)")
+    # «Приглушать остальной звук»: strong unless chosen, saved when chosen.
+    r.click("Duck(1)")
+    s = r.saved(lambda s: s.get("duck") == "light")
+    check(s.get("duck") == "light", "the lighter ducking is saved: %s" % s)
+    r.shot("soniox-duck-light")
+    r.click("Duck(2)")
+    s = r.saved(lambda s: "duck" not in s)
+    check("duck" not in s, "the default is not written: %s" % s)
+    r.click("Tab(3)")
+    r.shot("soniox-key")
+
+    print("[%s] Мои голоса: record, hear, name, agree, make" % r.theme)
+    r.click("Tab(1)")
+    r.shot("mine-empty")
+    r.click("CloneNew")
+    r.shot("clone-source")
+    r.click("CloneRecord")
+    time.sleep(2.0)
+    r.shot("clone-recording")
+    # Long enough to make a voice from (at least 5 s).
+    time.sleep(4.5)
+    r.click("CloneStop")
+    check(r.find("CloneHear") is not None, "the take can be heard")
+    check(r.find("CloneUpload") is None, "nothing goes off without a name and consent")
+    r.click("CloneHear")
+    r.click("Caret(CloneName, 0)")
+    r.type("Мой голос")
+    r.click("CloneConsent")
+    r.shot("clone-take")
+    r.click("CloneUpload")
+    r.shot("clone-working")
+    # The fake service processes a voice for 1.5 s, then it is ready.
+    check(r.gone("CloneUpload") and r.find("CloneCancel") is not None, "the voice was made")
+    r.shot("clone-ready")
+    s = r.saved(lambda s: s.get("providers", {}).get("soniox", {}).get("voice", "").startswith("5b1e"))
+    check(s.get("providers", {}).get("soniox", {}).get("voice", "").startswith("5b1e"), "the new voice reads now: %s" % s.get("providers"))
+    r.click("CloneCancel")
+    check(r.find("CloneUse(0)") is not None and r.find("CloneDelete(0)") is not None, "listed, ready to use")
+    r.shot("mine-list")
+    print("[%s] a sample picked as a file" % r.theme)
+    r.click("CloneNew")
+    r.click("CloneFile")
+    check(r.find("CloneHear", 6) is not None, "the picked file is the take")
+    r.shot("clone-file")
+    r.click("CloneCancel")
+
+    print("[%s] OpenAI: no key, its 13 voices, the manner of its model" % r.theme)
+    r.click("Provider(1)")
+    check(r.find("Voice(12)") is not None, "OpenAI's 13 voices")
+    r.shot("openai-voices")
+    r.click("Play(0)")
+    time.sleep(0.6)
+    r.shot("openai-no-key-error")
+    r.click("Tab(1)")
+    r.click("Caret(SpeechManner, 0)")
+    r.type("Говори спокойно и тепло, с лёгкой улыбкой")
+    r.shot("openai-tune")
+    r.click("Choice(Model, 2)")
+    check(r.gone("Caret(SpeechManner, 0)"), "tts-1 takes no manner: its field is gone")
+    s = r.saved(lambda s: s.get("providers", {}).get("openai", {}).get("model") == "tts-1")
+    o = s.get("providers", {}).get("openai", {})
+    check(o.get("model") == "tts-1" and "спокойно" in o.get("instructions", ""), "model and manner saved: %s" % o)
+    r.click("Choice(Model, 0)")
+
+    print("[%s] OpenAI: a wrong key, then a good one" % r.theme)
+    r.click("Tab(2)")
+    r.shot("openai-key-missing")
+    r.click("Caret(SpeechKey, 0)")
+    r.type("sk-bad-" + "0123456789")
+    r.shot("openai-key-typed")
+    r.keys("enter")
+    time.sleep(1.2)
+    r.shot("openai-key-bad")
+    r.click("Caret(SpeechKey, 0)")
+    r.type("sk-proj-good-" + "0123456789")
+    r.keys("enter")
+    time.sleep(1.2)
+    r.shot("openai-key-ok")
+    code, out = r.ctl("hits", "Speech")
+    check("KeyCheck" in out and "KeyDelete" in out, "a stored key can be checked and deleted")
+
+    print("[%s] Grok: no key, then its voices" % r.theme)
+    r.click("Provider(2)")
+    r.click("Tab(0)")
+    check(r.find("GoKey") is not None, "without a key: the way to it")
+    r.shot("grok-no-key")
+    r.click("GoKey")
+    r.type("xai-0123456789abcdef")
+    r.keys("enter")
+    time.sleep(1.0)
+    r.click("Tab(0)")
+    check(r.find("Voice(4)", 6) is not None, "Grok's voices came with the key")
+    r.shot("grok-voices")
+
+    print("[%s] the phrase at the bottom, and an error in plain words" % r.theme)
+    r.click("Provider(0)")
+    r.click("Preview")
+    r.shot("preview-playing")
+    r.click("Preview")
+    r.click("Caret(SpeechPhrase, 0)")
+    r.keys("ctrl+a")
+    r.type("Проверка: тут сбой")
+    r.keys("enter")
+    time.sleep(0.8)
+    r.shot("preview-error")
+    s = r.saved(lambda s: s.get("provider") == "soniox")
+    check("engine" not in s and s.get("provider") == "soniox", "settings.json in the new shape: %s" % sorted(s))
+
+    print("[%s] Голосовой ввод: the engine that hears, by the pointer and by the socket" % r.theme)
+    check(r.ctl("voice-input")[1].strip() == "soniox", "Soniox hears by default")
+    r.press("Settings(Section(9))")
+    r.press("Settings(Voice(Engine(1)))")
+    whole = r.whole(lambda s: s.get("voice_engine") == "openai")
+    check(whole.get("voice_engine") == "openai", "the OpenAI segment is saved: %s" % whole.get("voice_engine"))
+    check(r.ctl("voice-input")[1].strip() == "openai", "speech_status says OpenAI hears")
+    check(r.hit("Settings(Voice(Engine(0)))") is not None, "the Soniox segment is there to go back")
+    r.shot("voice-input-openai")
+    code, out = r.ctl("voice-input", "whisper")
+    check(code != 0 and "soniox" in out and "openai" in out, "an unknown engine is refused with the ids there are: %s" % out.strip())
+    check(r.ctl("voice-input", "soniox")[0] == 0, "the socket chooses as the segment does")
+    whole = r.whole(lambda s: s.get("voice_engine") == "soniox")
+    check(whole.get("voice_engine") == "soniox", "back to Soniox in settings.json")
+
+
+def main():
+    for path in (COMP, CTL, VOXD):
+        if not os.access(path, os.X_OK):
+            raise SystemExit("%s is not built: cargo build --release -p nova-comp -p nova-ctl -p nova-voxd --bins" % path)
+    for theme in ("light", "dark"):
+        run = Run(theme)
+        try:
+            scenario(run)
+        finally:
+            run.finish()
+    print("frames and logs in", OUT)
+    if failures:
+        print("%d check(s) failed" % len(failures))
+        sys.exit(1)
+    print("all checks passed")
+
+
+if __name__ == "__main__":
+    main()

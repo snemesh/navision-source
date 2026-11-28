@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the system tray against a headless NovaOS on a session bus of its
+own: a StatusNotifierItem program (`crates/nova-trayd/examples/sni_client/`)
+shows its icon in the top bar; a left click, a menu line clicked with the
+pointer, a submenu opened by hovering, the middle button (`nova-ctl tray
+secondary`) and the wheel reach it; a new status shows (the attention icon,
+a passive icon leaves the bar); the program leaving takes its icon away;
+nova-trayd killed comes back and the program registers again.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-trayd --bins --examples
+    scripts/check-tray [OUT_DIR]
+
+Frames stay in OUT_DIR (a temporary directory by default). The binaries come
+from $CARGO_TARGET_DIR (else target/). Needs a GPU render node and dbus-daemon.
+"""
+
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_png import Png  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+CLIENT = os.path.join(TARGET, "release", "examples", "sni_client")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-tray-")
+os.makedirs(OUT, exist_ok=True)
+
+SHELL = json.load(open(os.path.join(ROOT, "design", "tokens.json")))["shell"]
+SIZE = (1920, 1080)
+BLUE = (0x3D, 0x7E, 0xFF)
+RED = (0xFF, 0x3B, 0x30)
+# The tray menu (`nova-shell-ui/src/chrome/tray_menu.rs`, its `g`): 8 px
+# under the bar, its left edge the panel padding left of the icon's hit;
+# panel padding 6, no group padding, lines 36 high and 1 apart, groups 11 apart.
+MENU_TOP = SHELL["topBarInset"] + SHELL["topBarHeight"] + 8
+MENU_PAD, MENU_ROW, MENU_ROW_GAP, MENU_GROUP_GAP = 6, 36, 1, 11
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def near(px, color, tolerance=40):
+    return px is not None and all(abs(a - b) <= tolerance for a, b in zip(px[:3], color))
+
+
+class Bus:
+    """A session bus of its own: the real session's watcher is never touched."""
+
+    def __init__(self):
+        # The daemon's runtime folder is its own too: an app on this bus that
+        # asks for accessibility starts at-spi-bus-launcher there, not on the
+        # session's socket (#679, scripts/own-bus).
+        self.runtime = tempfile.mkdtemp(prefix="nb.", dir="/tmp")
+        env = dict(os.environ, XDG_RUNTIME_DIR=self.runtime)
+        self.daemon = subprocess.Popen(["dbus-daemon", "--session", "--nofork", "--print-address=1"], env=env, stdout=subprocess.PIPE, text=True)
+        self.address = self.daemon.stdout.readline().strip()
+        if not self.address:
+            raise SystemExit("dbus-daemon did not start")
+
+    def finish(self):
+        self.daemon.kill()
+        self.daemon.wait()
+        shutil.rmtree(self.runtime, ignore_errors=True)
+
+
+class Client:
+    """The test program: commands on its stdin, events from its stdout."""
+
+    def __init__(self, env):
+        self.proc = subprocess.Popen([CLIENT, "--title", "Nova Test"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=open(os.path.join(OUT, "sni_client.log"), "w"), text=True, bufsize=1)
+        self.events = queue.Queue()
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        for line in self.proc.stdout:
+            try:
+                self.events.put(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+
+    def say(self, command):
+        self.proc.stdin.write(command + "\n")
+        self.proc.stdin.flush()
+
+    def wait(self, kind, timeout=5.0, **fields):
+        """The next event of `kind` with `fields`; others before it are dropped."""
+        until = time.time() + timeout
+        while time.time() < until:
+            try:
+                e = self.events.get(timeout=max(0.01, until - time.time()))
+            except queue.Empty:
+                break
+            if e.get("event") == kind and all(e.get(k) == v for k, v in fields.items()):
+                return e
+        return None
+
+    def drain(self):
+        while not self.events.empty():
+            self.events.get_nowait()
+
+    def finish(self):
+        self.proc.kill()
+        self.proc.wait()
+
+
+class Desktop:
+    """A headless NovaOS of its own with the tray on (`--tray`)."""
+
+    def __init__(self, bus):
+        self.socket = "wayland-traycheck-%d" % os.getpid()
+        conf = tempfile.mkdtemp(prefix="check-tray-conf-")
+        os.makedirs(os.path.join(conf, "config", "nova"))
+        os.makedirs(os.path.join(conf, "state"))
+        with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+            json.dump({"theme": "light", "dust": False}, f)
+        env = dict(os.environ)
+        for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(name, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"),
+                   DBUS_SESSION_BUS_ADDRESS=bus.address)
+        self.log = open(os.path.join(OUT, "nova-comp.log"), "w")
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "%dx%d" % SIZE, "--tray"], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket)
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        time.sleep(1.0)
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *map(str, args)], env=self.env, capture_output=True, text=True, timeout=30)
+
+    def tray(self):
+        p = self.ctl("tray", "--json")
+        try:
+            return json.loads(p.stdout)
+        except json.JSONDecodeError:
+            return None
+
+    def item(self, until=lambda i: True, timeout=8.0):
+        """The test program's icon once `until` holds of it, else None."""
+        end = time.time() + timeout
+        while time.time() < end:
+            for i in self.tray() or []:
+                if i.get("app") == "nova-test" and until(i):
+                    return i
+            time.sleep(0.1)
+        return None
+
+    def trayd(self):
+        p = subprocess.run(["pgrep", "-P", str(self.comp.pid), "-x", "nova-trayd"], capture_output=True, text=True)
+        return [int(pid) for pid in p.stdout.split()]
+
+    def shot(self, name):
+        path = os.path.join(OUT, name + ".png")
+        p = self.ctl("screenshot", path)
+        check(p.returncode == 0, "%s captured %s" % (name, (p.stdout + p.stderr).strip()))
+        return Png(path) if p.returncode == 0 else None
+
+    def finish(self):
+        self.comp.kill()
+        self.comp.wait()
+        self.log.close()
+
+
+def middle(frame):
+    return frame["x"] + frame["w"] / 2, frame["y"] + frame["h"] / 2
+
+
+def icon_color(png, frame):
+    x, y = middle(frame)
+    return png.rgba(round(x), round(y)) if png else None
+
+
+def main():
+    bus = Bus()
+    d = Desktop(bus)
+    client = None
+    try:
+        check(d.trayd() != [], "nova-comp --tray started nova-trayd")
+        check(d.tray() == [], "the tray is empty: %s" % d.ctl("tray").stdout.strip())
+
+        print("a program comes to the tray")
+        client = Client(d.env)
+        check(client.wait("registered") is not None, "the program found the watcher and registered")
+        item = d.item(lambda i: i.get("frame"))
+        check(item is not None, "its icon is in the bar: %s" % item)
+        if not item:
+            return
+        check(item["title"] == "Nova Test" and item["menu"] and item["status"] == "active", "with its title, status and menu: %s" % item)
+        frame = item["frame"]
+        check(frame["y"] < SHELL["topBarInset"] + SHELL["topBarHeight"] and frame["x"] > SIZE[0] / 2, "in the top bar, right of the middle: %s" % frame)
+        png = d.shot("1-icon")
+        check(near(icon_color(png, frame), BLUE), "drawn from its pixmap: %s" % (icon_color(png, frame),))
+
+        print("a left click")
+        x, y = middle(frame)
+        client.drain()
+        d.ctl("pointer", round(x), round(y), "--click")
+        e = client.wait("activate")
+        # The point a request names is the middle of the icon's bottom edge,
+        # where a program puts its menu's corner (top_bar/tray/clicks.rs).
+        below = frame["y"] + frame["h"]
+        check(e is not None and abs(e["x"] - x) <= 2 and abs(e["y"] - below) <= 2, "Activate reaches it below the icon (%d, %d): %s" % (x, below, e))
+
+        print("a right click: NovaOS's menu")
+        d.ctl("pointer", round(x), round(y), "--right-click")
+        check(client.wait("menu", type="opened", id=0) is not None, "the menu is opened (event «opened»)")
+        time.sleep(0.4)
+        d.shot("2-menu")
+        # The middle of the first line («Открыть») of the first group.
+        panel_x = frame["x"] - MENU_PAD
+        line_x, open_y = panel_x + MENU_PAD + 40, MENU_TOP + MENU_PAD + MENU_ROW / 2
+        # «Ещё» is the second line of the second group (Звук, Ещё, Недоступно).
+        more_y = open_y + MENU_ROW + MENU_GROUP_GAP + MENU_ROW + MENU_ROW_GAP
+        d.ctl("pointer", round(line_x), round(more_y))
+        check(client.wait("about_to_show", id=4) is not None, "resting on «Ещё» opens its submenu (AboutToShow 4)")
+        time.sleep(0.3)
+        d.shot("3-submenu")
+        client.drain()
+        d.ctl("pointer", round(line_x), round(open_y), "--click")
+        e = client.wait("menu", type="clicked")
+        check(e is not None and e.get("id") == 1, "a click on «Открыть» reaches it as «clicked» of line 1: %s" % e)
+        check(client.wait("menu", type="closed") is not None, "and the menu closes")
+
+        print("the menu through nova-ctl")
+        p = d.ctl("tray", "menu", "nova test")
+        check(p.returncode == 0 and "Вложенный пункт" in p.stdout and "Скрытый" not in p.stdout and "disabled" in p.stdout,
+              "nova-ctl tray menu reads its lines, hidden ones left out:\n%s%s" % (p.stdout, p.stderr))
+        client.drain()
+        p = d.ctl("tray", "pick", "nova test", "Вложенный")
+        e = client.wait("menu", type="clicked")
+        check(p.returncode == 0 and e is not None and e.get("id") == 5, "nova-ctl tray pick clicks «Вложенный пункт»: %s %s" % (e, p.stderr.strip()))
+        client.drain()
+        d.ctl("tray", "secondary", "nova test")
+        check(client.wait("secondary_activate") is not None, "the middle button (nova-ctl tray secondary) reaches it")
+        d.ctl("tray", "scroll", "nova test", "2")
+        e = client.wait("scroll")
+        check(e is not None and e.get("delta") == 2 and e.get("orientation") == "vertical", "the wheel reaches it: %s" % e)
+
+        print("a new status")
+        client.say("status NeedsAttention")
+        item = d.item(lambda i: i["status"] == "needs_attention" and i.get("frame"))
+        check(item is not None, "the socket shows it asks for attention")
+        time.sleep(0.3)
+        png = d.shot("4-attention")
+        check(item and near(icon_color(png, item["frame"]), RED), "drawn with its attention icon: %s" % (item and icon_color(png, item["frame"]),))
+        client.say("status Passive")
+        item = d.item(lambda i: i["status"] == "passive")
+        check(item is not None and item.get("frame") is None, "a passive icon leaves the bar: %s" % item)
+        time.sleep(0.3)
+        png = d.shot("5-passive")
+        px = png.rgba(round(x), round(y)) if png else None
+        check(not near(px, BLUE) and not near(px, RED), "nothing of it is drawn: %s" % (px,))
+        client.say("status Active")
+        client.say("pixmap 30C060")
+        item = d.item(lambda i: i["status"] == "active" and i.get("frame"))
+        time.sleep(0.4)
+        png = d.shot("6-new-icon")
+        check(item and near(icon_color(png, item["frame"]), (0x30, 0xC0, 0x60)), "back, with its new icon: %s" % (item and icon_color(png, item["frame"]),))
+
+        print("nova-trayd crashes")
+        before = d.trayd()
+        for pid in before:
+            os.kill(pid, 9)
+        time.sleep(0.3)
+        check(d.item(timeout=0.1) is None, "its icons go with it")
+        item = d.item(lambda i: i.get("frame"), timeout=10)
+        check(item is not None and d.trayd() not in ([], before), "it comes back, and the program registers again: %s" % item)
+
+        print("the program leaves")
+        client.finish()
+        client = None
+        end = time.time() + 5
+        while time.time() < end and d.tray():
+            time.sleep(0.1)
+        check(d.tray() == [], "its icon is gone: %s" % d.tray())
+        d.shot("7-gone")
+    finally:
+        if client:
+            client.finish()
+        d.finish()
+        bus.finish()
+    print("frames in", OUT)
+    if failures:
+        print("%d failed" % len(failures))
+        sys.exit(1)
+
+
+main()

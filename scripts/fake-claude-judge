@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""A stand-in for Claude Code's warm `claude -p` (stream-json) as the voice
+talk's judge of whom a phrase was said to and its quick voice
+(`scripts/check-talk-aside`, #1771). The judge (its system prompt asks
+«Decide whom») answers «aside» to a phrase that calls Саша by name,
+«pause» to one that asks not to listen, else «assistant»; with the file
+FAKE_JUDGE_MODE saying «broken», it answers an error, as a judge that
+failed. The quick voice keeps silent («[молчу]»). Every question asked goes
+to FAKE_JUDGE_LOG, a line each; each verdict takes FAKE_JUDGE_DELAY seconds,
+as a model's does. No network, no subscription.
+"""
+
+import json
+import os
+import sys
+import time
+
+args = sys.argv[1:]
+system = args[args.index("--system-prompt") + 1] if "--system-prompt" in args else ""
+judge = "Decide whom" in system
+LOG = os.environ.get("FAKE_JUDGE_LOG")
+MODE = os.environ.get("FAKE_JUDGE_MODE")
+
+
+def mode():
+    try:
+        with open(MODE) as f:
+            return f.read().strip()
+    except (OSError, TypeError):
+        return "on"
+
+
+for line in sys.stdin:
+    try:
+        content = json.loads(line)["message"]["content"]
+    except (ValueError, KeyError, TypeError):
+        continue
+    if LOG and judge:
+        with open(LOG, "a") as f:
+            f.write(json.dumps({"pid": os.getpid(), "asked": content}, ensure_ascii=False) + "\n")
+    error = False
+    if judge:
+        time.sleep(float(os.environ.get("FAKE_JUDGE_DELAY", "0")))
+    if not judge:
+        answer = "[молчу]"
+    elif mode() == "broken":
+        answer, error = "judge failed", True
+    elif "«Саш," in content:
+        answer = "aside"
+    elif "не слушай" in content:
+        answer = "pause"
+    else:
+        answer = "assistant"
+    sys.stdout.write(json.dumps({"type": "system"}) + "\n")
+    sys.stdout.write(json.dumps({"type": "result", "is_error": error, "result": answer}, ensure_ascii=False) + "\n")
+    sys.stdout.flush()

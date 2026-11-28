@@ -1,0 +1,30 @@
+  <defs>
+    <radialGradient id="vx-gloss" cx="36%" cy="26%" r="42%">
+      <stop offset="0%" stop-color="#fff" stop-opacity=".16"/><stop offset="60%" stop-color="#fff" stop-opacity=".04"/><stop offset="100%" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="vx-coreglow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#cfe6ff" stop-opacity=".85"/><stop offset="55%" stop-color="#7fb4ff" stop-opacity=".18"/><stop offset="100%" stop-color="#7fb4ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="vx-aura0" cx="50%" cy="50%" r="50%">
+      <stop stop-color="@a0@" offset="34%" stop-opacity="0"/><stop stop-color="@a0@" offset="70%" stop-opacity="0.07"/><stop stop-color="@a0@" offset="100%" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="vx-aura1" cx="50%" cy="50%" r="50%">
+      <stop stop-color="@a1@" offset="38%" stop-opacity="0"/><stop stop-color="@a1@" offset="74%" stop-opacity="0.06"/><stop stop-color="@a1@" offset="100%" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="vx-aura2" cx="50%" cy="50%" r="50%">
+      <stop stop-color="@a2@" offset="42%" stop-opacity="0"/><stop stop-color="@a2@" offset="78%" stop-opacity="0.055"/><stop stop-color="@a2@" offset="100%" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="vx-p0" x1="0%" y1="0%" x2="100%" y2="100%"><stop stop-color="@p0s0@" offset="0%"/><stop stop-color="@p0s1@" offset="100%"/></linearGradient>
+    <linearGradient id="vx-p1" x1="100%" y1="0%" x2="0%" y2="100%"><stop stop-color="@p1s0@" offset="0%"/><stop stop-color="@p1s1@" offset="100%"/></linearGradient>
+    <linearGradient id="vx-p2" x1="0%" y1="100%" x2="100%" y2="0%"><stop stop-color="@p2s0@" offset="0%"/><stop stop-color="@p2s1@" offset="100%"/></linearGradient>
+    <linearGradient id="vx-p3" x1="100%" y1="100%" x2="0%" y2="0%"><stop stop-color="@p3s0@" offset="0%"/><stop stop-color="@p3s1@" offset="100%"/></linearGradient>
+    <filter id="vx-glowf" x="-120%" y="-120%" width="340%" height="340%"><feGaussianBlur stdDeviation="14"/></filter>
+    <filter id="vx-bodyf" x="-120%" y="-120%" width="340%" height="340%"><feGaussianBlur stdDeviation="6"/></filter>
+    <filter id="vx-ringf" x="-120%" y="-120%" width="340%" height="340%"><feGaussianBlur stdDeviation="3.5"/></filter>
+    <filter id="vx-liquid" x="-40%" y="-40%" width="180%" height="180%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.009" numOctaves="2" seed="11" result="n"/>
+      <feDisplacementMap id="vx-disp" in="SourceGraphic" in2="n" scale="@displacement@" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+    <filter id="vx-maskblur" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="6"/></filter>
+    <mask id="vx-softclip"><path d="@boundary@" fill="#fff" filter="url(#vx-maskblur)"/></mask>
+  </defs>

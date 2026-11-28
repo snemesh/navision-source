@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""How fast apps open (`docs/TEST-PLAN.md`, «Отклик», launch): for each app,
+from the moment it is started to
+
+- **toplevel** — NovaOS knows the app's window (`window_opened` on the
+  control socket's event stream, `nova-ctl events --json`): the app ran,
+  connected and committed its window's first state, still without a
+  picture;
+- **first frame** — the app's first frame handed to NovaOS, which maps
+  the window and starts its open animation on the next frame. For
+  NovaOS's own apps from their own line at it (`first frame shown ms=…
+  steps=…`, stamped as the buffer goes out), started without
+  `WAYLAND_DEBUG`: printing every message adds 2–3 ms to a start (Mesa's
+  dmabuf format table alone is 600 lines). `exec_ms` is the part before
+  the app's main began (exec, the loader), measured as that stamp minus
+  the app's own count. For other apps, and as `first_frame_wl` for NovaOS's
+  too (the baseline before 2026-10-27 was measured so), the first commit
+  of a buffer to the window read from `WAYLAND_DEBUG` (`scripts/wl_debug.py`);
+- **steps** — for NovaOS's apps, where the start went, from that line
+  (`instance … connect … globals … look … app … window … configure …
+  ahead … gl … draw … = N ms`): `step_NAME_ms`;
+- **ready** — the last commit that redrew more than a caret before the
+  app went quiet for QUIET: what a person calls "the window is there".
+
+Two ways to start: `direct` — the bench starts the app itself (a NovaOS
+app twice: without `WAYLAND_DEBUG` for the first frame, with it for
+`ready`); `spawn` — `nova-ctl spawn` starts it
+the way the Dock does (`launch.rs`), so only `toplevel` is seen, and
+`spawn − direct` is what NovaOS's launch path adds. Live too: NovaOS's
+own apps are not in «Программы» by name, and Chrome by name would open
+in the user's profile; spawn starts each with its argv (Chrome with a
+profile of its own).
+
+Each app is started RUNS times (3) and closed again; the first run is kept
+apart (`first_*`: caches cold for this app), the medians are of all runs.
+
+    scripts/bench-launch [--live] [--runs R] [--only files,editor,settings,brain,foot,chrome] OUT.json
+
+Headless it runs a NovaOS of its own (`headless_desk`), with this
+checkout's apps; `--live` uses the session's NovaOS and the installed
+apps (`/usr/lib/novaos/current`), opening and closing their windows on the
+user's desktop.
+"""
+
+import json
+import os
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import CTL, RELEASE, ROOT, Desk, need, wait_for  # noqa: E402
+import wl_debug  # noqa: E402
+
+# The app has drawn all it means to when it has not redrawn more than a
+# caret for this long. A NovaOS app lays out and draws its first screen in
+# tens of ms and loads a folder in the background within ~100 ms; a caret
+# blinks every ~0.5 s with a tiny damage, which SMALL_PX leaves out.
+QUIET = 1.0
+# Damage of a caret, a spinner or a cursor blink, physical px: less than a
+# 64×64 square is not "the window drew".
+SMALL_PX = 64 * 64
+# How long an app may take to show a window or go quiet. A cold NovaOS app
+# shows in ~0.1 s, Chrome in ~1 s; under a load of 90 a start took
+# seconds. The wait ends at once when the app exits; the limit only ends a
+# hang, and the run is then reported as such with this number.
+LAUNCH_WAIT = 30.0
+
+
+def apps(bins, home):
+    note = os.path.join(home, "note.md")
+    with open(note, "w") as f:
+        f.write("# NovaOS\n\n" + "строка текста для редактора\n" * 2000)
+    chrome_dir = os.path.join(home, "chrome")
+    return {
+        # name: (argv, app_id)
+        "files": ([os.path.join(bins, "nova-files"), os.path.join(ROOT, "crates")], "nova-files"),
+        "editor": ([os.path.join(bins, "nova-editor"), note], "nova-editor"),
+        "settings": ([os.path.join(bins, "nova-settings")], "nova-settings"),
+        "brain": ([os.path.join(bins, "nova-brain")], "nova-brain"),
+        "foot": (["foot"], "foot"),
+        "chrome": (["google-chrome", "--ozone-platform=wayland", "--user-data-dir=" + chrome_dir, "--no-first-run",
+                    "--no-default-browser-check", "--disable-gpu-shader-disk-cache", "about:blank"], "google-chrome"),
+    }
+
+
+class Events:
+    """`nova-ctl events --json` read live: (ns, event) as they come."""
+
+    def __init__(self, env):
+        self.items = []
+        self.lock = threading.Lock()
+        self.proc = subprocess.Popen([CTL, "events", "--json"], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in self.proc.stdout:
+            now = time.monotonic_ns()
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            with self.lock:
+                self.items.append((now, ev))
+
+    def opened(self, app_id, after):
+        with self.lock:
+            for t, ev in self.items:
+                if t >= after and ev.get("type") == "window_opened" and ev.get("window", {}).get("app_id") == app_id:
+                    return t, ev["window"]["id"]
+        return None
+
+    def close(self):
+        self.proc.terminate()
+        self.proc.wait()
+
+
+def ms(a, b):
+    return round((b - a) / 1e6, 1) if a is not None and b is not None else None
+
+
+def close_window(d, wid, proc=None):
+    """Close the app as a person would, then make sure it is gone."""
+    if wid is not None:
+        d.ctl("close", wid)
+    if proc is not None:
+        if not wait_for(lambda: proc.poll() is not None, limit=5):  # asked to close; one that stays is killed
+            proc.terminate()
+            proc.wait()
+
+
+def own(argv):
+    """A nova-app app: it says when its first frame was shown."""
+    return os.path.basename(argv[0]).startswith("nova-")
+
+
+def direct(d, ev, argv, app_id):
+    """One start of the app: for NovaOS's own apps two, one without
+    WAYLAND_DEBUG for the first frame as the user waits for it, one with it
+    for when the window is whole (`ready`) and the first frame as other
+    apps are measured (`first_frame_wl`)."""
+    if not own(argv):
+        res = traced(d, ev, argv, app_id)
+        res["first_frame_ms"] = res.pop("first_frame_wl_ms")
+        return res
+    res = plain(d, ev, argv, app_id)
+    res.update({k: v for k, v in traced(d, ev, argv, app_id).items() if k in ("first_frame_wl_ms", "ready_ms") or k == "error" and "error" not in res})
+    return res
+
+
+def plain(d, ev, argv, app_id):
+    """The first frame from the app's own line, stamped as it hands the
+    frame to the compositor: from the spawn (exec and the loader included,
+    `exec_ms`) with nothing printing every message meanwhile."""
+    tap = wl_debug.Tap(argv, d.env, d.procs, debug=False)
+    got = wait_for(lambda: ev.opened(app_id, tap.start), LAUNCH_WAIT, alive=tap.alive)
+    shown = got and wait_for(lambda: wl_debug.shown(tap.snapshot(), tap.start_real), LAUNCH_WAIT, alive=tap.alive)
+    res = {"toplevel_ms": ms(tap.start, got[0] if got else None)}
+    if shown:
+        res["first_frame_ms"], res["exec_ms"] = shown[0], round(shown[0] - shown[1], 1)
+    # Where the start went (resp-launch's line).
+    res.update({"step_%s_ms" % k: v for k, v in wl_debug.start_steps(tap.snapshot()).items()})
+    if not got or not shown:
+        res["error"] = ("no window" if not got else "no first-frame line") + " in %.0f s" % LAUNCH_WAIT if tap.alive() else "the app exited"
+    close_window(d, got[1] if got else None, tap.proc)
+    tap.stop()
+    return res
+
+
+def traced(d, ev, argv, app_id):
+    """The app's Wayland traffic: its first committed buffer and when it
+    is done drawing (`ready`)."""
+    tap = wl_debug.Tap(argv, d.env, d.procs)
+    t0 = tap.start
+    got = wait_for(lambda: ev.opened(app_id, t0), LAUNCH_WAIT, alive=tap.alive)
+    first = None
+    ready_at = None
+    if got:
+        first = wait_for(lambda: wl_debug.first_frame(tap.snapshot()), LAUNCH_WAIT, alive=tap.alive)
+        ready_at = wait_for(lambda: wl_debug.ready(tap.snapshot(), int(QUIET * 1e9), SMALL_PX), LAUNCH_WAIT + QUIET, alive=tap.alive)
+    res = {"toplevel_ms": ms(t0, got[0] if got else None), "first_frame_wl_ms": ms(t0, first), "ready_ms": ms(t0, ready_at)}
+    if not got:
+        res["error"] = "no window in %.0f s" % LAUNCH_WAIT if tap.alive() else "the app exited"
+    close_window(d, got[1] if got else None, tap.proc)
+    tap.stop()
+    return res
+
+
+def via_ctl(d, ev, cmd, app_id):
+    """`nova-ctl spawn ARGV`: toplevel only."""
+    t0 = time.monotonic_ns()
+    r = d.ctl(*cmd)
+    if r.returncode != 0:
+        return {"error": (r.stderr or r.stdout).strip()}
+    got = wait_for(lambda: ev.opened(app_id, t0), LAUNCH_WAIT, alive=d.alive)
+    res = {"toplevel_ms": ms(t0, got[0] if got else None)}
+    if not got:
+        res["error"] = "no window in %.0f s" % LAUNCH_WAIT
+        return res
+    # Not our child: settle, then close and wait for the window to go.
+    d.settle()
+    close_window(d, got[1])
+    # Asked to close: an app that keeps its window this long is said, and
+    # the next run's window is still told apart by its time.
+    if not wait_for(lambda: not d.window(lambda w: w["id"] == got[1]), limit=5):
+        res["error"] = "the window stayed open 5 s after it was asked to close"
+    return res
+
+
+def summary(runs):
+    out = {}
+    keys = sorted({k for r in runs for k, v in r.items() if isinstance(v, (int, float))})
+    for k in keys:
+        vals = [r[k] for r in runs if r.get(k) is not None]
+        if vals:
+            out[k] = round(statistics.median(vals), 1)
+            out["first_" + k] = runs[0].get(k)
+    errs = [r["error"] for r in runs if r.get("error")]
+    if errs:
+        out["errors"] = errs
+    out["runs"] = len(runs)
+    return out
+
+
+def main():
+    args = sys.argv[1:]
+    live, runs, only = False, 3, None
+    while args and args[0].startswith("--"):
+        flag = args.pop(0)
+        if flag == "--live":
+            live = True
+        elif flag == "--runs":
+            runs = int(args.pop(0))
+        elif flag == "--only":
+            only = set(args.pop(0).split(","))
+        else:
+            raise SystemExit("unknown option %s\n%s" % (flag, __doc__))
+    if len(args) != 1:
+        raise SystemExit(__doc__)
+    need(CTL, "nova-ctl")
+    dest = os.path.abspath(args[0])
+    out = tempfile.mkdtemp(prefix="bench-launch-")
+    home = tempfile.mkdtemp(prefix="bench-launch-home-")
+    if live:
+        from live_desk import INSTALLED, LiveDesk
+        bins, desk = INSTALLED, LiveDesk(out)
+    else:
+        bins, desk = RELEASE, Desk("launch", out, size=(1920, 1080), scale=2)
+    git = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+    result = {"meta": {"date": time.strftime("%Y-%m-%d %H:%M"), "commit": git, "live": live, "load": os.getloadavg(), "cpus": os.cpu_count()}, "apps": {}}
+    with desk as d:
+        ev = Events(d.env)
+        try:
+            for name, (argv, app_id) in apps(bins, home).items():
+                if only and name not in only:
+                    continue
+                if not (os.path.exists(argv[0]) or shutil.which(argv[0])):
+                    result["apps"][name] = {"skipped": "%s is not here" % argv[0]}
+                    continue
+                print("launch %s" % name, flush=True)
+                part = {"direct": summary([direct(d, ev, argv, app_id) for _ in range(runs)])}
+                part["spawn"] = summary([via_ctl(d, ev, ("spawn", *argv), app_id) for _ in range(runs)])
+                result["apps"][name] = part
+                for way, s in part.items():
+                    print("  %-6s %s" % (way, ", ".join("%s %s" % (k, v) for k, v in s.items() if not k.startswith("first_") and k != "runs")), flush=True)
+        finally:
+            ev.close()
+    shutil.rmtree(home, True)
+    result["meta"]["load_end"] = os.getloadavg()
+    with open(dest, "w") as f:
+        json.dump(result, f, indent=1, ensure_ascii=False)
+    for name, part in result["apps"].items():
+        for way, s in part.items():
+            if isinstance(s, dict):
+                for k in ("toplevel_ms", "first_frame_ms", "first_frame_wl_ms", "exec_ms", "ready_ms"):
+                    if s.get(k) is not None:
+                        print("METRIC launch_%s_%s_%s=%s ms" % (name, way, k, s[k]))
+    print("numbers in %s; logs in %s" % (dest, out))
+
+
+if __name__ == "__main__":
+    main()

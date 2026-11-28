@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that a voice's own permission card can be seen and answered by the
+person (#2846, `docs/system-brain/secretary.md`, «Карточка самого голоса»).
+
+28.11 a dispatcher's secretary called a tool Claude Code asks about
+(`nova · screenshot`), its turn stood on the card, and 25 phrases said after
+it waited behind that turn: the secretary is a session no list shows, so the
+card was nowhere. The window now draws it in the dispatcher's chat
+(`nova-brain`'s `task_cards`, its own test); this is the service's side of
+that, on a nova-agentd of this checkout with a state of its own and a fake
+`claude`, never the user's:
+
+  a. the secretary's turn asks permission: the list says it waits, and its
+     brief — what the window asks to draw the card — has the card whole;
+  b. a phrase said meanwhile, straight to the CLI, waits behind that turn and
+     loses nothing, and the secretary is still listed as waiting (shown as
+     working, its card left the window again);
+  c. the person answers the card from a terminal (`nova-ctl agent attach`,
+     the way out when no window shows it): the turn goes on, the phrases
+     that waited are told to the CLI, the answer is in the journal.
+
+    cargo build -p nova-agentd -p nova-ctl
+    NOVA_AGENTD=DIR/nova-agentd NOVA_CTL=DIR/nova-ctl scripts/check-voice-card [OUT_DIR]
+
+Needs python3 only: no GPU, no display, no subscription. Exit 0 passed, 1 failed.
+"""
+
+import importlib.machinery
+import importlib.util
+import os
+import subprocess
+import sys
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPTS)
+from headless_desk import Checks, need, wait_for  # noqa: E402
+
+
+def load_script(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(SCRIPTS, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+limit = load_script("check-agentd-limit")
+OUT = limit.OUT
+CTL = os.environ.get("NOVA_CTL") or os.path.join(os.path.dirname(limit.AGENTD), "nova-ctl")
+# Events of the hub come in milliseconds; seconds on a loaded machine.
+EVENT_WAIT = 20.0
+# `nova-ctl agent attach` prints the journal, answers and leaves at its prompt: a second, more under load.
+# Past this it hangs on its terminal, and the check says so instead of waiting for ever.
+ATTACH_WAIT = 60.0
+FIRST, SECOND = "Вот скриншот.", "Ты слышишь меня или нет?"
+
+limit.FAKE = r"""#!/usr/bin/env python3
+# A stand-in for Claude Code in stream-json: its first message makes it ask
+# permission for a tool and stand on the request, as the real CLI does;
+# messages told meanwhile are kept; the answer ends the turn, saying how it
+# was answered and what was told while it waited.
+import json, os, sys
+if "--input-format" not in sys.argv:
+    print('{"loggedIn":false,"authMethod":"none"}')
+    sys.exit(0)
+sid = "s-%d" % os.getpid()
+def out(msg):
+    sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+def text(content):
+    if isinstance(content, str):
+        return content
+    return " ".join(p.get("text", "") for p in content if isinstance(p, dict))
+started, asked, behind = False, False, []
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        continue
+    if msg.get("type") == "control_request":
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": msg.get("request_id"), "response": {}}})
+        continue
+    if msg.get("type") == "control_response" and asked:
+        how = msg.get("response", {}).get("response", {}).get("behavior")
+        said = "card=%s behind=%s" % (how, " | ".join(behind))
+        with open(os.path.join(os.environ["HOME"], "answered.txt"), "w") as f:
+            f.write(said)
+        out({"type": "result", "subtype": "success", "is_error": False, "result": said})
+        asked, behind = False, []
+        continue
+    if msg.get("type") != "user":
+        continue
+    if not started:
+        started = True
+        out({"type": "system", "subtype": "init", "session_id": sid, "model": "m", "cwd": os.getcwd()})
+    if asked:
+        behind.append(text(msg["message"]["content"]))
+        continue
+    asked = True
+    out({"type": "control_request", "request_id": "card-1",
+         "request": {"subtype": "can_use_tool", "tool_name": "mcp__nova__screenshot", "input": {"caption": "экран"}}})
+"""
+
+
+def main():
+    need(limit.AGENTD, "nova-agentd")
+    need(CTL, "nova-ctl")
+    c = Checks()
+    s = limit.Service()
+    try:
+        a = s.start()
+        d = (a.ask({"op": "dispatcher", "provider": "claude", "autonomy": "auto"}) or {}).get("id")
+        v = (a.ask({"op": "companion", "of": d}) or {}).get("id")
+        c.check(d is not None and v is not None and d != v, "the service makes the dispatcher and its secretary: %s %s" % (d, v))
+        voice = limit.Client(s.sock)
+        voice.ask({"op": "attach", "id": v, "after": 0})
+
+        print("a. the secretary's turn asks permission")
+        a.ask({"op": "say", "id": v, "text": FIRST})
+        waits = wait_for(lambda: limit.info(a, v).get("state") == "waiting", EVENT_WAIT, s.alive)
+        c.check(waits, "the list says the secretary waits: %s" % limit.info(a, v).get("state"))
+        brief = (a.ask({"op": "brief", "id": v}) or {}).get("brief", {})
+        pending = brief.get("pending", [])
+        c.check(len(pending) == 1 and pending[0].get("id") == "card-1" and pending[0].get("tool"),
+                "its brief has the card whole, for the window to draw in the dispatcher's chat: %s" % pending)
+
+        print("b. a phrase said meanwhile waits behind the turn")
+        a.ask({"op": "say", "id": v, "text": SECOND})
+        still = (a.ask({"op": "brief", "id": v}) or {}).get("brief", {}).get("pending", [])
+        c.check([w.get("id") for w in still] == ["card-1"], "the card still waits, the turn has not moved: %s" % still)
+        # Said straight to the CLI (no `follow`: `nova-ctl`, the window's phrases from before it knew the voice).
+        c.check(limit.info(a, v).get("state") == "waiting", "and the list still says it waits, so the window keeps the card: %s" % limit.info(a, v).get("state"))
+
+        print("c. the person answers it from a terminal")
+        env = dict(s.env, NOVA_AGENT_SOCKET=s.sock)
+        try:
+            # «n» to the card; the empty line leaves at the prompt after the turn's end.
+            ctl = subprocess.run([CTL, "agent", "attach", str(v)], env=env, input="n\n\n", capture_output=True, text=True, timeout=ATTACH_WAIT)
+            shown = ctl.stdout
+        except subprocess.TimeoutExpired as e:
+            shown = "no end in %.0f s: %s" % (ATTACH_WAIT, e.stdout)
+        c.check("? Allow" in shown and "screenshot" in shown, "the terminal asks about the card that waits: %s" % shown[-600:])
+        done = wait_for(lambda: limit.info(a, v).get("state") in ("idle", "asleep"), EVENT_WAIT, s.alive)
+        c.check(done, "the turn ends: %s" % limit.info(a, v).get("state"))
+        voice.ask({"op": "list"})
+        items = [e.get("entry", {}).get("item", {}) for e in voice.entries]
+        answered = [i for i in items if i.get("type") == "answered"]
+        c.check(len(answered) == 1 and answered[0].get("decision") == "deny", "the journal has the person's answer: %s" % answered)
+        path = os.path.join(s.home, "answered.txt")
+        said = open(path).read() if os.path.exists(path) else ""
+        c.check("card=deny" in said and SECOND in said, "the CLI got the answer and the phrase that waited: %s" % said)
+        c.check(s.alive(), "the service lives")
+    finally:
+        s.stop()
+    c.finish(OUT)
+
+
+if __name__ == "__main__":
+    main()

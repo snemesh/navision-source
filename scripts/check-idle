@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that NovaOS sleeps when nothing on screen can change: the
+wallpaper's star dust and drifting waves wake the loop only while some
+monitor shows them (`crates/nova-comp/src/chrome/ambient.rs`), and a glass button
+pressed draws frames while it moves and none once it is still
+(`crates/nova-comp/src/chrome/press.rs`), and so does the dock hidden by
+«Автоскрытие» as the pointer brings it out and lets it go
+(`crates/nova-comp/src/chrome/dock_bar`), and a dialog coming in over its window
+(`crates/nova-comp/src/windows/dialogs`).
+
+Each scenario starts its own `nova-comp --backend headless` with star dust
+and waves on and `NOVA_PROFILE=1`, on a socket and in a runtime folder of
+its own: the desktop on the monitor is never touched, and the session's
+services never reach the scenarios (`nova-agentd`'s ring in the top bar
+turns while any agent works); all run at once. Their `frame stats` lines
+say how many ambient ticks there were and how often the frame clock's
+timer woke the loop: on an open desktop the animation ticks at 15 fps, and
+while the session is locked, another program's wallpaper covers NovaOS's
+or a fullscreen window hides it, neither ticks. With nothing that moves
+and no client the loop wakes for nothing at all: the headless backend
+draws after a dispatch and waits for its virtual vblank, as the TTY
+backend waits for the real one. (Another VT taking the monitors is
+covered by the unit tests only.) A window's maximize button pressed through `nova-ctl
+pointer` springs in and back at the monitor's pace and then rests; held
+still, or with reduced motion, it draws nothing more. The hidden dock,
+brought out at the bottom edge and left, slides out and back at the
+monitor's pace and rests; at rest it wakes nothing. Headless, as a
+monitor, redraws only the wallpaper for its ticks (`wallpaper` frames), so
+the scene frames are the animation's own.
+
+An app does the same (`crates/nova-app/src/press.rs`): Файлы under
+`WAYLAND_DEBUG=1`, its window's frame callbacks counted (one asked for
+each frame it draws). Left alone it draws nothing; its glass button
+«Спросить про папку» pressed draws frames while the button goes in, none
+while it is held still, frames while it springs back (let go off it, so
+nothing acts), and then none; ⌘3 draws frames while the views' plate
+slides over to the columns (`crates/nova-app/src/slide.rs`), and then none;
+in the list (⌘2) a notch of the wheel draws frames while the list glides
+the notch's way (`crates/nova-app/src/scroll.rs`), and then none.
+
+That nothing is drawn at rest is judged everywhere; the pace of a motion
+(frames counted over a fixed time) only where times are judged
+(`headless_desk.judges_time`): on the software renderer it is the runner's
+CPU's, and there a motion need only be drawn frame by frame (`paced`).
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-files-app --bins --example shell_client --example pointer_client --example dialog_client
+    scripts/check-idle [OUT_DIR]
+
+Logs stay in OUT_DIR (a temporary directory by default). The binaries come
+from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP, NOVA_CTL,
+SHELL_CLIENT, POINTER_CLIENT, DIALOG_CLIENT and NOVA_FILES name them. Needs a GPU render
+node and foot.
+"""
+
+import atexit
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import UI_WAIT, judges_time, wait_for  # noqa: E402
+from headless_wait import QUIET as WAIT_QUIET, Stuck, until  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CLIENT = os.environ.get("SHELL_CLIENT") or os.path.join(TARGET, "release", "examples", "shell_client")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+POINTER = os.environ.get("POINTER_CLIENT") or os.path.join(TARGET, "release", "examples", "pointer_client")
+DIALOG = os.environ.get("DIALOG_CLIENT") or os.path.join(TARGET, "release", "examples", "dialog_client")
+FILES = os.environ.get("NOVA_FILES") or os.path.join(TARGET, "release", "nova-files")
+# The desktops' runtime folder, short as a socket's path must be; what
+# they leave there (a locked session's mark, apps' locks) goes with it.
+RUNTIME = tempfile.mkdtemp(prefix="idle-", dir=os.environ["XDG_RUNTIME_DIR"])
+atexit.register(shutil.rmtree, RUNTIME, True)
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="idle-")
+os.makedirs(OUT, exist_ok=True)
+CONF = tempfile.mkdtemp(prefix="idle-conf-")
+os.makedirs(os.path.join(CONF, "config", "nova"))
+os.makedirs(os.path.join(CONF, "state"))
+with open(os.path.join(CONF, "config", "nova", "settings.json"), "w") as f:
+    json.dump({"dust": True, "motion": True}, f)
+# Statistics come every 5 s; the second period (5-10 s) is the settled one.
+# A run lasts until its log has the periods it counts, however long the
+# machine takes to get there, and is then stopped (SIGTERM).
+PERIODS = 2
+STATS_PERIOD = 5.0
+# The phases of Файлы's run, in order (`Run.press_app`).
+APP_PHASES = ("alone", "pressed", "held", "let go", "after", "views", "views after", "wheel", "wheel after")
+# How long the test clients live (`--for`, seconds): far past any run, which
+# ends them once it has its periods; this only ends a client a stopped
+# check left behind.
+CLIENT_LIFE = 600
+STATS = re.compile(r"frame stats .*?frames (\d+) \(full (\d+), content (\d+), wallpaper (\d+), cursor (\d+), empty (\d+)\).*?"
+                   r"wakeups (\d+) \(timer (\d+)\), ambient ticks (\d+)")
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def paced(n, pace, what, floor=2):
+    """A motion's frames counted over a fixed time: at least `pace` (the
+    monitor's) where times are judged; on the software renderer the pace
+    is the runner's CPU's (`judges_time`) — 4 threads of llvmpipe shared
+    with the other runners' jobs drew a 15 fps tick at 9 fps and a press's
+    spring in 2 frames of 20 (nightly 2026-11-11, #1078) — and there it must
+    only move at all: at least `floor` frames, not one jump."""
+    if judges_time():
+        check(n >= pace, what)
+    else:
+        check(n >= floor, "%s, at least %d on the software renderer (%d at the monitor's pace)" % (what, floor, pace))
+
+
+def settings_dir(settings):
+    """A config and state home whose settings.json is `settings`."""
+    conf = tempfile.mkdtemp(prefix="idle-conf-")
+    os.makedirs(os.path.join(conf, "config", "nova"))
+    os.makedirs(os.path.join(conf, "state"))
+    with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+        json.dump(settings, f)
+    return conf
+
+
+class Run:
+    """One headless NovaOS, stopped once its profile told `periods`
+    periods (`None`: its scenario stops it, as Файлы's does)."""
+
+    def __init__(self, name, periods=PERIODS, settings=None):
+        self.name = name
+        self.wanted = periods
+        self.started = time.time()
+        self.socket = "wayland-idlecheck-%d-%s" % (os.getpid(), name)
+        conf = CONF if settings is None else settings_dir(settings)
+        env = dict(os.environ)
+        env.pop("NOVA_COMP_SOCKET", None)
+        env.pop("WAYLAND_DISPLAY", None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, NOVA_PROFILE="1", XDG_RUNTIME_DIR=RUNTIME,
+                   XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+        self.path = os.path.join(OUT, name + ".log")
+        self.log = open(self.path, "w")
+        args = [COMP, "--backend", "headless", "--size", "1920x1080"]
+        self.comp = subprocess.Popen(args, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.procs = []
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        try:
+            until(lambda: self.ctl("version").returncode == 0, "%s: nova-comp to answer" % name, waiting_on=[self.comp])
+        except Stuck as e:
+            raise SystemExit("%s: nova-comp did not start (%s), see %s" % (name, e, self.path))
+        self.done = None
+
+    def client(self, *args):
+        self.procs.append(subprocess.Popen([CLIENT, *args], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+
+    def spawn(self, *argv):
+        self.procs.append(subprocess.Popen(list(argv), env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *map(str, args)], env=self.env, capture_output=True, text=True)
+
+    def at(self, secs, action):
+        """Do `action` `secs` after this NovaOS started."""
+        timer = threading.Timer(max(0.0, self.started + secs - time.time()), action)
+        timer.daemon = True
+        timer.start()
+
+    def press_window(self, hold, release=None):
+        """A window of NovaOS's frame, its maximize button pressed at `hold`
+        seconds and let go at `release` (never, without one)."""
+        self.procs.append(subprocess.Popen([POINTER, "--title", "press", "--server-frame", "--for", str(CLIENT_LIFE)],
+                                           env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        spot = {}
+
+        def place():
+            until = time.time() + 10
+            while time.time() < until:
+                wins = [w for w in json.loads(self.ctl("windows", "--json").stdout or "[]") if w["title"] == "press"]
+                if wins:
+                    break
+                time.sleep(0.1)
+            else:
+                return
+            self.ctl("move", wins[0]["id"], 300, 200, 700, 400)
+            time.sleep(0.5)
+            # The maximize button: 28 px round, 6 px left of the close
+            # button, which sits 10 px in from the frame's right edge.
+            spot["at"] = (300 + 700 - 10 - 28 - 6 - 14, 200 + 22)
+            self.ctl("pointer", *spot["at"])
+
+        self.at(1.0, place)
+        self.at(hold, lambda: spot and self.ctl("pointer", *spot["at"], "--press"))
+        if release is not None:
+            self.at(release, lambda: spot and self.ctl("pointer", *spot["at"], "--release"))
+
+    def press_app(self):
+        """Файлы in a window at (100, 50), its frames counted, step by step:
+        left alone once it has drawn and then nothing for a while, «Спросить про
+        папку» pressed, held still, the pointer off it and let go, alone
+        again, ⌘3 and alone again, ⌘2, a notch of the wheel over the list
+        and alone again. Each step waits for the one before, and each phase
+        is counted from the moment its step was done: on a loaded runner the
+        app comes up late and nova-ctl answers late, and a fixed timetable
+        counted the start-up's frames as «alone» and a press that came late
+        as «held». Once all is counted this NovaOS is let go. Returns a
+        function that gives the frames of each phase ([`APP_PHASES`]) once
+        this NovaOS has exited, None for a phase that never came."""
+        home = tempfile.mkdtemp(prefix="idle-home-")
+        os.makedirs(os.path.join(home, "projects"))
+        # Enough files for the list to scroll.
+        for i in range(200):
+            open(os.path.join(home, "f%03d.txt" % i), "w").close()
+        app = subprocess.Popen([FILES], env=dict(self.env, WAYLAND_DEBUG="1", HOME=home), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+        self.procs.append(app)
+        frames, surface = [], {}
+        create = re.compile(r"create_surface\(new id wl_surface#(\d+)\)")
+        frame = re.compile(r"-> wl_surface#(\d+)\.frame\(")
+
+        def read():
+            # The window's surface is the first the app makes; the cursor's come later.
+            # Its talk is kept for when a count is off (with this run's seconds).
+            log = open(os.path.join(OUT, "app-wayland.log"), "w")
+            for line in app.stderr:
+                log.write("%.3f %s" % (time.time() - self.started, line))
+                m = create.search(line)
+                if m and "id" not in surface:
+                    surface["id"] = m.group(1)
+                m = frame.search(line)
+                if m and m.group(1) == surface.get("id"):
+                    frames.append(time.time() - self.started)
+
+        threading.Thread(target=read, daemon=True).start()
+        # «Спросить про папку»: round glass of size M (32 px) in the toolbar,
+        # which is the window's 52 px title strip
+        # (`crates/nova-files-app/src/ui/bars.rs`). The toolbar runs from
+        # the 212 px sidebar to the 12 px gutter, less the room the
+        # compositor's —, □ and × take (28 px each, 6 between, 10 to the
+        # edge); at its right end the search, 200 px while the whole bar
+        # fits (`crates/nova-files-app/src/ui/fit.rs` narrows it only when
+        # it does not: here it has 750 px and wants under 600), then 8 px,
+        # then the button. Pressed a little up and left: off by the
+        # search's width, the press lands in the field and focuses it.
+        at = (100, 50, 1080, 700)
+        controls = 3 * 28 + 2 * 6 + 10
+        search = 200
+        ask_right = at[0] + at[2] - 12 - controls - search - 8
+        spot = (ask_right - 16 - 5, at[1] + (52 - 32) // 2 + 16 - 5)
+        # The middle of the window: over the list's rows.
+        wheel = {"kind": "scroll", "at": {"x": at[0] + at[2] / 2, "y": at[1] + at[3] / 2}, "dy": 1}
+        keys = lambda combo: ("gesture", json.dumps({"kind": "keys", "combo": combo}), "--pace", "instant")
+        now = lambda: time.time() - self.started
+        # Each phase's span, from this NovaOS's start: written as it is done.
+        spans = {}
+
+        # Nothing drawn for this long: the app is still. Longer than a
+        # loaded runner's slowest frame of it (0.8 s).
+        QUIET = 1.5
+
+        def rest(secs):
+            """Until the app has drawn its first frame and then nothing for
+            `secs`; False after UI_WAIT. The window is listed from its first
+            commit, an empty one: on a loaded runner its first drawn frame
+            came 8 s later."""
+            until = time.time() + UI_WAIT
+            while time.time() < until:
+                if frames and now() - frames[-1] >= secs:
+                    return True
+                time.sleep(0.1)
+            return False
+
+        def still(name, gap, secs):
+            """`gap` s on, a phase of `secs` with nothing done."""
+            time.sleep(gap)
+            began = now()
+            time.sleep(secs)
+            spans[name] = (began, now())
+
+        def motion(name, secs, *calls):
+            """`calls` made, and the phase from the first until the app is
+            still again: at least `secs` after the last came back (the
+            motion's frames run while nova-ctl answers), then until it has
+            drawn nothing for QUIET. A loaded runner's llvmpipe drew a frame
+            of Файлы in up to 0.8 s, and the slide's last frame fell after
+            a fixed span, into the rest that must have none."""
+            began = now()
+            for call in calls:
+                self.ctl(*call)
+            time.sleep(secs)
+            rest(QUIET)
+            spans[name] = (began, now())
+
+        def drive():
+            try:
+                win = wait_for(lambda: [w for w in json.loads(self.ctl("windows", "--json").stdout or "[]") if w["app_id"] == "nova-files"],
+                               alive=lambda: app.poll() is None)
+                if not win:
+                    return
+                self.ctl("move", win[0]["id"], *at)
+                self.ctl("pointer", *spot)
+                # It came up and drew its first frames: alone from here.
+                if not rest(QUIET):
+                    return
+                still("alone", 0.0, 2.3)
+                motion("pressed", 1.0, ("pointer", *spot, "--press"))
+                still("held", 0.2, 1.5)
+                off = (spot[0], spot[1] + 300)
+                motion("let go", 1.6, ("pointer", *off), ("pointer", *off, "--release"))
+                still("after", 0.4, 2.2)
+                motion("views", 0.8, keys("ctrl+3"))
+                still("views after", 0.4, 2.1)
+                self.ctl(*keys("ctrl+2"))
+                time.sleep(1.4)
+                motion("wheel", 0.8, ("gesture", json.dumps(wheel), "--pace", "instant"))
+                still("wheel after", 0.2, 1.5)
+            finally:
+                # Every phase is counted (or never will be): this NovaOS may go.
+                if self.comp.poll() is None:
+                    self.comp.terminate()
+
+        threading.Thread(target=drive, daemon=True).start()
+
+        def counted():
+            # When each frame was asked for and each phase's span: what a
+            # count that is off was made of.
+            with open(os.path.join(OUT, "app-frames.json"), "w") as f:
+                json.dump({"frames": [round(t, 3) for t in frames], "spans": spans}, f, indent=1)
+            return {name: (sum(1 for t in frames if spans[name][0] <= t < spans[name][1]) if name in spans else None) for name in APP_PHASES}
+        return counted
+
+    def told(self):
+        return [m.groups() for m in map(STATS.search, open(self.path)) if m]
+
+    def periods(self):
+        """The counters of each 5 s period, by name, once the run has them
+        (or cannot get them: nova-comp exited, nothing runs any more); the
+        run is stopped then, its clients after it."""
+        if self.done is None:
+            try:
+                if self.wanted is None:
+                    until(lambda: self.comp.poll() is not None, "%s: its scenario to end" % self.name)
+                else:
+                    # A quiet desk does nothing between the statistics' own deadlines.
+                    until(lambda: len(self.told()) >= self.wanted, "%s: %d periods of frame stats" % (self.name, self.wanted), waiting_on=[self.comp],
+                          quiet=STATS_PERIOD + WAIT_QUIET)
+            except Stuck as e:
+                print("  wait  %s" % e)
+            if self.comp.poll() is None:
+                self.comp.terminate()
+            try:
+                until(lambda: self.comp.poll() is not None, "%s: nova-comp to exit on SIGTERM" % self.name)
+            except Stuck as e:
+                print("  wait  %s; killed" % e)
+                self.comp.kill()
+                self.comp.wait()
+            for p in self.procs:
+                if p.poll() is None:
+                    p.terminate()
+                p.wait()
+            self.log.close()
+            self.done = self.told()
+        periods = self.done
+        if len(periods) < 2:
+            raise SystemExit("%s: no settled frame stats in %s" % (self.name, self.path))
+        names = ("frames", "full", "content", "wallpaper", "cursor", "empty", "wakeups", "timer", "ticks")
+        return [dict(zip(names, map(int, p))) for p in periods]
+
+    def minute_turned(self):
+        """Whether the clock's minute turned in the settled period (5-10 s
+        after nova-comp started, give or take its start)."""
+        return int((self.started + 12) // 60) > int((self.started + 4) // 60)
+
+    def finish(self):
+        """The counters of the settled period, by name."""
+        return self.periods()[1]
+
+
+# On the software renderer every desktop draws on the CPU: thirteen at once
+# on a runner's four cores keep no monitor's pace, and a spring counted in
+# frames gets half of them. There each desktop runs alone, one after the
+# other (about three minutes instead of twenty seconds); a GPU runs them
+# all at once.
+ONE_BY_ONE = not judges_time()
+
+
+def alone(run, setup=None):
+    """`run` with `setup(run)` done; on the software renderer, run through
+    to its end before the next one starts ([`ONE_BY_ONE`])."""
+    if setup:
+        setup(run)
+    if ONE_BY_ONE:
+        run.periods()
+    return run
+
+
+def main():
+    for path in (COMP, CLIENT, CTL, POINTER, DIALOG, FILES):
+        if not os.access(path, os.X_OK):
+            raise SystemExit("%s is not built: cargo build --release -p nova-comp -p nova-ctl -p nova-files-app --bins --example shell_client --example pointer_client --example dialog_client" % path)
+    # Pressing: no star dust, so between the waves' drift steps only the
+    # button draws. Pressed and let go 5.6 s in (the second period), then
+    # still; held from 3 s on, all through the second period; with
+    # reduced motion, pressed and let go in the second period.
+    calm = {"dust": False, "motion": True}
+    pressing = {}
+    pressing["press"] = alone(Run("press", 3, calm), lambda r: r.press_window(5.6, 6.0))
+    pressing["held"] = alone(Run("held", 2, calm), lambda r: r.press_window(3.0))
+    pressing["still"] = alone(Run("still", 2, {"dust": False, "motion": False}), lambda r: r.press_window(5.6, 6.0))
+    # The hidden dock: brought out at the bottom edge 5.6 s in, left at 6.0
+    # (it goes 400 ms later); another stays hidden with the pointer away.
+    hiding = {"dust": False, "motion": True, "dock": "auto", "bar": "min"}
+
+    def peek(r):
+        r.at(5.6, lambda: r.ctl("pointer", 960, 1075))
+        r.at(6.0, lambda: r.ctl("pointer", 960, 500))
+    pressing["peek"] = alone(Run("peek", 3, hiding), peek)
+    pressing["hidden"] = alone(Run("hidden", 2, hiding), lambda r: r.at(1.0, lambda: r.ctl("pointer", 960, 500)))
+
+    # A window opens 5 s in, its dialog 0.6 s later; it comes in, then all is still.
+    def dialog(r):
+        r.at(5.0, lambda: r.procs.append(subprocess.Popen([DIALOG, "--title", "idle", "--after", "0.6", "--for", str(CLIENT_LIFE)], env=r.env,
+                                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)))
+    pressing["dialog"] = alone(Run("dialog", 3, calm), dialog)
+    app_frames = []
+    pressing["app"] = alone(Run("app", None, calm), lambda r: app_frames.append(r.press_app()))
+    app_frames = app_frames[0]
+    runs = {"open": alone(Run("open"))}
+    runs["locked"] = alone(Run("locked"), lambda r: r.client("lock", "--color", "802080"))
+    runs["background"] = alone(Run("background"), lambda r: r.client("layer", "--layer", "background", "--anchor", "top,bottom,left,right",
+                                                                  "--exclusive", "-1", "--color", "208040"))
+    # Nothing that moves and no client at all (the others' test clients
+    # ask something every 20 ms): nothing may wake the loop.
+    runs["quiet"] = alone(Run("quiet", settings={"dust": False, "motion": False}))
+
+    def maximized(r):
+        r.spawn("foot", "--app-id=idle")
+        r.client("toplevels", "--act", "maximize:idle:1.5", "--for", str(CLIENT_LIFE))
+    runs["maximized"] = alone(Run("maximized"), maximized)
+
+    def fullscreen(r):
+        r.spawn("foot", "--app-id=idle")
+        r.client("toplevels", "--act", "fullscreen:idle:1.5", "--for", str(CLIENT_LIFE))
+    runs["fullscreen"] = alone(Run("fullscreen"), fullscreen)
+    stats = {name: run.finish() for name, run in runs.items()}
+    for name, s in stats.items():
+        print("  %-10s %s" % (name, " ".join("%s=%d" % kv for kv in s.items())))
+    pressed = {name: run.periods() for name, run in pressing.items()}
+    app = app_frames()
+    print("  %-10s %s" % ("app", " ".join("%s=%s" % kv for kv in app.items())))
+    for name, ps in pressed.items():
+        for i, s in enumerate(ps[1:], 1):
+            print("  %-10s %s" % ("%s #%d" % (name, i), " ".join("%s=%d" % kv for kv in s.items())))
+
+    print("the wallpaper's animation runs where it is seen")
+    # 15 fps for 5 s is 75 ticks; on the software renderer 3 fps says it
+    # runs, where it sleeps it is 0.
+    paced(stats["open"]["ticks"], 60, "an open desktop ticks at 15 fps (%d in 5 s)" % stats["open"]["ticks"], floor=15)
+    paced(stats["open"]["timer"], 60, "and the timer wakes the loop for it (%d)" % stats["open"]["timer"], floor=15)
+    paced(stats["maximized"]["ticks"], 60, "the stars around a maximized window still twinkle (%d)" % stats["maximized"]["ticks"], floor=15)
+    print("and sleeps where it is not")
+    for name, what in (("locked", "the session is locked"), ("background", "another program's wallpaper covers it"),
+                       ("fullscreen", "a fullscreen window hides it")):
+        s = stats[name]
+        check(s["ticks"] == 0, "no ambient tick while %s" % what)
+        # The statistics' own deadline every 5 s, perhaps the clock's minute.
+        check(s["timer"] <= 3, "the timer stays quiet while %s (%d)" % (what, s["timer"]))
+        check(s["full"] + s["wallpaper"] <= 2, "nothing is drawn while %s" % what)
+    quiet = stats["quiet"]
+    # The statistics' own deadline every 5 s, perhaps the clock's minute:
+    # then the top bar's clock is drawn anew, one frame (#1078).
+    minute = runs["quiet"].minute_turned()
+    check(quiet["wakeups"] <= 3 and quiet["frames"] <= minute,
+          "with nothing to show and no client, the loop sleeps (%d wake-ups and %d frames in 5 s%s)"
+          % (quiet["wakeups"], quiet["frames"], ", the clock's minute turned" if minute else ""))
+    print("a pressed button draws while it moves, and only then")
+    # Every scene frame counted: the drift steps are wallpaper frames.
+    # A few frames are someone else's: the clock's minute, the voice
+    # service starting; a button that kept moving would draw hundreds.
+    own = lambda s: s["full"]
+    others = 4
+    press = pressed["press"]
+    paced(own(press[1]), 20, "pressed and let go, it springs at the monitor's pace (%d frames of its own)" % own(press[1]))
+    check(len(press) > 2 and press[2]["full"] <= others and press[2]["timer"] <= others,
+          "then nothing is drawn and the timer stays quiet (%s)" % (press[2] if len(press) > 2 else "no period"))
+    held = pressed["held"][1]
+    check(own(held) <= others, "held still, it draws nothing (%d frames of its own)" % own(held))
+    still = pressed["still"][1]
+    check(still["full"] <= 8 and still["ticks"] == 0, "with reduced motion it jumps: %d frames for the press, the release and the maximize" % still["full"])
+    print("the hidden dock draws while it slides, and only then")
+    peek = pressed["peek"]
+    paced(own(peek[1]), 20, "brought out and left, it slides out and back at the monitor's pace (%d frames of its own)" % own(peek[1]))
+    # The waves drift on an open desktop: their steps are not the dock's.
+    check(len(peek) > 2 and own(peek[2]) <= others and peek[2]["timer"] - peek[2]["ticks"] <= others,
+          "then it draws nothing and wakes nothing (%s)" % (peek[2] if len(peek) > 2 else "no period"))
+    hidden = pressed["hidden"][1]
+    check(own(hidden) <= others, "hidden with the pointer away, it draws nothing (%d frames of its own)" % own(hidden))
+    print("a dialog draws while it comes in, and only then")
+    came = pressed["dialog"]
+    paced(own(came[1]), 10, "it grows in over its darkening window at the monitor's pace (%d frames of its own)" % own(came[1]))
+    check(len(came) > 2 and own(came[2]) <= others and came[2]["timer"] - came[2]["ticks"] <= others,
+          "then it draws nothing and wakes nothing (%s)" % (came[2] if len(came) > 2 else "no period"))
+    print("so does an app's: frames paced by the compositor, only while it moves")
+    missed = [name for name, n in app.items() if n is None]
+    check(not missed, "Файлы came up and every step was done%s" % (" (never: %s)" % ", ".join(missed) if missed else ""))
+    app = {name: n or 0 for name, n in app.items()}
+    check(app["alone"] == 0, "Файлы left alone draws nothing (%d frames)" % app["alone"])
+    paced(app["pressed"], 8, "its glass button goes in frame by frame (%d frames)" % app["pressed"])
+    check(app["held"] == 0, "held still, nothing is drawn (%d frames)" % app["held"])
+    paced(app["let go"], 15, "let go off it, it springs back frame by frame (%d frames)" % app["let go"])
+    check(app["after"] == 0, "then the app sleeps again (%d frames)" % app["after"])
+    paced(app["views"], 8, "⌘3: the views' plate slides over frame by frame (%d frames)" % app["views"])
+    check(app["views after"] == 0, "and once it rests, the app sleeps again (%d frames)" % app["views after"])
+    # A notch glides for ~150 ms: nine frames at 60 Hz, two or three on
+    # llvmpipe's frames of ~80 ms (that it glides is check-scroll's, which
+    # slows the motion to count them); the list moves the pointer's hover
+    # too, which asks for nothing more.
+    paced(app["wheel"], 5, "a notch of the wheel glides the list frame by frame (%d frames)" % app["wheel"])
+    check(app["wheel after"] == 0, "and once the list rests, the app sleeps again (%d frames)" % app["wheel after"])
+    print("logs in", OUT)
+    if failures:
+        print("%d check(s) failed" % len(failures))
+        sys.exit(1)
+    print("all checks passed")
+
+
+main()

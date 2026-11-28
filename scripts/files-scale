@@ -1,0 +1,32 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# How «Файлы» hold up on a huge folder on disk: makes a folder of N empty
+# files (once; kept for the next run) and times reading it as the window
+# does — first items on screen, the whole folder, each batch, the folder
+# read again (crates/nova-files/src/scale.rs, `scale_disk`).
+#
+#   scripts/files-scale [N] [DIR]      N: 100000 by default
+#
+# DIR defaults to a folder under $CLAUDE_CODE_TMPDIR or /var/tmp: not
+# /tmp, a tmpfs with a quota on the build server.
+set -eu
+n=${1:-100000}
+dir=${2:-${CLAUDE_CODE_TMPDIR:-/var/tmp}/nova-files-scale-$n}
+cd "$(dirname "$0")/.."
+if [ "$(find "$dir" -maxdepth 1 -type f 2>/dev/null | head -n "$n" | wc -l)" -lt "$n" ]; then
+    echo "making $n files in $dir…"
+    python3 -I - "$dir" "$n" <<'PY'
+import os, sys
+d, n = sys.argv[1], int(sys.argv[2])
+os.makedirs(d, exist_ok=True)
+kinds = ["IMG_{:07}.JPG", "Документ {}.docx", "report-{}.pdf", "track {} - Artist.flac", "log.{}.txt"]
+for i in range(n):
+    name = kinds[i % len(kinds)].format(i)
+    if i % 50 == 0:
+        os.makedirs(os.path.join(d, "folder " + str(i)), exist_ok=True)
+    else:
+        os.close(os.open(os.path.join(d, name), os.O_CREAT | os.O_WRONLY, 0o644))
+PY
+fi
+NOVA_FILES_SCALE_DIR="$dir" cargo test -q -p nova-files --release scale_disk -- --ignored --nocapture

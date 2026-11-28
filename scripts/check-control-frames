@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that the control centre's sheets leave their tile whole, on the
+screen as drawn by damage too:
+
+- the «Фокус» sheet opened from its tile, a mode picked on it: once the
+  sheet is back in its tile, the tile shows its icon and lines again (a
+  plate faded while it still moved kept its opaque region, so what was
+  under it — the tile's own content — was never drawn: a screenshot showed
+  a blank white plate, a monitor whatever its buffer held, old pointers
+  included);
+- the Wi‑Fi sheet opened and closed, the control centre closed;
+- every frame of all that, drawn by damage, is the frame drawn whole
+  (`NOVA_SCENE=compare`): a screenshot is drawn whole, a monitor is not.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-settings-app --bins
+    scripts/check-control-frames [OUT_DIR]
+"""
+
+import os
+import re
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import Checks, Desk, wait_for  # noqa: E402
+from headless_png import Png  # noqa: E402
+
+SIZE = (1600, 1000)
+# A frame's channel off by this little is rounding (an icon, a frame's
+# edge); a tile missing its content is off by a hundred and more.
+ROUNDING = 8
+DIFFERS = re.compile(r"SCENE compare: the frame differs.*?\bmost=(\d+)")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# Darker than this somewhere in a tile: its icon or lines show. A tile
+# with nothing drawn in it is a plate of one light colour (230 and more).
+BLANK = 200
+# What the sheets' springs and fades take to settle, with room for a slow
+# software renderer (`motion.rs`: 0.42 s spring, rows after 120 ms).
+SHEET = 1.0
+# Pictures of the sheet going back at most: a picture takes a frame or more,
+# the sheet's motion half a second; far more than it takes to come to rest.
+MOST_SHOTS = 60
+
+
+def hit(d, pattern):
+    return next((h for h in d.ctl_json("hits") or [] if re.search(pattern, h.get("action", ""))), None)
+
+
+def press(d, h, fx=0.5, fy=0.5):
+    d.ctl("pointer", int(h["x"] + h["w"] * fx), int(h["y"] + h["h"] * fy), "--click")
+
+
+def darkest(png, h):
+    """The darkest luminance inside hit `h`: its text and icon, or a blank plate."""
+    lo = 255.0
+    for y in range(int(h["y"] + 4), int(h["y"] + h["h"] - 4), 2):
+        for x in range(int(h["x"] + 4), int(h["x"] + h["w"] - 4), 2):
+            r, g, b, _ = png.rgba(x, y)
+            lo = min(lo, 0.299 * r + 0.587 * g + 0.114 * b)
+    return lo
+
+
+def drawn_apart(log):
+    with open(log, errors="replace") as f:
+        lines = (ANSI.sub("", line).strip() for line in f)
+        return [line[:300] for line in lines if (m := DIFFERS.search(line)) and int(m.group(1)) > ROUNDING]
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-control-frames-")
+    c = Checks()
+    with Desk("ccframes", out, size=SIZE, settings={"theme": "light", "dust": False}, env={"NOVA_SCENE": "compare"}) as d:
+        toggle = wait_for(lambda: hit(d, r"^ToggleControl$"), alive=d.alive)
+        if not c.check(toggle is not None, "the top bar has the control centre's pill"):
+            c.finish(out)
+        press(d, toggle)
+        focus = wait_for(lambda: hit(d, r"^OpenSheet\(Focus\)$"), alive=d.alive)
+        if not c.check(focus is not None, "the control centre opens with its «Фокус» tile"):
+            c.finish(out)
+        time.sleep(SHEET)
+        png = d.shot("open")
+        before = darkest(png, focus) if png else 255
+        c.check(before < BLANK, "the «Фокус» tile shows its icon and lines: darkest %.0f" % before)
+        # The pointer passes over the tile, as a hand does on its way to it.
+        for i in range(30):
+            d.ctl("pointer", int(focus["x"] + 10 + i * (focus["w"] - 20) / 30), int(focus["y"] + focus["h"] / 2 + (i % 3) * 3))
+            time.sleep(0.03)
+        press(d, focus, 0.7)
+        work = wait_for(lambda: hit(d, r"^Focus\(Some\(Work\)\)$"), alive=d.alive)
+        if c.check(work is not None, "its sheet opens with the modes"):
+            time.sleep(0.8)
+            press(d, work)
+            time.sleep(0.8)
+            # A press on the tiles under it takes the sheet back into its tile.
+            back = hit(d, r"^CloseSheet$")
+            if back:
+                press(d, back, 0.95, 0.95)
+            # From 300 ms on the tile is back in full under a sheet faded to
+            # a third (`motion.rs`: own tile by 280 ms, ground by 260 ms),
+            # while the sheet's spring still shrinks it into the tile. Not
+            # a guessed time after the press (a slow runner took the first
+            # picture before 280 ms, run 43202292144): pictures until two in
+            # a row are the same (the sheet at rest); the tile must show
+            # while the sheet still moves, and once it shows, in every one.
+            seen, last = [], None
+            for i in range(MOST_SHOTS):
+                png = d.shot("closing-%d" % i)
+                if not png:
+                    continue
+                rows = png.rows()
+                seen.append(darkest(png, focus) <= BLANK)
+                if rows == last:
+                    break
+                last = rows
+            first = seen.index(True) if True in seen else None
+            blank = [i for i, shows in enumerate(seen) if first is not None and i > first and not shows]
+            c.check(first is not None and first < len(seen) - 2 and not blank,
+                    "going back into its tile, the sheet lets the tile show through (shows from picture %s of %d%s)"
+                    % (first, len(seen), "" if not blank else ", blank again in %s" % blank))
+            time.sleep(SHEET)
+            focus = hit(d, r"^OpenSheet\(Focus\)$") or focus
+            c.check("Работа" in focus.get("label", ""), "the mode is picked: %r" % focus.get("label"))
+            png = d.shot("after-sheet")
+            after = darkest(png, focus) if png else 255
+            c.check(after < BLANK, "back in its tile, the sheet leaves it whole: darkest %.0f" % after)
+        wifi = hit(d, r"^OpenSheet\(Wifi\)$")
+        if wifi:
+            press(d, wifi)
+            time.sleep(SHEET)
+            back = hit(d, r"^CloseSheet$")
+            if back:
+                press(d, back, 0.95, 0.95)
+            time.sleep(SHEET)
+        d.keys("Escape")
+        time.sleep(SHEET)
+    differ = drawn_apart(os.path.join(out, "nova-comp.log"))
+    c.check(not differ, "the frames drawn by damage are the frames drawn whole%s" % (
+        "" if not differ else " — %d differ, the first: %s" % (len(differ), differ[0])))
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,916 @@
+{
+ "structs": {
+  "AccountsModel": [
+   "welcome",
+   "claude",
+   "desktop",
+   "servers",
+   "voice",
+   "network"
+  ],
+  "AgentsModel": [
+   "rows",
+   "addable",
+   "confirm",
+   "error",
+   "page",
+   "adding"
+  ],
+  "AgentRow": [
+   "kind",
+   "title",
+   "line",
+   "status",
+   "tone",
+   "roles",
+   "main",
+   "own",
+   "sign_in",
+   "limits"
+  ],
+  "AgentPage": [
+   "row",
+   "facts",
+   "name",
+   "models",
+   "efforts",
+   "effort_menu",
+   "addable",
+   "add_menu",
+   "has_models"
+  ],
+  "ModelRow": [
+   "id",
+   "label",
+   "effort",
+   "shown",
+   "own"
+  ],
+  "Adding": [
+   "acp",
+   "name",
+   "command"
+  ],
+  "AppearanceModel": [
+   "theme",
+   "accent",
+   "sliding",
+   "app_look",
+   "glass",
+   "desk_look",
+   "solid"
+  ],
+  "WallpaperModel": [
+   "wallpaper",
+   "motion",
+   "dust",
+   "screen"
+  ],
+  "AssistantModel": [
+   "assistant",
+   "assistants",
+   "roles",
+   "role_menu",
+   "autonomy",
+   "follow",
+   "lang",
+   "full_access",
+   "notices",
+   "guard",
+   "limit_resume",
+   "servers",
+   "testing"
+  ],
+  "ServerRow": [
+   "name",
+   "sub",
+   "ok",
+   "word",
+   "cli"
+  ],
+  "RoleModel": [
+   "models",
+   "model",
+   "efforts",
+   "effort"
+  ],
+  "FullAccess": [
+   "on",
+   "pending"
+  ],
+  "AssistantLook": [
+   "font",
+   "size",
+   "mono",
+   "density"
+  ],
+  "AssistantLookModel": [
+   "font",
+   "size",
+   "monos",
+   "mono",
+   "density",
+   "zoom"
+  ],
+  "BehaviorModel": [
+   "autonomy",
+   "follow",
+   "lang",
+   "notices",
+   "testing"
+  ],
+  "SecurityModel": [
+   "full_access",
+   "guard"
+  ],
+  "LimitsModel": [
+   "rows",
+   "resume"
+  ],
+  "LimitRow": [
+   "title",
+   "line",
+   "limits"
+  ],
+  "SummaryModel": [
+   "prompt",
+   "own"
+  ],
+  "DockModel": [
+   "dock",
+   "bar",
+   "music_bar",
+   "autotile",
+   "claude_shared_sessions",
+   "magnify",
+   "magnify_size"
+  ],
+  "KeyboardModel": [
+   "layouts",
+   "active_layout",
+   "switches",
+   "switch",
+   "langs",
+   "mac_layout",
+   "iso_swap",
+   "auto_layout",
+   "double_shift"
+  ],
+  "ShortcutsModel": [
+   "shortcuts"
+  ],
+  "Field": [
+   "text",
+   "caret",
+   "anchor",
+   "focused",
+   "masked",
+   "placeholder"
+  ],
+  "KeyPress": [
+   "key",
+   "ctrl",
+   "logo",
+   "alt",
+   "shift"
+  ],
+  "MonitorsModel": [
+   "displays"
+  ],
+  "DisplaysModel": [
+   "monitors",
+   "monitor",
+   "title",
+   "subtitle",
+   "sizes",
+   "size",
+   "refreshes",
+   "refresh",
+   "hz_note",
+   "scales",
+   "scale",
+   "vrr",
+   "vrr_note",
+   "vrr_always",
+   "size_colors",
+   "refresh_colors",
+   "trial",
+   "trial_before",
+   "trial_other"
+  ],
+  "MouseModel": [
+   "natural_scroll",
+   "pointer_speed",
+   "scroll_speed",
+   "acceleration",
+   "tap_to_click",
+   "two_finger_click",
+   "typing_rests_trackpad"
+  ],
+  "WifiModel": [
+   "wifi",
+   "list"
+  ],
+  "BluetoothModel": [
+   "bluetooth"
+  ],
+  "ReportLine": [
+   "text",
+   "sure"
+  ],
+  "ReportDone": [
+   "path",
+   "made",
+   "headline",
+   "lines",
+   "gaps",
+   "issue_url"
+  ],
+  "ReportModel": [
+   "state",
+   "repo",
+   "folder"
+  ],
+  "RolesModel": [
+   "rows",
+   "menu"
+  ],
+  "RoleRow": [
+   "title",
+   "sub",
+   "agent",
+   "model",
+   "effort",
+   "fallback"
+  ],
+  "Choice": [
+   "items",
+   "chosen",
+   "fixed"
+  ],
+  "ShotsModel": [
+   "folders",
+   "folder",
+   "path",
+   "copy",
+   "thumbnail",
+   "editor",
+   "cursor",
+   "timer",
+   "record"
+  ],
+  "RecordModel": [
+   "folders",
+   "folder",
+   "path",
+   "sound",
+   "timer",
+   "fps",
+   "codec",
+   "cursor",
+   "frames",
+   "every",
+   "size"
+  ],
+  "SoundsModel": [
+   "on",
+   "volume",
+   "hover",
+   "typing",
+   "typing_out",
+   "theme",
+   "sounds",
+   "choices",
+   "sets",
+   "menu",
+   "reassigned",
+   "tab",
+   "library"
+  ],
+  "LibraryModel": [
+   "dir",
+   "scanning",
+   "rows",
+   "total",
+   "heard",
+   "stars",
+   "filter",
+   "kinds",
+   "kind",
+   "events",
+   "event",
+   "now",
+   "menu",
+   "cur",
+   "cut"
+  ],
+  "LibraryRow": [
+   "name",
+   "about",
+   "secs",
+   "heard",
+   "star",
+   "given"
+  ],
+  "CutModel": [
+   "lens",
+   "len",
+   "fade"
+  ],
+  "SoundRow": [
+   "name",
+   "about",
+   "heard",
+   "set",
+   "file"
+  ],
+  "SpeechModel": [
+   "providers",
+   "provider",
+   "tabs",
+   "tab",
+   "panel",
+   "phrase",
+   "playing",
+   "note",
+   "note_tone"
+  ],
+  "ProviderCard": [
+   "name",
+   "tagline",
+   "glyph",
+   "colors",
+   "status",
+   "tone"
+  ],
+  "VoiceTile": [
+   "name",
+   "line",
+   "chosen",
+   "playing"
+  ],
+  "VoicesPanel": [
+   "tiles",
+   "filters",
+   "filter",
+   "page",
+   "summary",
+   "empty",
+   "fix",
+   "busy",
+   "refresh"
+  ],
+  "TunePanel": [
+   "rows",
+   "agents",
+   "duck",
+   "hint"
+  ],
+  "KeyPanel": [
+   "title",
+   "field",
+   "stored",
+   "busy",
+   "status",
+   "tone",
+   "note",
+   "site"
+  ],
+  "CloneRow": [
+   "name",
+   "line",
+   "tone",
+   "chosen",
+   "playing",
+   "ready"
+  ],
+  "Wizard": [
+   "step",
+   "error"
+  ],
+  "MinePanel": [
+   "list",
+   "busy",
+   "error",
+   "wizard"
+  ],
+  "TerminalModel": [
+   "fonts",
+   "font",
+   "size",
+   "cursor",
+   "spacing",
+   "blink",
+   "typing",
+   "typing_speed"
+  ],
+  "Testing": [
+   "workspace",
+   "user"
+  ],
+  "TestingModel": [
+   "workspace",
+   "accounts",
+   "account"
+  ],
+  "VoiceModel": [
+   "enabled",
+   "configured",
+   "editing",
+   "has_input",
+   "busy",
+   "status",
+   "trigger_label",
+   "capturing",
+   "hands_free",
+   "hold_ms",
+   "pause_s",
+   "engines",
+   "engine",
+   "engine_note",
+   "dict"
+  ],
+  "DictModel": [
+   "open",
+   "rows",
+   "word",
+   "heard",
+   "note"
+  ]
+ },
+ "enums": {
+  "Claude": [
+   "Checking",
+   "Missing",
+   "SignedOut",
+   "SignedIn",
+   "Silent"
+  ],
+  "Desktop": [
+   "Checking",
+   "Missing",
+   "Installed",
+   "Opened"
+  ],
+  "Network": [
+   "Unknown",
+   "Missing",
+   "Off",
+   "Disconnected",
+   "Connected"
+  ],
+  "Step": [
+   "Claude",
+   "Desktop",
+   "Voice",
+   "Network"
+  ],
+  "AccountsAction": [
+   "SignIn",
+   "InstallClaude",
+   "OpenDesktop",
+   "Servers",
+   "AddServer",
+   "Telegram",
+   "Done"
+  ],
+  "AgentKind": [
+   "Subscription",
+   "Server",
+   "Acp"
+  ],
+  "AgentsAction": [
+   "Open",
+   "Back",
+   "SignIn",
+   "MakeMain",
+   "Remove",
+   "ConfirmRemove",
+   "CancelRemove",
+   "EditServer",
+   "Add",
+   "CloseAdd",
+   "AddSubscription",
+   "AddServer",
+   "AddAcp",
+   "SaveAcp",
+   "EffortMenu",
+   "Effort",
+   "Show",
+   "AddMenu",
+   "AddModel",
+   "RemoveModel",
+   "Rename"
+  ],
+  "AppearanceAction": [
+   "Theme",
+   "Accent",
+   "DeskLook"
+  ],
+  "WallpaperAction": [
+   "Pick"
+  ],
+  "RolePick": [
+   "Model",
+   "Effort",
+   "Agent",
+   "Fallback"
+  ],
+  "AssistantAction": [
+   "Subscription",
+   "RoleMenu",
+   "PickRole",
+   "CloseRoleMenu",
+   "Autonomy",
+   "Follow",
+   "Lang",
+   "FullAccess",
+   "Guard",
+   "LimitResume",
+   "Agents",
+   "Server",
+   "AddServer",
+   "Reclaim",
+   "TestingWorkspace",
+   "TestingAccount",
+   "SummaryReset",
+   "SummaryBuiltIn"
+  ],
+  "ChatFont": [
+   "Default",
+   "Serif",
+   "Plex",
+   "Classic"
+  ],
+  "Density": [
+   "Compact",
+   "Normal",
+   "Roomy"
+  ],
+  "AssistantLookAction": [
+   "Font",
+   "Mono",
+   "Density",
+   "Zoom"
+  ],
+  "DockAction": [
+   "Dock",
+   "Bar"
+  ],
+  "KeyboardAction": [
+   "Layout",
+   "Switch",
+   "Lang"
+  ],
+  "SettingKey": [
+   "VoiceEnabled",
+   "Solid",
+   "Motion",
+   "Dust",
+   "Autotile",
+   "MacLayout",
+   "IsoSwap",
+   "NaturalScroll",
+   "ClaudeSharedSessions",
+   "AutoLayout",
+   "DoubleShift",
+   "VoiceHandsFree",
+   "ShotCopy",
+   "ShotThumbnail",
+   "ShotEditor",
+   "ShotCursor",
+   "RecCursor",
+   "RecFrames",
+   "AppLook",
+   "Vrr",
+   "VrrAlways",
+   "TermBlink",
+   "TermTyping",
+   "AgentsSpeak",
+   "MusicBar",
+   "DockMagnify",
+   "PointerAcceleration",
+   "TapToClick",
+   "TwoFingerClick",
+   "TypingRestsTrackpad",
+   "AgentNotices",
+   "Sounds",
+   "SoundsHover",
+   "SoundsTyping",
+   "SoundsTypingOut"
+  ],
+  "SliderKey": [
+   "Transparency",
+   "Blur",
+   "Volume",
+   "Brightness",
+   "MusicPosition",
+   "MusicVolume",
+   "SpeechSpeed",
+   "PointerSpeed",
+   "ScrollSpeed",
+   "DockMagnify",
+   "SoundsVolume",
+   "ChatTextSize",
+   "Stream"
+  ],
+  "FieldId": [
+   "SpeechKey",
+   "SpeechPhrase",
+   "SpeechManner",
+   "CloneName",
+   "DictWord",
+   "DictHeard",
+   "AcpName",
+   "AcpCommand",
+   "SubName",
+   "SummaryPrompt"
+  ],
+  "PressKey": [
+   "Escape",
+   "Backspace",
+   "Delete",
+   "Enter",
+   "Home",
+   "End",
+   "Up",
+   "Down",
+   "Left",
+   "Right",
+   "Char",
+   "Other"
+  ],
+  "Tone": [
+   "Muted",
+   "Good",
+   "Warn",
+   "Bad"
+  ],
+  "MonitorAction": [
+   "Monitor",
+   "Resolution",
+   "Refresh",
+   "Scale",
+   "Keep",
+   "Flip",
+   "Revert"
+  ],
+  "WifiAction": [
+   "List"
+  ],
+  "SectionId": [],
+  "SectionModel": [],
+  "SettingsAction": [
+   "Open",
+   "OpenAt",
+   "Close",
+   "Section",
+   "Toggle",
+   "Set",
+   "Let",
+   "System",
+   "JoinNetwork",
+   "JoinHidden",
+   "Key",
+   "Zoom"
+  ],
+  "Sure": [
+   "Fact",
+   "Likely",
+   "Note"
+  ],
+  "ReportState": [
+   "Idle",
+   "Making",
+   "Done",
+   "Failed"
+  ],
+  "ReportAction": [
+   "Make",
+   "Issue",
+   "Show",
+   "Open"
+  ],
+  "RolesAction": [
+   "Menu",
+   "Pick",
+   "CloseMenu"
+  ],
+  "ShotAction": [
+   "Folder",
+   "Timer",
+   "RecFolder",
+   "RecSound",
+   "RecTimer",
+   "RecFps",
+   "RecCodec",
+   "FramesEvery",
+   "FramesSize"
+  ],
+  "LibraryMenu": [
+   "Event",
+   "Kind"
+  ],
+  "SoundMenu": [
+   "Sound",
+   "Set"
+  ],
+  "SoundsAction": [
+   "Play",
+   "Theme",
+   "Menu",
+   "Assign",
+   "AssignSet",
+   "CloseMenu",
+   "ResetAll",
+   "Tab",
+   "LibPlay",
+   "LibStar",
+   "LibGive",
+   "LibFilter",
+   "LibMenu",
+   "LibPick",
+   "LibLen",
+   "LibFade",
+   "LibFolder"
+  ],
+  "SpeechPanel": [
+   "Voices",
+   "Mine",
+   "Tune",
+   "Key"
+  ],
+  "TuneKey": [
+   "Language",
+   "Model"
+  ],
+  "TuneRow": [
+   "Choice",
+   "Speed",
+   "Manner"
+  ],
+  "CloneStep": [
+   "Source",
+   "Recording",
+   "Take",
+   "Working"
+  ],
+  "SpeechAction": [
+   "Provider",
+   "Tab",
+   "Voice",
+   "Play",
+   "Filter",
+   "Page",
+   "Refresh",
+   "Choice",
+   "Duck",
+   "Caret",
+   "KeyPaste",
+   "KeySave",
+   "KeyCheck",
+   "KeyDelete",
+   "GoKey",
+   "Preview",
+   "CloneNew",
+   "CloneRecord",
+   "CloneStop",
+   "CloneHear",
+   "CloneFile",
+   "CloneConsent",
+   "CloneUpload",
+   "CloneCancel",
+   "CloneUse",
+   "ClonePlay",
+   "CloneDelete"
+  ],
+  "TermChoice": [
+   "Font",
+   "Size",
+   "Cursor",
+   "Spacing",
+   "TypingSpeed"
+  ],
+  "TerminalAction": [
+   "Choose"
+  ],
+  "VoiceAction": [
+   "EditKey",
+   "PasteKey",
+   "SaveKey",
+   "DeleteKey",
+   "CaptureTrigger",
+   "Hold",
+   "Pause",
+   "Engine",
+   "Dict"
+  ],
+  "DictAction": [
+   "Open",
+   "Close",
+   "Add",
+   "Remove"
+  ]
+ },
+ "files": {
+  "AccountsModel": "accounts.rs",
+  "Claude": "accounts.rs",
+  "Desktop": "accounts.rs",
+  "Network": "accounts.rs",
+  "Step": "accounts.rs",
+  "AccountsAction": "accounts.rs",
+  "AgentsModel": "agents.rs",
+  "AgentKind": "agents.rs",
+  "AgentRow": "agents.rs",
+  "AgentPage": "agents.rs",
+  "ModelRow": "agents.rs",
+  "Adding": "agents.rs",
+  "AgentsAction": "agents.rs",
+  "AppearanceModel": "appearance.rs",
+  "AppearanceAction": "appearance.rs",
+  "WallpaperModel": "appearance.rs",
+  "WallpaperAction": "appearance.rs",
+  "AssistantModel": "assistant.rs",
+  "ServerRow": "assistant.rs",
+  "RoleModel": "assistant.rs",
+  "FullAccess": "assistant.rs",
+  "RolePick": "assistant.rs",
+  "AssistantAction": "assistant.rs",
+  "ChatFont": "assistant_look.rs",
+  "Density": "assistant_look.rs",
+  "AssistantLook": "assistant_look.rs",
+  "AssistantLookModel": "assistant_look.rs",
+  "AssistantLookAction": "assistant_look.rs",
+  "BehaviorModel": "assistant_pages.rs",
+  "SecurityModel": "assistant_pages.rs",
+  "LimitsModel": "assistant_pages.rs",
+  "LimitRow": "assistant_pages.rs",
+  "SummaryModel": "assistant_pages.rs",
+  "DockModel": "dock.rs",
+  "DockAction": "dock.rs",
+  "KeyboardModel": "keyboard.rs",
+  "KeyboardAction": "keyboard.rs",
+  "ShortcutsModel": "keyboard.rs",
+  "SettingKey": "keys.rs",
+  "SliderKey": "keys.rs",
+  "FieldId": "keys.rs",
+  "Field": "keys.rs",
+  "KeyPress": "keys.rs",
+  "PressKey": "keys.rs",
+  "Tone": "keys.rs",
+  "MonitorsModel": "monitors.rs",
+  "DisplaysModel": "monitors.rs",
+  "MonitorAction": "monitors.rs",
+  "MouseModel": "mouse.rs",
+  "WifiModel": "network.rs",
+  "WifiAction": "network.rs",
+  "BluetoothModel": "network.rs",
+  "SectionId": "registry.rs",
+  "SectionModel": "registry.rs",
+  "SettingsAction": "registry.rs",
+  "ReportLine": "report.rs",
+  "Sure": "report.rs",
+  "ReportDone": "report.rs",
+  "ReportState": "report.rs",
+  "ReportModel": "report.rs",
+  "ReportAction": "report.rs",
+  "RolesModel": "roles.rs",
+  "RoleRow": "roles.rs",
+  "Choice": "roles.rs",
+  "RolesAction": "roles.rs",
+  "ShotsModel": "screenshots.rs",
+  "RecordModel": "screenshots.rs",
+  "ShotAction": "screenshots.rs",
+  "SoundsModel": "sounds.rs",
+  "LibraryModel": "sounds.rs",
+  "LibraryRow": "sounds.rs",
+  "CutModel": "sounds.rs",
+  "LibraryMenu": "sounds.rs",
+  "SoundRow": "sounds.rs",
+  "SoundMenu": "sounds.rs",
+  "SoundsAction": "sounds.rs",
+  "SpeechModel": "speech.rs",
+  "ProviderCard": "speech.rs",
+  "SpeechPanel": "speech.rs",
+  "VoiceTile": "speech.rs",
+  "VoicesPanel": "speech.rs",
+  "TuneKey": "speech.rs",
+  "TuneRow": "speech.rs",
+  "TunePanel": "speech.rs",
+  "KeyPanel": "speech.rs",
+  "CloneRow": "speech.rs",
+  "CloneStep": "speech.rs",
+  "Wizard": "speech.rs",
+  "MinePanel": "speech.rs",
+  "SpeechAction": "speech.rs",
+  "TerminalModel": "terminal.rs",
+  "TermChoice": "terminal.rs",
+  "TerminalAction": "terminal.rs",
+  "Testing": "testing.rs",
+  "TestingModel": "testing.rs",
+  "VoiceModel": "voice.rs",
+  "DictModel": "voice.rs",
+  "VoiceAction": "voice.rs",
+  "DictAction": "voice.rs"
+ }
+}

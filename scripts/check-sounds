@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the interface sounds (docs/shell/sounds.md) against a headless
+NovaOS: nothing sounds at start; the pointer running along the Dock ticks
+once per icon, each icon a little apart in pitch, with silence streamed
+between the ticks (a player left without samples drops the start of the
+next one); another desktop sweeps; once all is quiet the stream closes and
+nothing more is written; and with «Звуки интерфейса» off in settings.json
+the same run is silent.
+
+The compositor plays into a file instead of PipeWire (`NOVA_SOUNDS_TAP`):
+s16 mono at 48 kHz, the mix as it would reach `pw-play`, taken at a
+player's pace, so the file is a timeline. A sound is a run of samples that
+are not silence; the gap between two is silence.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins
+    scripts/check-sounds [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/). Needs a render
+node or Mesa's llvmpipe (NOVA_SOFTWARE_RENDER=1), as the other checks.
+"""
+
+import array
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="sounds-")
+os.makedirs(OUT, exist_ok=True)
+SIZE = (1920, 1080)
+RATE = 48000
+# The Dock's icons by what a click on them does (`nova-ctl hits`).
+DOCK = re.compile(r"^(Launch|OpenFiles|OpenEditor|OpenApps|Unavailable|FocusApp)")
+# Silence between two sounds.
+GAP = RATE * 40 // 1000
+# The pointer rests this long on each icon.
+STEP = 0.15
+# Past the speaker's CLOSE_AFTER (1.5 s): the stream is shut by then.
+QUIET = 2.5
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def listens(path):
+    with socket.socket(socket.AF_UNIX) as s:
+        try:
+            s.connect(path)
+            return True
+        except OSError:
+            return False
+
+
+def samples(path):
+    a = array.array("h")
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            a.frombytes(f.read())
+    return a
+
+
+def sounds(pcm):
+    """The sounds in `pcm`: (start, length) of each run that is not silence."""
+    found, start, quiet = [], None, 0
+    for i, s in enumerate(pcm):
+        if abs(s) > 2:
+            if start is None:
+                start = i
+            quiet = 0
+        elif start is not None:
+            quiet += 1
+            if quiet >= GAP:
+                found.append((start, i - quiet + 1 - start))
+                start, quiet = None, 0
+    if start is not None:
+        found.append((start, len(pcm) - quiet - start))
+    return found
+
+
+class Run:
+    """A headless NovaOS of its own, its sounds into a file."""
+
+    def __init__(self, name, settings):
+        self.dir = tempfile.mkdtemp(prefix="sounds-conf-")
+        conf = os.path.join(self.dir, "config", "nova")
+        os.makedirs(conf)
+        os.makedirs(os.path.join(self.dir, "state"))
+        with open(os.path.join(conf, "settings.json"), "w") as f:
+            json.dump(dict({"theme": "light", "dust": False, "motion": False}, **settings), f)
+        self.tap = os.path.join(OUT, name + ".raw")
+        if os.path.exists(self.tap):
+            os.remove(self.tap)
+        self.socket = "wayland-soundcheck-%d" % os.getpid()
+        env = dict(os.environ)
+        for var in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(var, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, NOVA_SOUNDS_TAP=self.tap,
+                   XDG_CONFIG_HOME=os.path.join(self.dir, "config"), XDG_STATE_HOME=os.path.join(self.dir, "state"))
+        self.log = open(os.path.join(OUT, name + "-comp.log"), "w")
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "%dx%d" % SIZE], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket)
+        until = time.time() + 30
+        while not listens(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        time.sleep(1.0)
+
+    def ctl(self, *argv):
+        p = subprocess.run([CTL, *map(str, argv)], env=self.env, capture_output=True, timeout=30)
+        return p.returncode, (p.stdout + p.stderr).decode(errors="replace")
+
+    def icons(self):
+        """The Dock's icons, left to right, waiting for the first frame to lay them."""
+        until = time.time() + 10
+        while time.time() < until:
+            code, out = self.ctl("hits", "--json")
+            hits = json.loads(out) if code == 0 and out.strip().startswith("[") else []
+            items = sorted((h for h in hits if DOCK.match(h.get("action", ""))), key=lambda h: h["x"])
+            if len(items) >= 4:
+                return items
+            time.sleep(0.2)
+        return []
+
+    def along_dock(self, icons):
+        """The pointer onto each icon in turn, then off the Dock to the desktop."""
+        for h in icons:
+            self.ctl("pointer", round(h["x"] + h["w"] / 2), round(h["y"] + h["h"] / 2))
+            time.sleep(STEP)
+        self.ctl("pointer", SIZE[0] // 2, SIZE[1] // 2)
+        time.sleep(0.5)
+
+    def finish(self):
+        self.comp.kill()
+        self.comp.wait()
+        self.log.close()
+
+
+def scroll(run, notches):
+    """The wheel, one notch at a time, far enough apart to hear each."""
+    for _ in range(notches):
+        run.ctl("gesture", json.dumps({"kind": "scroll", "at": {"x": SIZE[0] // 2, "y": SIZE[1] // 2}, "dy": 1}), "--pace", "instant")
+        time.sleep(0.2)
+    time.sleep(0.3)
+
+
+def main():
+    print("sounds on: the Dock ticks, a desktop sweeps, the quiet stays quiet")
+    run = Run("on", {})
+    try:
+        time.sleep(0.5)
+        check(not samples(run.tap), "nothing sounds while nobody does anything")
+        icons = run.icons()[:4]
+        check(len(icons) == 4, "the Dock's icons are there to point at: %d" % len(icons))
+        run.along_dock(icons)
+        heard = sounds(samples(run.tap))
+        check(len(heard) == len(icons), "one tick per icon: %d sounds for %d icons %s" % (len(heard), len(icons), heard))
+        check(all(n < RATE * 60 // 1000 for _, n in heard), "each tick is shorter than 60 ms: %s" % [n for _, n in heard])
+        apart = [b[0] - a[0] for a, b in zip(heard, heard[1:])]
+        check(apart and all(n > RATE * STEP * 0.6 for n in apart),
+              "silence streams between the ticks, as long as the pointer rested: %s ms" % [n * 1000 // RATE for n in apart])
+        before = len(samples(run.tap))
+        code, out = run.ctl("workspace", 2)
+        time.sleep(0.8)
+        pcm = samples(run.tap)
+        swept = sounds(pcm[before:])
+        check(code == 0 and len(swept) == 1 and swept[0][1] > RATE // 5, "another desktop sweeps once, longer than 200 ms: %s %s" % (swept, out.strip()))
+        time.sleep(QUIET)
+        size = len(samples(run.tap))
+        time.sleep(QUIET)
+        check(len(samples(run.tap)) == size, "the stream is closed and nothing is written while all is quiet (%.1f s)" % QUIET)
+        log = open(run.log.name).read()
+        check("cannot play" not in log and "went away" not in log, "the speaker had nothing to complain of")
+    finally:
+        run.finish()
+
+    print("sounds off in settings.json: the same run is silent")
+    run = Run("off", {"sounds": {"on": False}})
+    try:
+        icons = run.icons()[:4]
+        run.along_dock(icons)
+        run.ctl("workspace", 2)
+        time.sleep(0.8)
+        check(icons and not samples(run.tap), "no sound at all with «Звуки интерфейса» off")
+    finally:
+        run.finish()
+
+    print("the scroll: silent until a sound is chosen for it, then a click a notch")
+    run = Run("scroll-off", {})
+    try:
+        scroll(run, 3)
+        check(not samples(run.tap), "no sound under the wheel by default")
+    finally:
+        run.finish()
+    run = Run("scroll-on", {"sounds": {"assign": {"scroll": "scroll"}}})
+    try:
+        scroll(run, 3)
+        heard = sounds(samples(run.tap))
+        check(len(heard) == 3 and all(n < RATE * 60 // 1000 for _, n in heard), "one short click a notch: %s" % heard)
+    finally:
+        run.finish()
+
+    print("FAIL: %d" % len(failures) if failures else "PASS")
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()

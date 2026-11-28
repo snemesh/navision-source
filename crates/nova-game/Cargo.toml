@@ -1,0 +1,15 @@
+[package]
+name = "nova-game"
+description = "Игровой режим without the compositor: the game session's systemd unit, what a request does in each phase, going to it, and its sleep while NovaOS is on the screen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# No Wayland, Smithay or event loop here: the compositor puts these on
+# `NovaState` (nova-comp/src/session/game/).
+[dependencies]
+nova-paths.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

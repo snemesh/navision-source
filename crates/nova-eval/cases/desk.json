@@ -1,0 +1,141 @@
+[
+ {
+  "id": "night-mode-on",
+  "source": "PR #896 (агент без рук); пример задачи из треда «агенты быстрее в UI»",
+  "experience": "Человек просит включить ночной режим: это одна настройка, у NovaOS есть команда.",
+  "user": "включи ночной режим",
+  "setup": {
+   "ctl": [
+    [
+     "system",
+     "night",
+     "off"
+    ]
+   ]
+  },
+  "expect": [
+   {
+    "settings": {
+     "night": true
+    }
+   }
+  ]
+ },
+ {
+  "id": "dark-theme",
+  "source": "PR #896; how_to: тёмная тема",
+  "experience": "Человек просит тёмную тему: настройка вида по имени.",
+  "user": "поставь тёмную тему",
+  "setup": {
+   "ctl": [
+    [
+     "theme",
+     "light"
+    ]
+   ]
+  },
+  "expect": [
+   {
+    "settings": {
+     "theme": "dark"
+    }
+   }
+  ]
+ },
+ {
+  "id": "files-select-report",
+  "source": "PR #896 (ui_act); пример задачи из треда «агенты быстрее в UI»",
+  "experience": "В открытых Файлах человек просит выделить файл: элемент окна, а не настройка.",
+  "user": "в Файлах выдели отчёт.txt",
+  "setup": {
+   "files": {
+    "Documents/отчёт.txt": "Итоги квартала.\n",
+    "Documents/план.md": "# План\n",
+    "Documents/заметки.txt": "Купить хлеб.\n"
+   },
+   "ctl": [
+    [
+     "open",
+     "{{HOME}}/Documents"
+    ]
+   ],
+   "ready": [
+    {
+     "window": {
+      "app_id": "nova-files"
+     }
+    }
+   ]
+  },
+  "expect": [
+   {
+    "ui": {
+     "app_id": "nova-files",
+     "text": "отчёт.txt",
+     "state": "selected"
+    }
+   }
+  ]
+ },
+ {
+  "id": "close-files-window",
+  "source": "PR #896; окна командой, а не крестиком",
+  "experience": "Человек просит закрыть окно Файлов.",
+  "user": "закрой окно Файлов",
+  "setup": {
+   "files": {
+    "Documents/отчёт.txt": "Итоги квартала.\n",
+    "Documents/план.md": "# План\n",
+    "Documents/заметки.txt": "Купить хлеб.\n"
+   },
+   "ctl": [
+    [
+     "open",
+     "{{HOME}}/Documents"
+    ]
+   ],
+   "ready": [
+    {
+     "window": {
+      "app_id": "nova-files"
+     }
+    }
+   ]
+  },
+  "expect": [
+   {
+    "no_window": {
+     "app_id": "nova-files"
+    }
+   }
+  ]
+ },
+ {
+  "id": "browser-say-hello",
+  "source": "PR #896 (браузер через DevTools); пример задачи из треда «агенты быстрее в UI»",
+  "experience": "Человек просит открыть страницу и нажать на ней кнопку.",
+  "user": "открой сайт {{PAGE}} и нажми Поздороваться",
+  "setup": {
+   "page": "<!doctype html><meta charset=\"utf-8\"><title>Приветствие</title>\n<h1>Приветствие</h1><button id=\"hi\">Поздороваться</button><p id=\"out\"></p>\n<script>document.getElementById('hi').onclick=()=>{document.getElementById('out').textContent='Здравствуйте!';fetch('/said/hello',{method:'POST'});};</script>"
+  },
+  "expect": [
+   {
+    "page": "hello"
+   }
+  ]
+ },
+ {
+  "id": "browser-fill-form",
+  "source": "PR #896 (browser_fill)",
+  "experience": "Человек просит заполнить поле формы на странице и отправить её.",
+  "user": "открой {{PAGE}}, впиши в поле Имя «Аня» и отправь форму",
+  "setup": {
+   "page": "<!doctype html><meta charset=\"utf-8\"><title>Анкета</title><h1>Анкета</h1>\n<form id=\"f\"><label>Имя <input id=\"name\" name=\"name\"></label> <button type=\"submit\">Отправить</button></form><p id=\"out\"></p>\n<script>document.getElementById('f').onsubmit=e=>{e.preventDefault();const n=document.getElementById('name').value.trim();document.getElementById('out').textContent='Спасибо, '+n+'!';fetch('/said/'+(n==='Аня'?'sent':'wrong'),{method:'POST'});};</script>"
+  },
+  "expect": [
+   {
+    "page": "sent"
+   }
+  ]
+ }
+]

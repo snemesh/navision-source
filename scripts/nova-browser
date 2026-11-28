@@ -1,0 +1,106 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Launch Google Chrome as a native Wayland window of NovaOS.
+#
+# The window gets NovaOS's own frame: Chrome is told to use the "system title
+# bar", so it asks for server-side decorations and draws only its tab strip
+# under our title bar. Its colours follow the NovaOS theme (light, dark, or by
+# the clock) at the moment Chrome starts; a running Chrome keeps its colours
+# until it is closed.
+set -eu
+chrome=
+for c in google-chrome-stable google-chrome chromium chromium-browser; do
+    if command -v "$c" >/dev/null 2>&1; then chrome="$c"; break; fi
+done
+if [ -z "$chrome" ]; then
+    echo 'Install Google Chrome first: sudo apt install ./google-chrome-stable_current_amd64.deb' >&2
+    exit 1
+fi
+if [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    echo 'Run this command inside NovaOS (or use nova-session --spawn with this script).' >&2
+    exit 1
+fi
+# The bus learns the display; the runtime folder only when it is a copy's own
+# bus (NOVA_DBUS_RUNTIME). The session's bus has its own runtime folder, and it
+# hands what it is sent on to the user's systemd (--systemd-activation): a
+# passing XDG_RUNTIME_DIR, a test's temporary one, became every user service's,
+# and nova-agentd's next start listened there, away from the session (#2141).
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    if [ -n "${NOVA_DBUS_RUNTIME:-}" ]; then
+        WAYLAND_DISPLAY="${NOVA_DBUS_DISPLAY:-$WAYLAND_DISPLAY}" XDG_RUNTIME_DIR="$NOVA_DBUS_RUNTIME" \
+            dbus-update-activation-environment WAYLAND_DISPLAY XDG_RUNTIME_DIR
+    else
+        WAYLAND_DISPLAY="${NOVA_DBUS_DISPLAY:-$WAYLAND_DISPLAY}" dbus-update-activation-environment WAYLAND_DISPLAY
+    fi
+fi
+
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+case "$chrome" in
+    chromium*) profile="$config/chromium" ;;
+    *) profile="$config/google-chrome" ;;
+esac
+# The user's Chrome keeps its passwords and cookies' key in the user's login
+# keyring, as it always did.
+store=gnome-libsecret
+# «Стол агента» (NOVA_AGENT_DESK=1): a profile of its own. Chrome keeps one
+# running copy per profile; with the user's, the agent's window would open on
+# the user's desktop (and the agent would browse with the user's sign-ins).
+# Its secrets stay out of the user's keyring (#1532): a locked keyring put
+# «Отоприте связку ключей» over the agent's browser and held its page on
+# «Loading…» for a password only the user knows. With `basic` Chrome never asks
+# the Secret Service; it encrypts the profile with its fixed built-in key, so
+# what the agent itself signs in with there is as safe as the files of
+# ~/.config/google-chrome-agent, which only the user (and so the user's
+# agents) and root may open. The user's profile and keyring are not touched.
+if [ -n "${NOVA_AGENT_DESK:-}" ]; then
+    profile="$profile-agent"
+    store=basic
+    mkdir -p "$profile" && chmod 700 "$profile"
+    set -- --user-data-dir="$profile" "$@"
+fi
+
+# "Use system title bar and borders" lives in the profile's Preferences. Set it
+# while Chrome is closed (a running Chrome rewrites the file on exit); a first
+# start gets a fresh file with only this key, and Chrome fills in the rest.
+if [ ! -e "$profile/SingletonLock" ] && [ ! -L "$profile/SingletonLock" ] && command -v python3 >/dev/null 2>&1; then
+    python3 -I - "$profile/Default/Preferences" <<'EOF' || true
+import json, os, sys
+path = sys.argv[1]
+try:
+    with open(path) as f:
+        prefs = json.load(f)
+except FileNotFoundError:
+    prefs = {}
+browser = prefs.setdefault("browser", {})
+if browser.get("custom_chrome_frame") is not False:
+    browser["custom_chrome_frame"] = False
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".nova", "w") as f:
+        json.dump(prefs, f)
+    os.replace(path + ".nova", path)
+EOF
+fi
+
+# Same rule as the compositor: "system" is dark from 20:00 to 7:00.
+theme="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("theme","system"))' \
+    "${NOVA_TEST_SETTINGS:-$config/nova/settings.json}" 2>/dev/null || echo system)"
+if [ "$theme" = system ]; then
+    hour="$(date +%H)"; hour="${hour#0}"
+    if [ "${hour:-0}" -ge 20 ] || [ "${hour:-0}" -lt 7 ]; then theme=dark; else theme=light; fi
+fi
+if [ "$theme" = dark ]; then
+    set -- --force-dark-mode "$@"
+fi
+
+# Chrome names its windows to NovaOS (xx-session-management, still behind
+# this feature in Chrome 156): they open where they were, on the desktop they
+# were on — after a restart of NovaOS and at Chrome's next start alike
+# (docs/adr/0004-foreign-windows-survive-restart.md).
+# Started again after a restart of NovaOS (`--restore-last-session`): Chrome
+# opens the windows and tabs it had, and a new window besides is one too many.
+new=--new-window
+for arg in "$@"; do
+    if [ "$arg" = --restore-last-session ]; then new=; fi
+done
+exec "$chrome" --ozone-platform=wayland --password-store=$store --enable-features=WaylandSessionManagement $new "$@"

@@ -1,0 +1,291 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Make merged main the NovaOS the session runs (docs/ROOT.md, stage 3): fetch
+# origin/main, build that commit in promote's own tree, and install it as
+# root's release in /usr/lib/novaos (scripts/install-base). Root comes through
+# nova-sudo: NovaOS asks for the password in its own dialog, which shows the
+# whole command. Without the broker (scripts/install-root) it is plain sudo.
+#
+#   scripts/promote           fetch, build, install
+#   scripts/promote --check   say what it would do, change nothing
+#   scripts/promote --sudo    root through sudo even with the broker
+#
+# Once installed, scripts/apply-release brings the new release to the
+# running NovaOS as far as it can without a restart and says what still
+# waits; --check says it for the build promote's tree holds now.
+#
+# Exit 0: installed and applied. Exit 3: installed, but apply-release failed —
+# the release stands, what runs was not brought to it and apply.json may be
+# an older install's (scripts/auto-install then decides without it, #2063).
+# Exit 4: installed and applied, but packages the release needs
+# (scripts/install-packages) did not install. Any other failure: nothing new
+# installed. Exit 5: installed and applied, but root's services were not
+# brought to it (scripts/refresh-root-services), or one of them runs a program
+# too old to be asked to make way for the new one. Exit 6: installed (`current`
+# is the new release), but its programs are not the ones built — swapped on
+# the way, or the installer that ran, the release's before, does not copy a
+# program the new one lists; nothing was applied to what runs.
+#
+# The build tree: a detached git worktree of this checkout in
+# ~/.local/state/nova/promote, with its own target/. Nothing but promote
+# moves it, so what is built, what is checked and what install-base names
+# the release are one commit, read once. The checkout itself is not built:
+# anyone may move its main under a running build — Claude Desktop
+# fast-forwards local main with `git update-ref` when it makes a worktree,
+# and on 2026-10-31 that gave a release named after one commit with the
+# programs of the one before. The checkout may be dirty or elsewhere; only
+# origin/main counts. The first promote here builds from scratch.
+#
+# The installer that runs as root is the installed release's own when there
+# is one (root's file, not this checkout's), else the build tree's.
+#
+# What it cannot close: the programs are built in the build tree's target/,
+# which this user — and so a caged agent — can write. Between the build and
+# the copy one could be swapped. promote builds and installs back to back,
+# takes the programs' hashes right after the build and compares them with
+# those the release recorded; a build nobody else can touch is out of scope.
+set -eu
+
+# The repository whose origin/main is built: this checkout's, or the one
+# NOVA_PROMOTE_REPO names — scripts/auto-install runs main's own promote from
+# the runner's checkout against the user's ~/projects/NovaOS, whose worktree
+# $TREE is and whose target/ the builds reuse.
+ROOT="$(cd "${NOVA_PROMOTE_REPO:-$(dirname "$(readlink -f "$0")")/..}" && pwd)"
+BASE=/usr/lib/novaos
+BROKER=/usr/local/libexec/nova-rootd
+state="${XDG_STATE_HOME:-$HOME/.local/state}/nova"
+TREE="$state/promote"
+# Times main may move on during a build before promote gives up: each round
+# rebuilds only what the new commits changed.
+ROUNDS=3
+
+check=
+force_sudo=
+for arg; do
+    case "$arg" in
+        --check) check=1 ;;
+        --sudo) force_sudo=1 ;;
+        *) sed -n '10,12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+    esac
+done
+
+die() { printf 'promote: %s\n' "$*" >&2; exit 1; }
+
+cd "$ROOT"
+mkdir -p "$state"
+echo "Получаю origin/main в $ROOT…"
+git fetch -q origin main || die "git fetch не удался"
+main() { git rev-parse --verify -q 'refs/remotes/origin/main^{commit}' || die "нет origin/main"; }
+# The commit to install, read once: everything below is about this one.
+sha=$(main)
+case "$sha" in *[!0-9a-f]* | '') die "странный commit: $sha" ;; esac
+
+# The build tree at $1, nothing else in it but ignored files (target/).
+pin() {
+    if [ ! -e "$TREE/.git" ]; then
+        [ ! -e "$TREE" ] || die "$TREE есть, но это не git worktree: уберите его"
+        git worktree prune
+        git worktree add -q --detach "$TREE" "$1" || die "git worktree add $TREE не удался"
+    fi
+    [ "$(cd "$(tgit rev-parse --path-format=absolute --git-common-dir)" && pwd -P)" = "$(cd "$(git rev-parse --path-format=absolute --git-common-dir)" && pwd -P)" ] \
+        || die "$TREE — worktree другого репозитория, не $ROOT: уберите его (git worktree remove)"
+    tgit checkout -q --detach --force "$1" || die "не удалось перевести $TREE на $1"
+    tgit clean -q -f -d
+}
+tgit() { git -C "$TREE" "$@"; }
+# The build tree still at the pinned commit, with nothing changed.
+pinned() {
+    at=$(tgit rev-parse --verify HEAD)
+    [ "$at" = "$sha" ] || die "$TREE ушёл с $sha на $at во время сборки: его двигает только promote — кто-то ещё?"
+    dirty=$(tgit status --porcelain=v1 --untracked-files=normal)
+    [ -z "$dirty" ] || die "в $TREE изменились файлы во время сборки:
+$dirty"
+}
+
+if [ -x "$BASE/current/scripts/install-base" ]; then
+    installer="$BASE/current/scripts/install-base"
+else
+    installer="$TREE/scripts/install-base"
+fi
+# The broker's client: the installed one, else the one about to be built.
+nova_sudo=
+for s in "$BASE/current/target/release/nova-sudo" "$TREE/target/release/nova-sudo"; do
+    if [ -x "$s" ]; then nova_sudo=$s; break; fi
+done
+if [ -z "$force_sudo" ] && [ -x "$BROKER" ]; then
+    as_root=${nova_sudo:-$TREE/target/release/nova-sudo}
+else
+    as_root=sudo
+fi
+
+echo "Версия:      $(git log -1 --format='%h %s' "$sha")"
+echo "Где:         $TREE (отдельный worktree на этом commit)"
+echo "Сборка:      cargo build --release --workspace --locked"
+echo "Установка:   $as_root $installer $TREE"
+echo "Куда:        $BASE/releases/$sha, ссылка $BASE/current"
+# What runs now: the new release is compared with it (scripts/apply-release).
+before=-
+if [ -d "$BASE/current" ]; then before=$(readlink -f "$BASE/current"); fi
+# The release's own apply-release when there is one, else the build tree's
+# (this checkout's before the first build).
+applier() {
+    if [ -x "$BASE/current/scripts/apply-release" ]; then
+        echo "$BASE/current/scripts/apply-release"
+    elif [ -x "$TREE/scripts/apply-release" ]; then
+        echo "$TREE/scripts/apply-release"
+    else
+        echo "$ROOT/scripts/apply-release"
+    fi
+}
+if [ -n "$check" ]; then
+    # By what the build tree's target/release holds now: it may be older than origin/main.
+    [ -x "$TREE/scripts/install-base" ] || { echo "Сборки promote ещё нет: первая соберёт всё с нуля."; exit 0; }
+    sums=$(mktemp)
+    if "$TREE/scripts/install-base" --bins "$TREE" | while IFS= read -r b; do
+        (cd "$TREE" && sha256sum "target/release/$b") || exit 1
+    done >"$sums" 2>/dev/null; then
+        echo "По сборке, что сейчас в $TREE/target/release ($(tgit log -1 --format='%h %s')):"
+        "$(applier)" --check "$before" "$sums" 8>&- || true
+    fi
+    rm -f "$sums"
+    exit 0
+fi
+
+# One promote at a time: they share the build tree. What promote starts gets
+# the lock's descriptor closed (8>&-): a server a build leaves running
+# (sccache) must not hold it after promote is gone.
+exec 8>"$state/promote.lock"
+flock -n 8 || die "уже идёт другой promote ($state/promote.lock)"
+
+# Build the pinned commit; if main moved on meanwhile, build the new one —
+# install-base installs only HEAD = origin/main.
+round=1
+while :; do
+    pin "$sha"
+    # install-base takes the programs from the tree's own target/.
+    (cd "$TREE" && CARGO_TARGET_DIR="$TREE/target" cargo build --release --workspace --locked 8>&-)
+    # NovaOS's foot (vendor/foot): target/release/nova-foot.
+    CARGO_TARGET_DIR="$TREE/target" "$TREE/scripts/build-foot" >/dev/null 8>&-
+    # NovaOS's bubblewrap (vendor/bubblewrap) where the system's is too old.
+    CARGO_TARGET_DIR="$TREE/target" "$TREE/scripts/build-bwrap" >/dev/null 8>&-
+    # A build script must not have changed what was checked out.
+    pinned
+    now=$(main)
+    [ "$now" != "$sha" ] || break
+    [ "$round" -lt "$ROUNDS" ] || die "origin/main уходит вперёд быстрее сборки ($ROUNDS раза): запустите promote ещё раз"
+    echo "origin/main ушёл вперёд за время сборки: $(git log -1 --format='%h %s' "$now") — собираю его"
+    sha=$now
+    round=$((round + 1))
+done
+
+# The programs' hashes right after the build.
+built="$state/promote-$sha.sha256"
+"$TREE/scripts/install-base" --bins "$TREE" | while IFS= read -r b; do
+    (cd "$TREE" && sha256sum "target/release/$b")
+done >"$built"
+
+"$as_root" "$installer" "$TREE" 8>&-
+
+# What the release recorded must be what was built.
+recorded="$BASE/releases/$sha/SHA256SUMS"
+[ -f "$recorded" ] || die "нет $recorded: установка не удалась (origin/main ушёл вперёд прямо перед ней? запустите promote ещё раз)"
+changed=$(grep -vxF -f "$recorded" "$built" || true)
+if [ -n "$changed" ]; then
+    # A program the release has no line for was not swapped: the installer that
+    # ran is the release's before, and its list of programs is older than the
+    # one --bins of the new tree gave. The next promote installs with the new one.
+    swapped=$(printf '%s\n' "$changed" | while read -r _ f; do
+        if awk -v f="$f" '$2 == f { found = 1 } END { exit !found }' "$recorded"; then echo "$f"; fi
+    done)
+    if [ -n "$swapped" ]; then
+        echo "ВНИМАНИЕ: установлено не то, что собрано (подменили между сборкой и копией?):" >&2
+        printf '%s\n' "$changed" >&2
+        echo "Откат: $as_root $BASE/current/scripts/install-base --rollback" >&2
+    else
+        echo "ВНИМАНИЕ: $sha установлен без программ, которых не знает установщик прежней версии ($installer):" >&2
+        printf '%s\n' "$changed" >&2
+        echo "Запустите promote ещё раз: установит уже установщик новой версии. Откат: $as_root $BASE/current/scripts/install-base --rollback" >&2
+    fi
+    # Not 1: `current` is the new release already, and whoever runs promote
+    # (scripts/auto-install) reads any other code as «nothing new installed».
+    exit 6
+fi
+rm -f "$built"
+echo "Готово: $sha установлен, хэши программ совпадают с собранными."
+# The old installer did the privileged copy, with its old list of commands.
+# Reconcile through the root-owned new release, after its hashes passed (#2757).
+command_installer="$BASE/current/scripts/install-base"
+if [ -x "$command_installer" ]; then
+    command_status=0
+    "$command_installer" --check-commands 8>&- >/dev/null 2>&1 || command_status=$?
+    case "$command_status" in
+        0 | 2) ;; # Already correct, or an older release without this operation (usage = 2).
+        1) "$as_root" "$command_installer" --sync-commands 8>&- && "$command_installer" --check-commands 8>&- || {
+               echo "promote: $sha установлен, но ссылки на его команды не обновились" >&2; exit 6;
+           } ;;
+        *) echo "promote: $sha установлен, но проверить ссылки на команды не удалось (код $command_status)" >&2; exit 6 ;;
+    esac
+fi
+# Packages the new release needs that this machine lacks: a package added to
+# scripts/session-packages reaches a machine installed before only this way
+# (#1414). The installer is the new release's own, root's file; it says
+# nothing and asks for nothing when all is there.
+packages=0
+lacks=$("$BASE/current/scripts/install-packages" --check 8>&- 2>/dev/null) || true
+if [ -n "$lacks" ]; then
+    echo "Новой версии не хватает пакетов:" $lacks
+    "$as_root" "$BASE/current/scripts/install-packages" 8>&- || packages=$?
+fi
+# Root's services (nova-rootd, nova-wifid, nova-phone-authd) run from their
+# copies in /usr/local/libexec, not from the release: without this they kept
+# the program of the day they were first installed (#2450). The new release's
+# own refresher, root's file, copies those already installed and leaves a
+# running one to finish on its old program (scripts/refresh-root-services).
+# Before apply-release, so its summary says only what is still behind.
+roots=0
+refresher="$BASE/current/scripts/refresh-root-services"
+behind=
+if [ -x "$refresher" ]; then
+    behind=$("$refresher" --check 8>&- 2>/dev/null | awk '{ print $1 }') || true
+fi
+# What it says of the ones that still run their old program
+# (`nova-separate: PROGRAM STATE`), for apply-release's summary and apply.json.
+running="$state/root-services"
+: >"$running"
+if [ -n "$behind" ]; then
+    echo "Службы root отстают от новой версии:" $behind
+    "$as_root" "$refresher" 8>&- >"$running.out" || roots=$?
+    grep -v '^nova-separate: ' "$running.out" || true
+    sed -n 's/^nova-separate: //p' "$running.out" >"$running"
+    rm -f "$running.out"
+fi
+# Bring it to what runs with the least disruption, and say what still waits
+# (and write it to $state/apply.json). The install stands either way.
+applied=0
+NOVA_APPLY_ROOT_SERVICES="$running" "$(applier)" "$before" "$BASE/current" 8>&- || applied=$?
+if [ ! -e "$HOME/.local/bin/novaos-dev" ]; then
+    echo "Один раз: scripts/install-novaos — чтобы вход на tty1 и команда novaos запускали установленную версию."
+fi
+# Not swallowed: whoever runs promote (scripts/auto-install) must not decide
+# by an apply.json this run did not write.
+if [ "$applied" -ne 0 ]; then
+    echo "promote: $sha установлен, но apply-release не прошёл (код $applied): к работающему NovaOS новая версия не применена, она начнёт работать после «Перезапустить NovaOS»" >&2
+    exit 3
+fi
+if [ "$roots" -ne 0 ]; then
+    echo "promote: $sha установлен и применён, но службы root не обновились (код $roots): $(echo $behind)" >&2
+    [ "$packages" -eq 0 ] || echo "promote: и недостающие пакеты не поставились (код $packages): $(echo $lacks)" >&2
+    exit 5
+fi
+# Refreshed, but one runs a program too old to be asked to make way: its
+# merged fixes do not work until someone stops it, so this is not swallowed.
+stuck=$(awk '$2 == "old" { print $1 }' "$running")
+if [ -n "$stuck" ]; then
+    echo "promote: $sha установлен и применён, но служба root работает на прежней программе и сама не сменится: $(echo $stuck) — что делать, сказано в итоге выше" >&2
+    exit 5
+fi
+if [ "$packages" -ne 0 ]; then
+    echo "promote: $sha установлен и применён, но недостающие пакеты не поставились (код $packages): $(echo $lacks)" >&2
+    exit 4
+fi

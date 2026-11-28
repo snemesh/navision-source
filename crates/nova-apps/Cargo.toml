@@ -1,0 +1,11 @@
+[package]
+name = "nova-apps"
+description = "Which app a window is: terminal, browser, Claude, NovaOS's own apps, the dock entry it belongs to"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

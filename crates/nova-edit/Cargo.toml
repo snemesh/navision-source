@@ -1,0 +1,12 @@
+[package]
+name = "nova-edit"
+description = "Editable text for NovaOS apps: a caret and a selection, motions by letters, words and lines, undo, and the keys of macOS and Linux text fields"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+unicode-segmentation.workspace = true
+
+[lints]
+workspace = true

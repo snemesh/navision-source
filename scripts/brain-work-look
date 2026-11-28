@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Frames of the agent's work folded out of the Помощник's conversation
+(`docs/system-brain/window.md`, «Ход работы свёрнут») on a headless NovaOS
+with `fake_agentd --dispatcher --rounds`: the Диспетчер's chat (session 6)
+whose steps, rounds and updates it kept silent on are one line «Ход работы
+· …» per run between its replies; the last run opened by a click; the same
+chat with «Ход работы: Целиком» in the settings file, as it was before; and
+Настройки Помощника → Внешний вид with the choice. Each in the light and
+the dark theme; the lines' names, as a screen reader gets them, are
+printed. Exit 1 when a step fails.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp -p nova-settings-app --bins --example fake_agentd
+    scripts/brain-work-look [--themes light,dark] OUT_DIR
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1), dbus-run-session and gdbus.
+"""
+
+import os
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import RELEASE, Checks, Desk, own_session_bus, wait_for  # noqa: E402
+
+DESK = (1700, 1000)
+WINDOW = (30, 40, 1640, 940)
+SESSION = "6"
+LINE = "Ход работы"
+
+
+def scene(theme, whole, out, checks):
+    from brain_desk import Brain
+    look = {"work": "whole"} if whole else {}
+    settings = {"theme": theme, "dust": False, "assistant_look": look}
+    tag = "%s%s" % (theme[0], "w" if whole else "f")
+    with Desk("bw%d%s" % (os.getpid(), tag), out, size=DESK, settings=settings, env={"NOVA_LANG": "ru"}) as d:
+        b = Brain(d, dispatcher=True, extra=["--rounds"])
+        if not b.open(["--session", SESSION]):
+            checks.check(False, "the window opens on the dispatcher (%s)" % tag)
+            return
+        b.place(*WINDOW)
+        win = b.window()["id"]
+
+        def shot(name):
+            d.ctl("pointer", 1650, 980)
+            d.settle()
+            d.shot("%s-%s" % (name, theme), "--window", win, "--frame")
+
+        def named(name):
+            return [n for n in b.nodes() if n.name.startswith(name) and "button" in n.role]
+
+        # The transcript's words are not in the tree; its lines that open are buttons, named by what they say:
+        # «Ход работы · 2 шага», and a run of steps «Выполнено 2 шага с задачами».
+        steps = "Выполнено"
+        if whole:
+            wait_for(lambda: named(steps), 10)
+            checks.check(not named(LINE) and named(steps), "«Целиком»: the steps as before, no line folds them (%s)" % theme)
+            shot("w3-whole")
+            return
+        wait_for(lambda: named(LINE), 10)
+        folded = named(LINE)
+        print("  work lines:", folded)
+        checks.check(len(folded) == 3 and not named(steps), "three runs of the work, a line each, no steps (%s): %d" % (theme, len(folded)))
+        shot("w1-folded")
+        if not folded:
+            return
+        d.click(*folded[-1].centre)
+        wait_for(lambda: named(steps), 5)
+        checks.check(len(named(steps)) == 1 and len(named(LINE)) == 3, "a click opens the last run to its steps and updates (%s)" % theme)
+        shot("w2-open")
+
+
+def settings_page(theme, out, checks):
+    with Desk("bws%d%s" % (os.getpid(), theme[0]), out, size=DESK, settings={"theme": theme, "dust": False}, env={"NOVA_LANG": "ru"}) as d:
+        d.client([os.path.join(RELEASE, "nova-settings"), "--assistant", "assistant_look"], "settings", env=d.env)
+        w = d.wait_window(lambda w: w.get("app_id") == "nova-assistant-settings")
+        checks.check(w is not None, "Настройки open on «Внешний вид» (%s)" % theme)
+        if w:
+            # Tall enough for «Ход работы» under the font's group.
+            d.ctl("move", w["id"], 40, 20, 1100, 960)
+            wait_for(lambda: ((d.window(lambda x: x.get("id") == w["id"]) or {}).get("surface") or {}).get("h", 0) > 800, 5)
+            d.settle()
+            d.shot("w4-settings-%s" % theme, "--window", w["id"], "--frame")
+
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = os.path.abspath(args[0]) if args else tempfile.mkdtemp(prefix="brain-work-look-")
+    own_session_bus()
+    checks = Checks()
+    for t in themes:
+        scene(t, False, out, checks)
+        scene(t, True, out, checks)
+        settings_page(t, out, checks)
+    print(out)
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

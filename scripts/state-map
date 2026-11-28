@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Map of the compositor state: which modules of nova-comp reach which parts
+of `NovaState`, and which subsystems' fields are touched from outside their
+own module.
+
+    scripts/state-map              # parts of NovaState → modules using them
+    scripts/state-map --leaks      # subsystem fields reached from outside
+    scripts/state-map --leaks tray # only one subsystem
+
+A grep, not a compiler: `.field` followed by `(` is a method and is skipped,
+so a method and a field of the same name are told apart, but a local of
+another type with the same field name counts too. Good enough to see the
+shape and to watch a subsystem's leaks go to zero (docs/shell/state.md, «Состояние
+компоновщика»).
+"""
+import os
+import re
+import sys
+from collections import defaultdict
+
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates", "nova-comp", "src")
+
+
+def rust_files():
+    for root, _, files in os.walk(SRC):
+        for f in files:
+            if f.endswith(".rs"):
+                path = os.path.join(root, f)
+                yield os.path.relpath(path, SRC), strip_tests(open(path, encoding="utf-8").read())
+
+
+def strip_tests(text):
+    # Unit tests may poke at fields; the map is about the product code.
+    cut = re.search(r"^#\[cfg\(test\)\]\s*\nmod tests", text, re.M)
+    return text[: cut.start()] if cut else text
+
+
+def struct_fields(text, name):
+    m = re.search(r"pub struct " + name + r"\b[^{;]*\{", text)
+    if not m:
+        return []
+    depth, i = 1, m.end()
+    while depth and i < len(text):
+        depth += {"{": 1, "}": -1}.get(text[i], 0)
+        i += 1
+    body = text[m.end() : i - 1]
+    return re.findall(r"^\s*pub(?:\([^)]*\))?\s+(\w+)\s*:", body, re.M)
+
+
+def namespaces():
+    """Folders that only group modules (`agent/`, `session/`…): their
+    `mod.rs` holds a doc comment and `mod` lines, nothing else."""
+    out = set()
+    for name in os.listdir(SRC):
+        mod = os.path.join(SRC, name, "mod.rs")
+        if os.path.isfile(mod):
+            lines = [l.strip() for l in open(mod, encoding="utf-8")]
+            if all(not l or l.startswith("//") or re.match(r"(pub(\([^)]*\))? )?mod \w+;$", l) for l in lines):
+                out.add(name)
+    return out
+
+
+NAMESPACES = namespaces()
+
+
+def module_of(path):
+    """The module a file belongs to: the folder under `src`, or the one
+    under a namespace folder (`agent/desk`)."""
+    parts = path[:-3].split(os.sep)
+    if parts[-1] == "mod":
+        parts = parts[:-1]
+    if parts[0] in NAMESPACES and len(parts) > 1:
+        return "/".join(parts[:2])
+    return parts[0]
+
+
+def field_types(text):
+    """NovaState's fields and the last segment of each one's type."""
+    m = re.search(r"pub struct NovaState\b[^{]*\{", text)
+    depth, i = 1, m.end()
+    while depth:
+        depth += {"{": 1, "}": -1}.get(text[i], 0)
+        i += 1
+    out = {}
+    for name, ty in re.findall(r"^\s*pub\s+(\w+)\s*:\s*([^,\n]+),", text[m.end() : i - 1], re.M):
+        ty = re.sub(r"^Option<(.*)>$", r"\1", ty.strip())
+        out[name] = re.sub(r"<.*", "", ty).split("::")[-1]
+    return out
+
+
+def main():
+    files = dict(rust_files())
+    state = files[os.path.join("state.rs")]
+    fields = struct_fields(state, "NovaState")
+    leaks = "--leaks" in sys.argv
+    only = [a for a in sys.argv[1:] if not a.startswith("--")]
+
+    if not leaks:
+        users = defaultdict(set)
+        for path, text in files.items():
+            for f in fields:
+                if re.search(r"\.\b" + f + r"\b(?!\s*[(!:])", text):
+                    users[f].add(module_of(path))
+        for f in sorted(fields, key=lambda f: -len(users[f])):
+            print(f"{f:16} {len(users[f]):3}  {' '.join(sorted(users[f]))}")
+        return
+
+    for field, ty in field_types(state).items():
+        if only and field not in only:
+            continue
+        defs = [(p, t) for p, t in files.items() if re.search(r"pub struct " + ty + r"\b", t)]
+        if not defs:
+            continue
+        owner = module_of(defs[0][0])
+        inner = struct_fields(defs[0][1], ty)
+        if not inner and not only:
+            continue
+        out = defaultdict(set)
+        for path, text in files.items():
+            if module_of(path) == owner:
+                continue
+            for f in inner:
+                if re.search(r"\." + field + r"\." + f + r"\b(?!\s*[(!])", text):
+                    out[f].add(module_of(path))
+        total = sum(len(v) for v in out.values())
+        print(f"{field} ({ty}): {len(inner)} pub fields, {len(out)} reached from outside ({total} module uses)")
+        for f, mods in sorted(out.items(), key=lambda kv: -len(kv[1])):
+            print(f"    {f:24} {' '.join(sorted(mods))}")
+
+
+if __name__ == "__main__":
+    main()

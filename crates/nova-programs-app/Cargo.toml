@@ -1,0 +1,28 @@
+[package]
+name = "nova-programs-app"
+description = "NovaOS's «Программы» window (nova-programs): its own Wayland client listing the installed programs the compositor reads"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nova-programs"
+path = "src/main.rs"
+
+[dependencies]
+nova-log.workspace = true
+nova-panic.workspace = true
+nova-anim.workspace = true
+nova-app = { path = "../nova-app" }
+nova-ipc.workspace = true
+nova-paint.workspace = true
+nova-render.workspace = true
+nova-shell-ui.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# The prints of its windows (`nova_app::prints`), for its tests only.
+nova-app = { path = "../nova-app", features = ["prints"] }
+
+[lints]
+workspace = true

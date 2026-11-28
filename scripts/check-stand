@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check «Стенд» — a build under test nested in a window — against a headless NovaOS.
+
+The outer NovaOS runs headless; `nova-mcp` is driven over its stdio as a
+Claude session drives it. `desk_open` with `build` (this checkout's
+target/release) must start that build's `nova-comp --stand NAME` as a window
+of the outer desktop, titled «Стенд · NAME», named after the checkout, and
+point the tools at it: a program started there opens inside it and not on
+the outer desktop; a second `desk_open` closes the first stand and starts a
+fresh one (one window, a new id); a test session on the stand clicks,
+notes and finishes with report.md and pictures of the stand's own screen at
+the size asked; `desk_close` ends the
+stand and desktop tools return to automatic testing; the user's settings
+file is never written. The stand and its apps read and write copies of the
+user's settings and state (#1181): a theme switched on it reaches the file
+its windows read (#1635); its terminal sessions end with it (#1341); its
+`windows` says whose desktop it is and names the user's windows (#1335).
+
+    cargo build --release -p nova-comp -p nova-mcp -p nova-ctl -p nova-keeper --bins
+    scripts/check-stand [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL and NOVA_MCP name them; the stand runs the build next to NOVA_COMP.
+Needs a GPU render node and foot. Runs in a private, short XDG_RUNTIME_DIR:
+the desktop on the monitor is never touched.
+"""
+
+import json
+import os
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import headless_wait  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+MCP = os.environ.get("NOVA_MCP") or os.path.join(TARGET, "release", "nova-mcp")
+BUILD = os.path.dirname(os.path.abspath(COMP))
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-stand-")
+os.makedirs(OUT, exist_ok=True)
+SETTINGS = '{"theme": "light"}'
+
+failures = []
+duration = "1341.%d" % os.getpid()
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+if not shutil.which("foot"):
+    raise SystemExit("needs foot")
+
+# Short: Wayland socket paths are limited to 108 bytes.
+runtime = tempfile.mkdtemp(prefix="nova-st-", dir="/tmp")
+os.chmod(runtime, 0o700)
+sock = "wayland-standcheck"
+conf = tempfile.mkdtemp(prefix="check-stand-conf-")
+settings = os.path.join(conf, "config", "nova", "settings.json")
+os.makedirs(os.path.dirname(settings))
+os.makedirs(os.path.join(conf, "state", "nova"))
+with open(settings, "w") as f:
+    f.write(SETTINGS)
+SIDEBAR = '{"order": ["a"]}'
+sidebar = os.path.join(conf, "state", "nova", "brain-sidebar.json")
+with open(sidebar, "w") as f:
+    f.write(SIDEBAR)
+env = dict(os.environ)
+for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY", "NOVA_KEEP_DIR", "NOVA_AGENT_DESK", "NOVA_TEST_SETTINGS", "NOVA_TEST_BUILD", "NOVA_DBUS_RUNTIME", "NOVA_DBUS_DISPLAY"):
+    env.pop(name, None)
+env.update(XDG_RUNTIME_DIR=runtime, NOVA_WAYLAND_SOCKET=sock, XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+log = open(os.path.join(OUT, "nova-comp.log"), "w")
+comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "1920x1080"], env=env, stdout=log, stderr=subprocess.STDOUT)
+outer = dict(env, WAYLAND_DISPLAY=sock)
+outer.pop("NOVA_WAYLAND_SOCKET")
+
+
+def ctl(*args, desk=None):
+    e = dict(outer, NOVA_COMP_SOCKET=desk) if desk else outer
+    return subprocess.run([CTL, *args], env=e, capture_output=True, text=True, timeout=60)
+
+
+def windows(desk=None):
+    r = ctl("windows", "--json", desk=desk)
+    return json.loads(r.stdout) if r.returncode == 0 else []
+
+
+until = time.time() + 10
+while ctl("version").returncode != 0:
+    if time.time() > until or comp.poll() is not None:
+        raise SystemExit("nova-comp did not start, see %s" % log.name)
+    time.sleep(0.1)
+
+mcp = subprocess.Popen([MCP], env=outer, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(os.path.join(OUT, "nova-mcp.err"), "w"), text=True)
+seq = [0]
+
+
+def rpc(method, params=None, notify=False):
+    msg = {"jsonrpc": "2.0", "method": method}
+    if params is not None:
+        msg["params"] = params
+    if not notify:
+        seq[0] += 1
+        msg["id"] = seq[0]
+    mcp.stdin.write(json.dumps(msg) + "\n")
+    mcp.stdin.flush()
+    while not notify:
+        line = mcp.stdout.readline()
+        if not line:
+            raise SystemExit("nova-mcp ended, see %s" % os.path.join(OUT, "nova-mcp.err"))
+        reply = json.loads(line)
+        if reply.get("id") == seq[0]:
+            return reply
+
+
+def call(name, args=None):
+    res = rpc("tools/call", {"name": name, "arguments": args or {}}).get("result", {})
+    text = "\n".join(c.get("text", "") for c in res.get("content", []) if c.get("type") == "text")
+    with open(os.path.join(OUT, "calls.txt"), "a") as f:
+        f.write("--- %s %s\n%s\n" % (name, json.dumps(args or {}), text))
+    return text
+
+
+def png_size(path):
+    with open(path, "rb") as f:
+        head = f.read(24)
+    return struct.unpack(">II", head[16:24]) if head[:8] == b"\x89PNG\r\n\x1a\n" else None
+
+
+def stand_windows():
+    return [w for w in windows() if w["app_id"].startswith("nova-stand-")]
+
+
+def environ(pid):
+    try:
+        with open("/proc/%d/environ" % pid, "rb") as f:
+            return dict(v.decode(errors="replace").split("=", 1) for v in f.read().split(b"\0") if b"=" in v)
+    except OSError:
+        return {}
+
+
+def session_pids():
+    """Only this check's sleep process, even when other stands run in parallel."""
+    out = []
+    for p in os.listdir("/proc"):
+        try:
+            with open("/proc/%s/cmdline" % p, "rb") as f:
+                argv = f.read().split(b"\0")
+                if argv[:2] == [b"sleep", duration.encode()]:
+                    out.append(int(p))
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def wait_for(what, cond):
+    """`cond()` once it is true, waited for as an event (headless_wait);
+    its last value when it never comes."""
+    try:
+        return headless_wait.until(cond, what, waiting_on=[comp])
+    except headless_wait.Stuck as e:
+        print("  (%s)" % e)
+        return cond()
+
+
+try:
+    rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check-stand", "version": "1"}})
+    rpc("notifications/initialized", notify=True)
+
+    said = call("desk_open", {"build": BUILD, "width": 1200, "height": 800})
+    m = re.search(r"The stand «([a-z0-9-]+)» is open", said)
+    check(m is not None, "desk_open with build opens a stand: " + said.splitlines()[0][:120])
+    name = m.group(1) if m else "?"
+    expected = re.sub(r"-+", "-", re.sub(r"[^a-z0-9]", "-", os.path.basename(ROOT).lower())).strip("-")[:32].rstrip("-")
+    check(name == expected, "named after the checkout (%s)" % expected)
+    first = stand_windows()
+    check(len(first) == 1 and first[0]["title"] == "Стенд · %s" % name and first[0]["app_id"] == "nova-stand-" + name, "one window on the outer desktop, «Стенд · %s»" % name)
+    check(len(first) == 1 and first[0]["workspace"] == 5, "the stand opens on the configured testing desktop")
+    shown = json.loads(ctl("workspaces", "--json").stdout or "[]")
+    check(any(w["active"] and w["workspace"] == 1 for w in shown), "opening a stand does not switch the user's desktop")
+    socket = os.path.join(runtime, "nova", "agent-%s-stand-%s" % (sock, name), "comp.sock")
+    check(os.path.exists(socket), "its agents' socket in an agent folder of its own")
+
+    call("run", {"command": "foot"})
+    seen = []
+    until = time.time() + 10
+    while not any(w["app_id"] == "foot" for w in seen) and time.time() < until:
+        time.sleep(0.2)
+        seen = windows(desk=socket)
+    check(any(w["app_id"] == "foot" for w in seen), "a program started through the tools opens inside the stand")
+    check(not any(w["app_id"] == "foot" for w in windows()), "and not on the outer desktop")
+    listed = call("windows")
+    check("foot" in listed, "the tools see the stand's windows")
+    # #1335: an empty-looking testing desktop must not pass for the user's.
+    ctl("spawn", "foot")
+    user_foot = wait_for("the user's foot", lambda: [w for w in windows() if w["app_id"] == "foot"])
+    listed = call("windows")
+    check(bool(user_foot) and "a desktop of its own, not the user's" in listed and "The user's own desktop has 1 window(s): foot" in listed,
+          "windows on the stand says whose desktop it is and names the user's windows")
+    for w in user_foot:
+        ctl("close", str(w["id"]))
+    # #1181, #1635: the stand's apps keep state and read settings in copies of their own.
+    feet = [w for w in windows(desk=socket) if w["app_id"] == "foot" and w.get("pid")]
+    env_app = environ(feet[0]["pid"]) if feet else {}
+    state_home = env_app.get("XDG_STATE_HOME", "")
+    copy = env_app.get("NOVA_TEST_SETTINGS", "")
+    check(state_home.startswith(runtime) and os.path.isfile(os.path.join(state_home, "nova", "brain-sidebar.json")),
+          "the stand's apps keep their state in a copy of the user's (XDG_STATE_HOME=%s)" % state_home)
+    check(copy.startswith(runtime) and os.path.isfile(copy), "and read a copy of the user's settings (%s)" % copy)
+    call("set_look", {"theme": "dark"})
+    dark = wait_for("the dark theme in the copy", lambda: os.path.isfile(copy) and json.load(open(copy)).get("theme") == "dark")
+    check(bool(dark), "a theme switched on the stand reaches the settings its windows read")
+    # #1341: a terminal session of the stand's.
+    terminal = os.path.join(ROOT, "scripts", "nova-term")
+    call("run", {"command": shlex.join(["env", "NOVA_KEEPER=" + os.path.join(BUILD, "nova-keeper"), terminal, "sleep", duration])})
+    sessions = wait_for("the stand's terminal session", session_pids)
+    check(bool(sessions), "a terminal session runs in the stand")
+
+    said = call("desk_open", {"build": BUILD, "width": 1200, "height": 800})
+    again = stand_windows()
+    check("is open" in said and len(again) == 1 and first and again[0]["id"] != first[0]["id"], "a second desk_open starts a fresh stand in place of the first")
+    check(not any(w["app_id"] == "foot" for w in windows(desk=socket)), "the fresh stand starts empty")
+
+    folder = tempfile.mkdtemp(prefix="tests-", dir=OUT)
+    call("test_start", {"goal": "Открыть терминал на стенде", "app": "NovaOS (стенд)", "folder": folder, "video": False})
+    call("test_step", {"name": "Терминал"})
+    call("run", {"command": "foot"})
+    time.sleep(1.5)
+    call("click", {"x": 600, "y": 400})
+    call("test_note", {"kind": "info", "text": "Терминал открылся на стенде."})
+    said = call("test_finish", {"summary": "Проверка стенда.", "verdict": "Работает"})
+    reports = [os.path.join(d, f) for d, _, fs in os.walk(folder) for f in fs if f == "report.md"]
+    pictures = [f for d, _, fs in os.walk(folder) for f in fs if f.endswith(".png")]
+    check(len(reports) == 1 and len(pictures) >= 2, "the test session writes report.md with pictures (%d)" % len(pictures))
+    before = os.path.join(os.path.dirname(reports[0]), "before.png") if reports else ""
+    check(os.path.exists(before) and png_size(before) == (1200, 800), "its pictures are the stand's own screen, at the size asked (%s)" % (png_size(before) if os.path.exists(before) else None,))
+
+    said = call("desk_close")
+    check(("«%s» is closed" % name) in said, "desk_close closes the stand")
+    check(not stand_windows(), "its window is gone from the outer desktop")
+    check("automatically" in call("desk_status"), "closing resets automatic testing, never an implicit user target")
+    check(wait_for("the end of its terminal session", lambda: not session_pids()), "the stand's terminal sessions end with it")
+    nova_dir = os.path.join(runtime, "nova")
+    left = [d for d in os.listdir(nova_dir) if d.startswith("keep-stand-") or d.startswith("desk-stand-")]
+    check(not left, "nothing of the stand is left in the runtime folder (%s)" % left)
+    call("desk_use", {"target": "user", "why": "this check tests its own headless desktop"})
+    check("NOVA-HEADLESS" in call("outputs"), "only an explicit user choice returns to the outer desktop")
+    with open(settings) as f:
+        check(f.read() == SETTINGS, "the user's settings.json is untouched")
+    with open(sidebar) as f:
+        check(f.read() == SIDEBAR, "the user's state is untouched")
+finally:
+    for pid in session_pids():
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+    mcp.terminate()
+    for w in stand_windows():
+        ctl("close", str(w["id"]))
+    comp.terminate()
+    try:
+        comp.wait(10)
+    except subprocess.TimeoutExpired:
+        comp.kill()
+    shutil.rmtree(runtime, ignore_errors=True)
+    shutil.rmtree(conf, ignore_errors=True)
+
+print("calls and logs in", OUT)
+if failures:
+    print("FAILED: %d" % len(failures))
+    sys.exit(1)
+print("all ok")

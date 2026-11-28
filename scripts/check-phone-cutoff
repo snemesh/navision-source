@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# The composed P5 cutoff on real processes (docs/phone/b2-owner-adapter.md, «P5: cutoff on real sockets»): builds the
+# real nova-phoned relay and runs the owner's composed test against it — TCP client → relay → door → Sockets/Writer
+# under the gate → revoke. 127.0.0.1 only; no user state, services or desktop.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cargo build -q -p nova-phoned
+target="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+NOVA_PHONED="$target/debug/nova-phoned" cargo test -q -p nova-agentd --bin nova-agentd phone::owner::composed -- --ignored --nocapture

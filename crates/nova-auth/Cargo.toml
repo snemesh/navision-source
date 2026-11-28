@@ -1,0 +1,16 @@
+[package]
+name = "nova-auth"
+description = "Checks a user's password for NovaOS's lock and login screens: PAM in a process of its own, or greetd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = "0.2"
+nova-panic.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[lints]
+workspace = true

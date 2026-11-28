@@ -1,0 +1,31 @@
+[package]
+name = "nova-render-wgpu"
+description = "NovaOS's prims drawn through wgpu (Metal, Vulkan, DX12): Remote Navision's client renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-paint.workspace = true
+nova-theme.workspace = true
+nova-anim.workspace = true
+nova-core.workspace = true
+nova-raster.workspace = true
+tracing.workspace = true
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "metal", "vulkan", "dx12", "gles"] }
+pollster = "1"
+bytemuck = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+png = "0.18"
+
+# The golden pictures: nova-render draws the same scenes through GLES on
+# Mesa's software EGL, the way NovaOS does (tests/golden.rs). Linux only:
+# Smithay does not build elsewhere, and the library itself never needs it.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nova-render.workspace = true
+nova-shell-ui.workspace = true
+smithay = { version = "0.7", default-features = false, features = ["renderer_gl", "wayland_frontend"] }

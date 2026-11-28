@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that other people's programs start and live on NovaOS as the user
+starts them, against a headless NovaOS: Google Chrome and the terminal
+from their Dock icons, a GTK 3 window, a GTK 4 one (zenity) and an X11 one
+(xterm, through Xwayland) as the Dock starts programs (`nova-ctl spawn`).
+For each:
+
+  - its window opens;
+  - it draws: its picture is not one flat colour;
+  - it lives: a few seconds later it is still there (Chrome died at start
+    from the Dock when it was configured twice before it answered, #569);
+  - the pointer shows over it: the picture with the cursor differs from
+    the one without it where the pointer is (it vanished over Chrome, #571);
+  - it closes when asked, as the window's × does.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins
+    scripts/check-foreign-launch [OUT_DIR]
+
+A program that is not installed is skipped with its reason; all of them
+missing skips the check. Runs in a private runtime folder and config home
+(`headless_desk.Desk`): the desktop on the monitor is never touched.
+Needs a GPU render node or NOVA_SOFTWARE_RENDER=1.
+"""
+
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import UI_WAIT, Checks, Desk, skip, wait_for  # noqa: E402
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+OUT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-foreign-launch-")
+# How long a started program must keep its window: Chrome's crash of #569
+# came within its first second, after its second configure.
+LIVES = 3.0
+# Distinct colours a drawn window has at least: its background and its text
+# (a terminal shows a prompt and nothing else). One that drew nothing but a
+# fill, as Wine's white, is one flat colour.
+DRAWN_COLOURS = 2
+# The square around the pointer looked at for the cursor, logical px: a
+# cursor is 24 px and its hotspot is at its top left.
+CURSOR_BOX = 32
+
+BROWSER = shutil.which("google-chrome-stable") or shutil.which("google-chrome")
+
+
+def programs():
+    """(name, how it starts, the binary it needs): how starts is a Dock
+    label or a command for `nova-ctl spawn`."""
+    return [
+        ("Chrome", ("dock", "Браузер"), BROWSER),
+        ("terminal", ("dock", "Терминал"), shutil.which("foot")),
+        ("GTK 3", ("spawn", "python3 %s --plain --title gtk3-foreign" % os.path.join(SCRIPTS, "gtk3_dialog.py")), shutil.which("python3")),
+        ("GTK 4", ("spawn", "zenity --info --title gtk4-foreign --text foreign"), shutil.which("zenity")),
+        ("X11", ("spawn", "xterm -T x11-foreign"), shutil.which("xterm") and shutil.which("Xwayland")),
+    ]
+
+
+def colours(png, box):
+    """Distinct colours in `box` of `png`, up to DRAWN_COLOURS: every pixel
+    is looked at, as a prompt is a few of them."""
+    x0, y0, w, h = box
+    rows = png.rows()
+    seen = set()
+    for y in range(y0, min(y0 + h, png.h)):
+        line = rows[y * png.stride:(y + 1) * png.stride]
+        for x in range(x0, min(x0 + w, png.w)):
+            seen.add(bytes(line[x * png.bpp:x * png.bpp + 3]))
+        if len(seen) >= DRAWN_COLOURS:
+            break
+    return len(seen)
+
+
+def dock_item(desk, label):
+    for h in desk.ctl_json("hits") or []:
+        if h.get("label") == label and h.get("action", "").startswith("Launch("):
+            return h
+    return None
+
+
+def start(desk, how):
+    kind, what = how
+    if kind == "dock":
+        item = dock_item(desk, what)
+        if item is None:
+            return "no «%s» in the Dock" % what
+        desk.click(item["x"] + item["w"] / 2, item["y"] + item["h"] / 2)
+    else:
+        r = desk.ctl("spawn", *what.split())
+        if r.returncode != 0:
+            return "nova-ctl spawn: %s" % (r.stderr or r.stdout).strip()
+    return None
+
+
+def one(desk, c, name, how):
+    print("%s:" % name)
+    before = {w["id"] for w in desk.windows()}
+    failed = start(desk, how)
+    if not c.check(failed is None, "%s starts: %s" % (name, failed or "asked")):
+        return
+    win = desk.wait_window(lambda w: w["id"] not in before and not w.get("builtin"))
+    if not c.check(win is not None, "%s: its window opens within %d s" % (name, UI_WAIT)):
+        return
+    wid = win["id"]
+    box = win.get("content") or win["frame"]
+    inner = (int(box["x"]) + 4, int(box["y"]) + 4, max(1, int(box["w"]) - 8), max(1, int(box["h"]) - 8))
+    shot = name.replace(" ", "-").lower()
+    drawn = wait_for(lambda: (lambda p: p is not None and colours(p, inner) >= DRAWN_COLOURS and p)(desk.shot(shot)))
+    c.check(bool(drawn), "%s: it draws (%d colours or more in its window) — %s.png" % (name, DRAWN_COLOURS, shot))
+    time.sleep(LIVES)  # the time it must live; nothing to wait on but the clock
+    still = desk.window(lambda w: w["id"] == wid)
+    c.check(still is not None and desk.alive(), "%s: still there %.0f s later" % (name, LIVES))
+    if still is None:
+        return
+    desk.ctl("focus", wid)
+    box = still.get("content") or still["frame"]
+    px, py = int(box["x"] + box["w"] / 2), int(box["y"] + box["h"] / 2)
+    desk.ctl("pointer", px, py)
+    desk.settle()
+    region = "%d,%d,%d,%d" % (px - 4, py - 4, CURSOR_BOX, CURSOR_BOX)
+    bare = desk.shot(shot + "-pointer", "--region", region)
+    cursor = desk.shot(shot + "-cursor", "--region", region, "--cursor")
+    differs = bare is not None and cursor is not None and any(
+        bare.rgba(x, y) != cursor.rgba(x, y) for y in range(min(bare.h, cursor.h)) for x in range(min(bare.w, cursor.w)))
+    c.check(differs, "%s: the pointer shows over it" % name)
+    desk.ctl("close", wid)
+    gone = wait_for(lambda: desk.window(lambda w: w["id"] == wid) is None)
+    c.check(bool(gone), "%s: it closes when asked" % name)
+
+
+def main():
+    have = [(n, how) for n, how, binary in programs() if binary]
+    for n, _, binary in programs():
+        if not binary:
+            print("skip  %s: not installed" % n)
+    if not have:
+        skip("none of Chrome, foot, GTK, zenity, xterm and Xwayland is installed")
+    args = []
+    if BROWSER and os.geteuid() == 0:
+        # Chrome refuses to run as root with its sandbox; CI runs as a user.
+        args = ["--browser", "%s --no-sandbox --ozone-platform=wayland --new-window" % BROWSER]
+    c = Checks()
+    with Desk("foreign", OUT, args=args) as desk:
+        desk.settle()
+        for name, how in have:
+            one(desk, c, name, how)
+    c.finish(OUT)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,30 @@
+[package]
+name = "nova-render"
+description = "GPU materials, text and icons for the NovaOS shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-paint.workspace = true
+nova-raster.workspace = true
+nova-theme.workspace = true
+nova-anim.workspace = true
+tracing.workspace = true
+# Caches looked up by `&str` (`Equivalent`), so a hit allocates nothing.
+hashbrown = "0.15"
+# The same as nova-raster's (the halo draws pointers with it).
+resvg = "=0.48.1"
+
+[dependencies.smithay]
+version = "0.7"
+default-features = false
+features = ["renderer_gl", "wayland_frontend"]
+
+[dev-dependencies.smithay]
+version = "0.7"
+default-features = false
+features = ["renderer_test"]
+
+[lints]
+workspace = true

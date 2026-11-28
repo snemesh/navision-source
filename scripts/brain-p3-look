@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Frames of the Помощник's «Настроить» (Claude Code's Customize) on a
+headless NovaOS with `fake_agentd --review`: what a chat of the folder
+gets from Claude Code's files — its skills and commands, the plugins
+installed (one turned off here, written into `settings.json`), the MCP
+servers and where each comes from. Each in the light and the dark theme.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/brain-p3-look [--themes light,dark] OUT_DIR
+
+Claude Code's files are a home of the script's own (`CLAUDE_CONFIG_DIR`)
+next to the git repository `brain-review-look` makes. Needs a GPU render
+node (or NOVA_SOFTWARE_RENDER=1), dbus-run-session and gdbus.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import Desk, own_session_bus, wait_for  # noqa: E402
+
+_loader = importlib.machinery.SourceFileLoader("brain_review_look", os.path.join(HERE, "brain-review-look"))
+_spec = importlib.util.spec_from_loader("brain_review_look", _loader)
+look = importlib.util.module_from_spec(_spec)
+_loader.exec_module(look)
+
+MARKET = "claude-plugins-official"
+# name: (description, version, on, skills, agents, servers)
+PLUGINS = {
+    "commit-commands": ("Commands for git commit, push and PR workflows", "1.0.0", True, ["commit", "commit-push-pr"], [], {}),
+    "pr-review-toolkit": ("Agents that review a PR for tests, errors, types and comments", "1.2.0", True, [],
+                          ["code-reviewer", "silent-failure-hunter", "type-design-analyzer"], {}),
+    "frontend-design": ("Distinctive, production-grade frontend interfaces", "1.0.0", True, ["frontend-design"], [], {}),
+    "sentry": ("Sentry issues and traces in the chat", "0.4.1", False, [], [], {"sentry": {"type": "http", "url": "https://mcp.sentry.dev/mcp"}}),
+}
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def make_kit(root, work, home):
+    """Claude Code's files: plugins installed in `home`, servers of the user and of `work`."""
+    installed = {}
+    for name, (about, version, on, skills, agents, servers) in PLUGINS.items():
+        at = os.path.join(home, "plugins", "cache", MARKET, name, version)
+        write(os.path.join(at, ".claude-plugin", "plugin.json"), json.dumps({"name": name, "description": about, "version": version}))
+        for s in skills:
+            write(os.path.join(at, "skills", s, "SKILL.md"), "---\nname: %s\ndescription: %s\n---\n" % (s, about))
+        for a in agents:
+            write(os.path.join(at, "agents", a + ".md"), "# %s\n" % a)
+        if servers:
+            write(os.path.join(at, ".mcp.json"), json.dumps({"mcpServers": servers}))
+        installed["%s@%s" % (name, MARKET)] = [{"scope": "user", "installPath": at, "version": version}]
+    write(os.path.join(home, "plugins", "installed_plugins.json"), json.dumps({"version": 2, "plugins": installed}))
+    enabled = {"%s@%s" % (n, MARKET): p[2] for n, p in PLUGINS.items()}
+    write(os.path.join(home, "settings.json"), json.dumps({"model": "opus", "enabledPlugins": enabled}, indent=2))
+    user = {"mcpServers": {"linear": {"type": "http", "url": "https://mcp.linear.app/mcp"},
+                           "github": {"type": "http", "url": "https://api.githubcopilot.com/mcp/"}},
+            "projects": {work: {"mcpServers": {"postgres": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-postgres",
+                                                                                     "postgresql://localhost/limits"]}}}}}
+    write(os.path.join(home, ".claude.json"), json.dumps(user))
+    write(os.path.join(work, ".mcp.json"), json.dumps({"mcpServers": {"playwright": {"command": "npx", "args": ["@playwright/mcp@latest"]}}}))
+
+
+def scene(theme, out):
+    from brain_desk import Brain
+    root = tempfile.mkdtemp(prefix="brain-p3-")
+    work, home = look.make_repo(root)
+    make_kit(root, work, home)
+    bin_dir = look.make_gh(root)
+    env = {"CLAUDE_CONFIG_DIR": home, "NOVA_LANG": "ru", "PATH": bin_dir + os.pathsep + os.environ.get("PATH", "")}
+    with Desk("bk%d%s" % (os.getpid(), theme[0]), out, size=look.DESK, settings={"theme": theme, "dust": False}, env=env) as d:
+        b = Brain(d, extra=["--review", root])
+        if not b.open(["--session", "15"]):
+            raise SystemExit("the window did not open")
+        b.place(*look.WINDOW)
+        win = b.window()["id"]
+
+        def shot(name):
+            d.ctl("pointer", 1400, 900)
+            d.settle()
+            d.shot("%s-%s" % (name, theme), "--window", win, "--frame")
+
+        def press(pred, what):
+            n = look.node(b.nodes(), pred)
+            if n is None:
+                print("  no %s: %s" % (what, [(x.name, x.role) for x in b.nodes()][-40:]))
+                return False
+            d.click(*n.centre)
+            return True
+
+        if not press(lambda n: n.name == "Настроить" and "button" in n.role, "«Настроить»"):
+            return
+        wait_for(lambda: any(n.name.startswith("Открыть ") for n in b.nodes()), 10)
+        shot("k1-skills")
+        press(lambda n: n.name == "Плагины", "«Плагины»")
+        wait_for(lambda: any(n.name.startswith("Плагин ") for n in b.nodes()), 10)
+        shot("k2-plugins")
+        # «frontend-design» off: written into settings.json, the page read again.
+        press(lambda n: n.name == "Плагин frontend-design", "frontend-design's switch")
+        settings = os.path.join(home, "settings.json")
+        off = wait_for(lambda: json.load(open(settings))["enabledPlugins"].get("frontend-design@" + MARKET) is False, 10)
+        print("  settings.json: frontend-design %s" % ("off" if off else "NOT written"))
+        time.sleep(1)
+        shot("k3-turned")
+        press(lambda n: n.name == "MCP-серверы", "«MCP-серверы»")
+        time.sleep(1)
+        shot("k4-servers")
+
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = args[0] if args else tempfile.mkdtemp(prefix="brain-p3-look-")
+    own_session_bus()
+    for t in themes:
+        scene(t, out)
+    print(out)
+
+
+if __name__ == "__main__":
+    main()

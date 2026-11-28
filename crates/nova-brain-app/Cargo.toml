@@ -1,0 +1,49 @@
+[package]
+name = "nova-brain-app"
+description = "NovaOS's Помощник window (nova-brain): System Brain's chat as its own Wayland client over the nova-brain model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nova-brain"
+path = "src/main.rs"
+
+[dependencies]
+nova-log.workspace = true
+unicode-segmentation.workspace = true
+similar = { version = "3.2", default-features = false }
+nova-image.workspace = true
+nova-paths.workspace = true
+nova-words.workspace = true
+nova-panic.workspace = true
+# Local time for the sidebar's days and hours.
+jiff = { workspace = true }
+nova-time = { workspace = true }
+nova-anim.workspace = true
+nova-app = { path = "../nova-app" }
+nova-brain = { path = "../nova-brain" }
+nova-edit.workspace = true
+nova-launch.workspace = true
+nova-term-view = { path = "../nova-term-view" }
+nova-paint.workspace = true
+nova-pick = { path = "../nova-pick" }
+nova-theme.workspace = true
+nova-settings.workspace = true
+# The orb's rasteriser (nova-render pins the same): ```svg blocks of answers.
+resvg = "=0.48.1"
+serde_json.workspace = true
+tracing.workspace = true
+
+# examples/fake_agentd/: a stand-in for nova-agentd with a canned
+# conversation, for screenshots and checks without real agents.
+[dev-dependencies]
+# The prints of its windows (`nova_app::prints`), for its tests only.
+nova-app = { path = "../nova-app", features = ["prints"] }
+nova-keep = { path = "../nova-keep" }
+png = "0.17"
+nova-agent = { path = "../nova-agent" }
+nova-ipc.workspace = true
+
+[lints]
+workspace = true

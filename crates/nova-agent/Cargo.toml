@@ -1,0 +1,25 @@
+[package]
+name = "nova-agent"
+description = "System Brain: drive the user's own Claude Code or Codex CLI and turn both protocols into one stream of events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-paths.workspace = true
+nova-watch.workspace = true
+nova-words.workspace = true
+base64 = "0.23"
+# Wall-clock schedules of repeating tasks (`repeat`).
+jiff = { workspace = true }
+nova-time = { workspace = true }
+libc = "0.2"
+nova-child = { path = "../nova-child" }
+serde.workspace = true
+serde_json.workspace = true
+# A temporary file of a unique name for rewriting a CLI's own file (goose's `permission.yaml`).
+tempfile = "3"
+tracing.workspace = true
+
+[lints]
+workspace = true

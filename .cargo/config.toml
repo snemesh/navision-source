@@ -1,0 +1,8 @@
+# Every test binary cargo runs (`cargo test`, `cargo bench`) goes through
+# scripts/test-runner: a fresh HOME and XDG folders, its own runtime folder,
+# no session bus and no display. No test of the workspace sees the machine
+# it runs on (#1059). `cargo run` and examples pass through it untouched.
+# A live test that needs the machine: NOVA_TEST_REAL_HOME=1 (docs/SANDBOX.md).
+# The path is relative to this folder's parent, the workspace root.
+[target.'cfg(unix)']
+runner = "scripts/test-runner"

@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that a chat the subscription's limit stopped goes on by itself once
+the limit resets, on a private nova-agentd with a fake `claude` (a script
+first on PATH) that answers its first message as Claude Code does when the
+weekly window refuses it (`rate_limit_event` «rejected» with `resetsAt`
+RESET_IN seconds on, a blocked answer, an error result) and every later one
+as done:
+
+  a. the service plans the chat to go on a minute after the reset
+     (`resume_at` in its description) — and the plan outlives a restart of
+     the service in between;
+  b. once due, the restarted service tells the CLI «Лимит подписки
+     сбросился. Продолжай…» by itself, journaled as the service's
+     (`source: resumed`), the turn ends well and nothing more is planned;
+  c. «Отменить» (`cancel_resume`) on a second chat and a new message on a
+     third drop their plans: neither is told anything after the reset.
+
+On main before this check (no `Event::Limited`, no `resume_at`) a) fails:
+nothing is planned and the chat waits for the user.
+
+Nothing touches the user's own service: it runs its own nova-agentd
+(`--socket`, `--state`) in its own runtime folder, home and config, with
+NOVA_AGENT_CAGE=0 and no session bus. It takes RESET_IN plus the service's
+minute of margin, about 70 s.
+
+    cargo build --release -p nova-agentd
+    scripts/check-agentd-limit [OUT_DIR]
+"""
+
+import json
+import os
+import select
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+from check_agent_env import agent_env
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, Checks, need, wait_for  # noqa: E402
+
+AGENTD = os.environ.get("NOVA_AGENTD") or os.path.join(RELEASE, "nova-agentd")
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="agentd-limit-")
+os.makedirs(OUT, exist_ok=True)
+
+# When the fake's limit resets after its first answer: short, so the check
+# is short; the service adds its own minute (`hub::resume::MARGIN`).
+RESET_IN = 5
+MARGIN = 60
+# How long a reply of the hub may take: milliseconds when quiet, seconds on
+# a loaded runner. Longer than this is a hang.
+PROMPT = 20.0
+# The service's start (a few threads, three sockets; nova-mcp asked for its
+# tools). Waited only while the process lives.
+START_WAIT = 60.0
+# The plan comes with the fake's answer: a fraction of a second.
+PLAN_WAIT = 20.0
+# The resume itself: due RESET_IN + MARGIN after the answer, plus the load's slack.
+RESUME_WAIT = RESET_IN + MARGIN + 40.0
+GO_ON = "Лимит подписки сбросился. Продолжай с того места, где остановился."
+
+FAKE = r"""#!/usr/bin/env python3
+# A stand-in for Claude Code in stream-json: each user message is kept in
+# `said.jsonl` of the session's folder; the first one of the folder is
+# refused by the limit, the rest are done. Any other call says little.
+import json, os, sys, time
+if "--input-format" not in sys.argv:
+    print('{"loggedIn":false,"authMethod":"none"}')
+    sys.exit(0)
+said = os.path.join(os.getcwd(), "said.jsonl")
+started = False
+def out(msg):
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        continue
+    if msg.get("type") != "user":
+        continue
+    with open(said, "a") as f:
+        f.write(json.dumps(msg["message"]["content"]) + "\n")
+    n = sum(1 for _ in open(said))
+    if not started:
+        started = True
+        out({"type": "system", "subtype": "init", "session_id": "s-" + os.path.basename(os.getcwd()), "model": "m", "cwd": os.getcwd()})
+    out({"type": "system", "subtype": "status", "session_id": "s"})
+    if n == 1:
+        reset = int(time.time()) + int(os.environ["RESET_IN"])
+        info = {"status": "rejected", "resetsAt": reset, "rateLimitType": "seven_day", "utilization": 1.0}
+        out({"type": "rate_limit_event", "rate_limit_info": info})
+        out({"type": "assistant", "error": "rate_limit", "api_error_params": {"rate_limit_info": info},
+             "message": {"content": [{"type": "text", "text": "You've hit your limit"}]}})
+        out({"type": "result", "subtype": "success", "is_error": True, "result": "You've hit your limit"})
+    else:
+        out({"type": "result", "subtype": "success", "is_error": False, "result": "done"})
+"""
+
+
+class Client:
+    """One connection to the service: JSON lines, entries kept apart."""
+
+    def __init__(self, path):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect(path)
+        self.buf, self.entries = b"", []
+
+    def line(self, until):
+        while b"\n" not in self.buf:
+            left = until - time.time()
+            if left <= 0 or not select.select([self.sock], [], [], left)[0]:
+                return None
+            chunk = self.sock.recv(1 << 20)
+            if not chunk:
+                return None
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(line)
+
+    def ask(self, req, limit=PROMPT):
+        self.sock.sendall(json.dumps(req).encode() + b"\n")
+        until = time.time() + limit
+        while True:
+            msg = self.line(until)
+            if msg is None or msg.get("kind") != "entry":
+                return msg
+            self.entries.append(msg)
+
+
+class Service:
+    """A nova-agentd of its own, with the fake CLI first on its PATH; its
+    state stays across `stop` and `start`."""
+
+    def __init__(self):
+        self.rt = tempfile.mkdtemp(prefix="al.", dir="/tmp")  # a socket's path is short
+        self.home = tempfile.mkdtemp(prefix="agentd-limit-")
+        self.state = os.path.join(self.home, "state", "nova", "agents")
+        os.makedirs(self.state)
+        os.makedirs(os.path.join(self.home, "config", "nova"))
+        os.makedirs(os.path.join(self.rt, "nova"), mode=0o700)
+        bin_dir = os.path.join(self.home, "bin")
+        os.makedirs(bin_dir)
+        with open(os.path.join(bin_dir, "claude"), "w") as f:
+            f.write(FAKE)
+        os.chmod(os.path.join(bin_dir, "claude"), 0o755)
+        self.sock = os.path.join(self.rt, "nova", "agent.sock")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("NOVA_", "WAYLAND", "DBUS_"))}
+        env.update(XDG_RUNTIME_DIR=self.rt, XDG_STATE_HOME=os.path.join(self.home, "state"),
+                   XDG_CONFIG_HOME=os.path.join(self.home, "config"),
+                   NOVA_AGENT_CAGE="0", NOVA_AGENT_SOCKET=self.sock, NOVA_LANG="ru",
+                   DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent", RESET_IN=str(RESET_IN))
+        self.env, self.proc, self.runs = agent_env(env, self.home, bin_dir), None, 0
+
+    def start(self):
+        self.runs += 1
+        self.log = open(os.path.join(OUT, "agentd-%d.log" % self.runs), "w")
+        self.proc = subprocess.Popen([AGENTD, "--socket", self.sock, "--state", self.state], env=self.env, cwd=self.home,
+                                     stdout=self.log, stderr=subprocess.STDOUT)
+        if not wait_for(lambda: os.path.exists(self.sock), START_WAIT, self.alive):
+            raise SystemExit("nova-agentd did not start, see %s" % self.log.name)
+        return Client(self.sock)
+
+    def alive(self):
+        return self.proc.poll() is None
+
+    def stop(self):
+        if self.proc and self.alive():
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=30)  # the hub gets 15 s to write its journals down
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        if os.path.exists(self.sock):
+            os.unlink(self.sock)
+
+    def chat(self, client, name):
+        folder = os.path.join(self.home, name)
+        os.makedirs(folder)
+        msg = client.ask({"op": "create", "provider": "claude", "cwd": folder, "model": None, "autonomy": "ask"})
+        return (msg.get("id") if msg and msg.get("kind") == "created" else None), folder
+
+    def clean(self):
+        self.stop()
+        shutil.rmtree(self.rt, True)
+        shutil.rmtree(self.home, True)
+
+
+def info(client, sid):
+    msg = client.ask({"op": "list"}) or {}
+    return next((s for s in msg.get("sessions", []) if s.get("id") == sid), {})
+
+
+def said(folder):
+    try:
+        return [json.loads(line) for line in open(os.path.join(folder, "said.jsonl"))]
+    except OSError:
+        return []
+
+
+def main():
+    need(AGENTD, "nova-agentd")
+    c = Checks()
+    s = Service()
+    try:
+        a = s.start()
+        chats = {name: s.chat(a, name) for name in ("goes-on", "cancelled", "told")}
+        if not all(sid for sid, _ in chats.values()):
+            c.check(False, "the service makes the chats: %s" % chats)
+            c.finish(OUT)
+        t0 = time.time()
+        for sid, _ in chats.values():
+            a.ask({"op": "say", "id": sid, "text": "почини тесты"})
+        print("a. the limit stops the turns: the chats are planned to go on")
+        planned = {name: wait_for(lambda sid=sid: info(a, sid).get("resume_at"), PLAN_WAIT, s.alive) for name, (sid, _) in chats.items()}
+        c.check(all(planned.values()), "each chat stopped by the limit is planned: %s" % planned)
+        at = planned["goes-on"] or 0
+        c.check(abs(at / 1000 - (t0 + RESET_IN + MARGIN)) < 15, "a minute after the reset: in %.0f s" % (at / 1000 - time.time()))
+        print("c. «Отменить» and a new message drop the plan")
+        sid, _ = chats["cancelled"]
+        c.check((a.ask({"op": "cancel_resume", "id": sid}) or {}).get("kind") == "ok", "cancel_resume is answered")
+        c.check(info(a, sid).get("resume_at") is None, "«Отменить»: nothing planned")
+        sid, _ = chats["told"]
+        a.ask({"op": "say", "id": sid, "text": "сделай иначе"})
+        c.check(info(a, sid).get("resume_at") is None, "a new message: nothing planned")
+
+        print("a. the plan outlives a restart of the service")
+        s.stop()
+        a = s.start()
+        sid, folder = chats["goes-on"]
+        c.check(info(a, sid).get("resume_at") == at, "read back after the restart: %s" % info(a, sid).get("resume_at"))
+
+        print("b. once due, the service goes on by itself (waiting up to %.0f s)" % (t0 + RESUME_WAIT - time.time()))
+        went = wait_for(lambda: len(said(folder)) >= 2, max(1.0, t0 + RESUME_WAIT - time.time()), s.alive)
+        c.check(went and said(folder)[1] == GO_ON, "the CLI is told to go on: %s" % said(folder))
+        c.check(time.time() >= at / 1000 - 1, "not before its moment")
+        done = wait_for(lambda: info(a, sid).get("state") in ("idle", "asleep") and info(a, sid).get("resume_at") is None, PLAN_WAIT, s.alive)
+        c.check(done, "the turn ends and nothing more is planned: %s" % info(a, sid))
+        w = Client(s.sock)
+        w.ask({"op": "attach", "id": sid, "after": 0})
+        items = [e.get("entry", {}).get("item", {}) for e in w.entries]
+        c.check(any(i.get("type") == "user" and i.get("source") == "resumed" for i in items), "journaled as the service's words")
+        c.check(any(i.get("type") == "agent" and i.get("event", {}).get("type") == "limited" for i in items), "the limit is in the journal")
+        # The two dropped plans: past their moment now, neither was told anything.
+        c.check(len(said(chats["cancelled"][1])) == 1, "cancelled: told nothing after the reset: %s" % said(chats["cancelled"][1]))
+        c.check(len(said(chats["told"][1])) == 2, "the new message only: %s" % said(chats["told"][1]))
+        c.check(s.alive(), "the service lives")
+    finally:
+        s.clean()
+    c.finish(OUT)
+
+
+if __name__ == "__main__":
+    main()

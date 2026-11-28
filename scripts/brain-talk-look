@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Frames of a voice talk with the Диспетчер shown in its chat
+(`docs/system-brain/secretary.md`, «Разговор в ленте»), on a headless
+NovaOS of the check's own: the real compositor, voice path, Помощник window
+and agent service, with `nova-voxd --fake` (a silent voice, a microphone
+that says the lines this check writes) and `scripts/fake-codex-slow` (each
+turn thinks, then writes). No network, no microphone, no subscription.
+
+- The dispatcher's chat has a typed message and its answer; ⌘⇧R turns the
+  talk on (with its secretary), the composer's line as before.
+- A phrase said: the person's words and the secretary's answer stand in the
+  dispatcher's journal (`Item::Voice`) after what was there, in order, and
+  the window shows them in its chat; nothing stands over the composer.
+- A second phrase: the next pair after the first.
+- «Завершить»: the talk stays in the chat.
+
+Each in the light and the dark theme. Exit 1 when a step fails.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-voxd -p nova-brain-app -p nova-mcp -p nova-agentd
+    scripts/brain-talk-look [--themes light,dark] [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/). Needs a GPU render
+node (or NOVA_SOFTWARE_RENDER=1), dbus-run-session and gdbus.
+"""
+
+import json
+import os
+import re
+import shutil
+import socket
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from check_agent_env import agent_env, fixture_path  # noqa: E402
+from headless_desk import RELEASE, Checks, Desk, need, own_session_bus, wait_for  # noqa: E402
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+VOXD = os.path.join(RELEASE, "nova-voxd")
+AGENTD = os.path.join(RELEASE, "nova-agentd")
+BRAIN = os.path.join(RELEASE, "nova-brain")
+# Each turn of the stand-in thinks this long, then writes this long (s): short, the frames are of what stays.
+THINK, WRITE = "1", "2"
+# ⌘⇧R pressed while the window still opens its chat does nothing: again after this long, this many times at most.
+TALK_WAIT = 10
+TALK_TRIES = 3
+WINDOW = (30, 40, 1240, 900)
+
+c = Checks()
+
+
+def ask(path, req):
+    """One request on a connection of its own: its first answer."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(30)
+    s.connect(path)
+    s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode())
+    buf = b""
+    while b"\n" not in buf:
+        chunk = s.recv(1 << 16)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    return json.loads(buf.split(b"\n", 1)[0] or b"{}")
+
+
+def journal(sock, of):
+    """Session `of`'s journal, its items in order."""
+    reader = socket.socket(socket.AF_UNIX)
+    reader.settimeout(30)
+    reader.connect(sock)
+    reader.sendall(json.dumps({"op": "attach", "id": of, "after": 0}).encode() + b"\n")
+    items, buf = [], b""
+    while True:
+        while b"\n" not in buf:
+            chunk = reader.recv(1 << 20)
+            if not chunk:
+                return items
+            buf += chunk
+        for line in buf.split(b"\n")[:-1]:
+            m = json.loads(line)
+            if m.get("kind") not in ("entry", "replay"):
+                reader.close()
+                return items
+            items.extend(e["item"] for e in ([m["entry"]] if "entry" in m else m.get("entries", [])))
+        buf = buf.rsplit(b"\n", 1)[1]
+
+
+def talk(sock, of):
+    """The chat of session `of` as the person reads it: their words («> …»), the voice's answers («voice: …»), the
+    agent's own answers joined («agent»)."""
+    seq = []
+    for i in journal(sock, of):
+        kind = i.get("type")
+        if kind == "voice":
+            seq.append(("voice: " if i.get("answer") else "> ") + i["text"])
+        elif kind == "user" and not i.get("source") and not i.get("relayed"):
+            seq.append("> " + i["text"])
+        elif kind == "agent" and (i.get("event") or {}).get("type") == "text" and (not seq or seq[-1] != "agent"):
+            seq.append("agent")
+    return seq
+
+
+def scene(theme, out):
+    work = tempfile.mkdtemp(prefix="brain-talk-look-")
+    fake = os.path.join(work, "nova-voxd")
+    with open(fake, "w") as f:
+        f.write("#!/bin/sh\nexec %s --fake \"$@\"\n" % VOXD)
+    os.chmod(fake, 0o755)
+    bin_dir = os.path.join(work, "bin")
+    os.makedirs(bin_dir)
+    shutil.copy(os.path.join(SCRIPTS, "fake-codex-slow"), os.path.join(bin_dir, "codex"))
+    said = os.path.join(work, "said.txt")
+    open(said, "w").close()
+
+    def say(line):
+        with open(said, "a") as f:
+            f.write(line + "\n")
+
+    settings = {"theme": theme, "dust": False, "motion": False, "speech": {"engine": "soniox", "voice": "Kirill", "agents": False}}
+    # The dispatcher is shown, the microphone talks to its secretary on the stand-in.
+    settings["role_models"] = {"agents": {"voice": {"agent": {"provider": "codex"}}}, "queue_follow": True}
+    env = {"PATH": fixture_path(bin_dir), "NOVA_VOXD": fake, "NOVA_FAKE_KEYS": "soniox", "NOVA_FAKE_SAY": said, "NOVA_LANG": "ru"}
+    with Desk("talklook%s" % theme[0], out, size=(1300, 980), settings=settings, env=env) as d:
+        control = os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket)
+        sock = os.path.join(d.runtime, "nova", "agent.sock")
+        with open(os.path.join(d.config, "nova", "agents.json"), "w") as f:
+            json.dump({"github": "off", "agents": []}, f)
+        with open(os.path.join(d.config, "nova", "talk.json"), "w") as f:
+            json.dump({"hint_seen": True}, f)
+        agentd = d.spawn([AGENTD, "--socket", sock, "--state", os.path.join(d.home, "state", "agents")], log="agentd-%s.log" % theme,
+                         env=agent_env({"NOVA_AGENT_CAGE": "0", "FAKE_CODEX_THINK": THINK, "FAKE_CODEX_WRITE": WRITE}, d.home, bin_dir))
+        c.check(wait_for(lambda: os.path.exists(sock), alive=lambda: agentd.poll() is None), "the agent service listens (%s)" % theme)
+        did = ask(sock, {"op": "dispatcher", "provider": "codex", "autonomy": "auto"}).get("id")
+        c.check(did is not None, "a dispatcher on the stand-in Codex (%s)" % theme)
+        ask(sock, {"op": "say", "id": did, "text": "Прогони тесты NovaOS"})
+        c.check(wait_for(lambda: talk(sock, did) == ["> Прогони тесты NovaOS", "agent"] and not (ask(sock, {"op": "list"}).get("sessions") and
+                         next(s for s in ask(sock, {"op": "list"})["sessions"] if s["id"] == did).get("state") == "working"), 30, alive=d.alive),
+                "a typed message and its answer (%s)" % talk(sock, did))
+        d.spawn([BRAIN, "--session", str(did)], log="nova-brain-%s.log" % theme, env={"NOVA_AGENT_SOCKET": sock})
+        c.check(wait_for(lambda: d.window(lambda w: "nova-brain" in json.dumps(w) and w.get("focused")), alive=d.alive), "the window opens (%s)" % theme)
+        win = d.window(lambda w: "nova-brain" in json.dumps(w))
+        d.ctl("move", str(win["id"]), *[str(v) for v in WINDOW])
+
+        def shot(name, what):
+            d.ctl("pointer", 1290, 970)
+            d.settle()
+            c.check(d.shot("%s-%s" % (name, theme), "--window", str(win["id"]), "--frame") is not None, "%s (%s)" % (what, theme))
+
+        def status():
+            return ask(control, {"op": "speech_status"})
+
+        def log():
+            with open(os.path.join(out, "nova-brain-%s.log" % theme)) as f:
+                return re.sub(r"\x1b\[[0-9;]*m", "", f.read())
+
+        for _ in range(TALK_TRIES):
+            d.keys("super+shift+r")
+            if wait_for(lambda: status().get("listening") in ("on", "starting"), TALK_WAIT, alive=d.alive):
+                break
+        c.check(wait_for(lambda: status().get("listening") == "on", alive=d.alive), "⌘⇧R: talk is on (%s)" % theme)
+        shot("t1-on", "talk on: the chat, the composer's line as before")
+
+        first = "Как там тесты?"
+        say(first)
+        c.check(wait_for(lambda: talk(sock, did)[2:] == ["> " + first, "voice: " + answer(sock, did, 0)], 30, alive=d.alive),
+                "the phrase and the secretary's answer in the dispatcher's chat, after what was there (%s)" % talk(sock, did))
+        c.check(wait_for(lambda: "talk: a phrase said is in the chat now" in log(), 10, alive=d.alive), "the composer's line let the phrase go")
+        shot("t2-answered", "the phrase and its answer in the chat, nothing over the composer")
+
+        second = "А пакеты обновились?"
+        say(second)
+        c.check(wait_for(lambda: talk(sock, did)[4:] == ["> " + second, "voice: " + answer(sock, did, 1)], 30, alive=d.alive),
+                "the second pair after the first (%s)" % talk(sock, did))
+        c.check(all(not (i.get("type") == "user" and i.get("text") in (first, second)) for i in journal(sock, did)),
+                "the dispatcher's agent was told none of it as the person's word to it")
+        d.keys("super+shift+r")
+        c.check(wait_for(lambda: status().get("listening") == "off", 10, alive=d.alive), "«Завершить»: talk is off (%s)" % theme)
+        shot("t3-ended", "after the talk: it stays in the chat")
+    shutil.rmtree(work, ignore_errors=True)
+
+
+def answer(sock, of, n):
+    """The secretary's `n`-th answer in the chat of `of`, as recorded (the stand-in's words)."""
+    said = [i["text"] for i in journal(sock, of) if i.get("type") == "voice" and i.get("answer")]
+    return said[n] if len(said) > n else "\0"
+
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = os.path.abspath(args[0]) if args else tempfile.mkdtemp(prefix="brain-talk-look-")
+    for path, what in ((VOXD, "nova-voxd"), (AGENTD, "nova-agentd"), (BRAIN, "nova-brain")):
+        need(path, what)
+    os.makedirs(out, exist_ok=True)
+    own_session_bus()
+    for t in themes:
+        scene(t, out)
+    print(out)
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

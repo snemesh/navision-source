@@ -1,0 +1,17 @@
+[package]
+name = "nova-shot"
+description = "The screenshot markup editor's model: marks, tools, undo, and drawing them on pixels — the screen and the PNG alike"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-anim.workspace = true
+nova-edit.workspace = true
+nova-image.workspace = true
+cosmic-text = "0.19"
+png = "0.17"
+tiny-skia = "0.12"
+
+[lints]
+workspace = true

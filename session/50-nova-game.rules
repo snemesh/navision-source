@@ -1,0 +1,10 @@
+// NovaOS game mode: a user starts and stops their own game session
+// (nova-game@<user>.service, session/nova-game@.service) without a password.
+// Installed with scripts/install-game-mode.
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") == "nova-game@" + subject.user + ".service" &&
+        ["start", "stop", "restart"].indexOf(action.lookup("verb")) >= 0) {
+        return polkit.Result.YES;
+    }
+});

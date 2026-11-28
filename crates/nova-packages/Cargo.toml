@@ -1,0 +1,17 @@
+[package]
+name = "nova-packages"
+description = "Where NovaOS's installed programs come from (apt, snap, flatpak) and how each is removed: one adapter per package source"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Only std and serde: the compositor's app scan and nova-sysd both link it.
+[dependencies]
+nova-paths.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

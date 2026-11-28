@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# The dispatcher's eval (docs/EVALS.md): builds this worktree's nova-agentd
+# (the texts), nova-dispatch (the tools) and nova-eval in release, then runs
+# the cases on a real model through its CLI — the subscription's fast model
+# by default, or a model server with --profile. Nothing of NovaOS runs:
+# the tasks are a stand-in service; the CLI gets a settings folder of its
+# own under OUT (only the login linked), so the user's history stays clean.
+#
+# Spends the subscription: not in CI. Run it by hand when a text the
+# dispatcher reads changes (dispatcher.rs, nova-mcp's dispatch tools, the
+# update lines), or at night.
+#
+#   scripts/eval-dispatcher --out OUT [--case ID,…] [--samples N] [--model M]
+#                           [--profile NAME] [--jobs N] [--baseline OLD/results.jsonl]
+#   scripts/eval-dispatcher --list
+set -eu
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+cd "$ROOT"
+cargo build --release --locked -q -p nova-agentd -p nova-mcp -p nova-eval
+# A build slot of another commit (`scripts/nova-target run NAME -- …`) builds into its own folder.
+exec "${CARGO_TARGET_DIR:-$ROOT/target}/release/nova-eval" "$@"

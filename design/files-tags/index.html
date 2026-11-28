@@ -1,0 +1,218 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: FSL-1.1-ALv2 -->
+<!-- Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com> -->
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Файлы · теги как в macOS — макет</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0}
+body{font:14px/1.45 Inter,system-ui,sans-serif;background:linear-gradient(135deg,#E9ECFA,#F7C6B5 55%,#C7CEF5);color:#1B1D2E;padding:20px 24px 60px;min-height:100vh}
+body.dark{background:linear-gradient(135deg,#0D0F1E,#2a2140 60%,#14223a);color:#ECEEFA}
+button,input{font:inherit;color:inherit}
+.bar{display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center;margin:0 auto 12px;max-width:1240px}
+.bar h1{font-size:18px;margin:0 12px 0 0}
+.seg{display:inline-flex;background:rgba(30,30,80,.10);border-radius:999px;padding:2px}
+.seg button{border:0;background:none;padding:4px 12px;border-radius:999px;font-size:13px;cursor:pointer;white-space:nowrap}
+.seg button[aria-pressed=true]{background:#fff;box-shadow:0 1px 3px rgba(30,30,80,.18);font-weight:600}
+.dark .seg{background:rgba(255,255,255,.08)}.dark .seg button[aria-pressed=true]{background:#3b3f5c}
+.scen{display:flex;flex-wrap:wrap;gap:6px;max-width:1240px;margin:0 auto 12px}
+.scen button{border:1px solid rgba(40,40,110,.14);background:rgba(255,255,255,.55);border-radius:999px;padding:4px 11px;font-size:12.5px;cursor:pointer}
+.dark .scen button{background:rgba(22,24,40,.55);border-color:rgba(255,255,255,.12)}
+.scen button[aria-pressed=true]{background:#5B5BF0;color:#fff;border-color:#5B5BF0}
+.story{max-width:1240px;margin:0 auto 14px;font-size:13.5px;background:rgba(255,255,255,.6);border-radius:14px;padding:10px 14px}
+.dark .story{background:rgba(22,24,40,.6)}
+.win{--glass:rgba(248,249,255,.88);--tile:rgba(255,255,255,.80);--text:#1B1D2E;--t2:#5D6178;--t3:#8B8FA8;--line:rgba(27,29,46,.09);--track:rgba(30,30,80,.07);--acc:#4B5DDF;--accs:rgba(91,93,240,.14);--folder:#7C8EF0;--menu:rgba(252,252,255,.97);
+ position:relative;margin:0 auto;max-width:1240px;height:700px;background:var(--glass);border-radius:26px;box-shadow:0 30px 80px rgba(30,30,80,.25),0 0 0 1px rgba(255,255,255,.7) inset;display:grid;grid-template-columns:250px 1fr;overflow:hidden;color:var(--text)}
+.dark .win{--glass:rgba(26,28,46,.92);--tile:rgba(255,255,255,.06);--text:#ECEEFA;--t2:#A3A8C3;--t3:#7C809A;--line:rgba(255,255,255,.08);--track:rgba(255,255,255,.07);--acc:#8C9BFA;--accs:rgba(127,151,248,.22);--folder:#7C8EF0;--menu:rgba(40,42,62,.98);box-shadow:0 30px 80px rgba(0,0,0,.5),0 0 0 1px rgba(255,255,255,.08) inset}
+.side{padding:14px 10px;background:var(--tile);margin:8px;border-radius:18px;overflow:auto}
+.gt{display:flex;justify-content:space-between;font-size:12.5px;font-weight:600;color:var(--t2);padding:12px 12px 4px}
+.gt:first-child{padding-top:2px}
+.nav{display:flex;gap:10px;align-items:center;padding:6px 12px;border-radius:10px;font-size:14.5px;cursor:default}
+.nav.on{background:var(--accs)}
+.nav.drop{outline:2px solid var(--acc);outline-offset:-2px;background:var(--accs)}
+.nav .ic{width:18px;text-align:center;color:var(--t2);font-size:13px}
+.dotb{width:12px;height:12px;border-radius:50%;flex:none;margin:0 3px}
+.dotb.ring{background:none!important;border:1.5px solid var(--t3)}
+.main{display:flex;flex-direction:column;min-width:0}
+.tb{display:flex;align-items:center;gap:10px;padding:16px 18px 10px}
+.tb .t{font-size:17px;font-weight:600;flex:1;display:flex;gap:9px;align-items:center}
+.btn{width:34px;height:34px;border-radius:50%;background:var(--track);display:grid;place-items:center;color:var(--t2)}
+.search{display:flex;align-items:center;gap:6px;width:310px;height:36px;border-radius:18px;background:var(--track);padding:0 12px;color:var(--t2);position:relative}
+.search.f{outline:2px solid var(--acc);background:var(--tile)}
+.chip{display:inline-flex;gap:5px;align-items:center;background:var(--accs);color:var(--text);border-radius:8px;padding:1px 8px 1px 6px;font-size:13px}
+.chip .dotb{width:9px;height:9px;margin:0}
+.content{flex:1;overflow:auto;padding:6px 22px;position:relative}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,128px);gap:14px 10px}
+.item{display:flex;flex-direction:column;align-items:center;gap:6px;padding:8px 4px;border-radius:12px;font-size:13.5px;text-align:center}
+.item .ic{width:78px;height:62px;border-radius:9px;display:grid;place-items:center;font-size:12px;color:#fff;font-weight:700}
+.item .ic.fold{background:linear-gradient(#93a2f5,var(--folder));border-radius:6px 6px 9px 9px}
+.item .ic.doc{width:52px;background:#fff;border:1px solid var(--line);color:#5D6178}
+.dark .item .ic.doc{background:#33364d;color:#c9cce0}
+.item.sel .ic{outline:3px solid var(--accs)}
+.item .nm{display:flex;gap:5px;align-items:center;justify-content:center;max-width:124px}
+.item.sel .nm span:last-child{background:var(--acc);color:#fff;border-radius:6px;padding:0 6px}
+.tags{display:inline-flex;flex:none}
+.tags i{width:10px;height:10px;border-radius:50%;border:1.5px solid var(--glass);margin-left:-4px;display:block}
+.tags i:first-child{margin-left:0}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th{text-align:left;font-weight:600;color:var(--t2);font-size:12.5px;padding:6px 8px;border-bottom:1px solid var(--line)}
+td{padding:6px 8px;border-bottom:1px solid var(--line)}
+td.n{display:flex;gap:8px;align-items:center}
+.mini{width:18px;height:15px;border-radius:3px;background:var(--folder);display:inline-block}
+.mini.doc{width:13px;background:#fff;border:1px solid var(--line)}
+.path{color:var(--t3);font-size:12.5px}
+.status{border-top:1px solid var(--line);padding:9px 20px;font-size:12.5px;color:var(--t2);display:flex;justify-content:space-between}
+.menu{position:absolute;background:var(--menu);border-radius:12px;box-shadow:0 14px 40px rgba(20,20,60,.28),0 0 0 1px var(--line);padding:6px;font-size:13.5px;min-width:248px;z-index:5}
+.menu .mi{padding:5px 10px;border-radius:7px;display:flex;justify-content:space-between}
+.menu .mi.h{background:var(--acc);color:#fff}
+.menu .sep{height:1px;background:var(--line);margin:5px 6px}
+.menu .k{color:var(--t3)}
+.menu .mi.h .k{color:#fff}
+.tagrow{display:flex;gap:7px;padding:6px 10px 4px}
+.tagrow b{width:19px;height:19px;border-radius:50%;display:grid;place-items:center;color:#fff;font-size:11px;position:relative}
+.tagrow b.on::after{content:"✓"}
+.tagrow b.mix::after{content:"–"}
+.tagrow b.hov{box-shadow:0 0 0 3px var(--accs)}
+.hint{font-size:12px;color:var(--t3);padding:0 10px 4px}
+.sugg{position:absolute;top:42px;left:0;right:0;background:var(--menu);border-radius:12px;box-shadow:0 14px 40px rgba(20,20,60,.25),0 0 0 1px var(--line);padding:6px;font-size:13.5px;z-index:5;color:var(--text)}
+.sugg .gt{padding:6px 8px 3px}
+.sugg .mi{padding:5px 8px;border-radius:7px;display:flex;gap:8px;align-items:center}
+.sugg .mi.h{background:var(--accs)}
+.panel{position:absolute;right:22px;top:70px;width:300px;background:var(--menu);border-radius:16px;box-shadow:0 18px 50px rgba(20,20,60,.3),0 0 0 1px var(--line);padding:16px;font-size:13.5px;z-index:5}
+.panel h3{margin:0 0 2px;font-size:15px}
+.field{display:flex;flex-wrap:wrap;gap:6px;border:1px solid var(--line);border-radius:10px;padding:6px;background:var(--tile);min-height:38px;align-items:center}
+.field input{border:0;background:none;outline:0;flex:1;min-width:80px}
+.lbl{font-size:12px;color:var(--t2);margin:12px 0 5px}
+.kv{display:grid;grid-template-columns:96px 1fr;gap:4px 10px;color:var(--t2);font-size:13px;margin-top:10px}
+.kv b{font-weight:500;color:var(--text)}
+.ghost{position:absolute;z-index:6;display:flex;gap:6px;align-items:center;background:var(--accs);padding:3px 9px 3px 4px;border-radius:9px;font-size:13px;opacity:.95}
+.note{max-width:1240px;margin:14px auto 0;font-size:13px;line-height:1.55;background:rgba(255,255,255,.6);border-radius:14px;padding:12px 16px}
+.dark .note{background:rgba(22,24,40,.6)}
+.note li{margin:2px 0}
+
+/* A: tinted folder */
+.L-tint .item .ic.fold.tg{background:linear-gradient(color-mix(in srgb,var(--tc) 55%,#fff),var(--tc))}
+.L-tint .item .ic.doc.tg{border-color:var(--tc);box-shadow:inset 0 -6px 0 color-mix(in srgb,var(--tc) 80%,transparent)}
+.L-tint .item .ic.tg{position:relative}
+.L-tint .item .ic.tg .more{position:absolute;right:-6px;bottom:-5px}
+.L-tint .mini.tg{background:var(--tc)}
+/* B: badge */
+.item .ic{position:relative}
+.L-badge .item .ic .more,.L-tint .item .ic .more{display:flex}
+.more{display:none}
+.more i{width:15px;height:15px;border-radius:50%;border:2px solid var(--glass);margin-left:-6px;box-shadow:0 1px 3px rgba(0,0,0,.25)}
+.L-badge .item .ic .more{position:absolute;right:-7px;top:-6px}
+/* C: pill */
+.L-pill .item .nm.tg span:last-child{background:color-mix(in srgb,var(--tc) 22%,transparent);border-radius:7px;padding:0 7px;box-shadow:inset 3px 0 0 var(--tc)}
+.L-pill .item.sel .nm.tg span:last-child{background:var(--acc)}
+/* D: glow */
+.L-glow .item .ic.tg{box-shadow:0 0 0 2px color-mix(in srgb,var(--tc) 70%,transparent),0 6px 22px color-mix(in srgb,var(--tc) 55%,transparent)}
+.L-glow .item.tgi{background:radial-gradient(ellipse at 50% 40%,color-mix(in srgb,var(--tc) 18%,transparent),transparent 70%)}
+.L-dots .tags{display:inline-flex}
+.tags{display:none}
+.L-dots .tags,.L-pill .tags{display:inline-flex}
+td .tags{display:inline-flex}
+
+/* macOS 26: folder in the tag's colour, tab lighter, dots after the name */
+.L-mac .item .ic.fold{background:none!important;width:82px;height:64px}
+.L-mac .item .ic.fold::before{content:"";position:absolute;left:4px;top:4px;width:30px;height:12px;border-radius:5px 5px 0 0;background:color-mix(in srgb,var(--fc) 70%,#fff)}
+.L-mac .item .ic.fold::after{content:"";position:absolute;left:4px;right:4px;top:12px;bottom:4px;border-radius:7px;background:linear-gradient(color-mix(in srgb,var(--fc) 72%,#fff),var(--fc));box-shadow:inset 0 1px 0 rgba(255,255,255,.55),0 2px 4px rgba(0,0,0,.12)}
+.L-mac .item .ic.doc.tg{box-shadow:inset 0 -5px 0 var(--tc)}
+.L-mac .item .nm .after{display:inline-flex;margin-left:4px;flex:none}
+.L-mac .item .nm .after i{width:10px;height:10px;border-radius:50%;border:1.5px solid var(--glass);margin-left:-4px;display:block}
+.L-mac .item .nm .after i:first-child{margin-left:0}
+.after{display:none}
+.L-mac .mini.tgm{background:linear-gradient(color-mix(in srgb,var(--fc) 70%,#fff),var(--fc))}
+
+/* macOS 26 as in Finder: two-layer folder (darker back with tab, lighter front), dots BEFORE the name */
+.L-mac .item .ic.fold::before{left:6px;top:4px;width:auto;right:6px;height:40px;border-radius:7px;background:color-mix(in srgb,var(--fc) 82%,#000);clip-path:polygon(0 0,38% 0,46% 22%,100% 22%,100% 100%,0 100%)}
+.L-mac .item .ic.fold::after{left:6px;right:6px;top:16px;bottom:4px;border-radius:7px;background:linear-gradient(color-mix(in srgb,var(--fc) 70%,#fff),var(--fc));box-shadow:0 2px 5px rgba(0,0,0,.18)}
+.L-mac .item .nm .before{display:inline-flex;margin-right:5px;flex:none}
+.L-mac .item .nm .before i{width:10px;height:10px;border-radius:50%;border:1.5px solid var(--glass);margin-left:-4px;display:block}
+.L-mac .item .nm .before i:first-child{margin-left:0}
+.L-mac .item .nm{background:none}
+.L-mac .item.sel .nm{background:rgba(120,120,140,.22);border-radius:7px;padding:0 7px}
+.L-mac .item.sel .nm span:not(.before){background:none!important;color:inherit!important;padding:0!important}
+.L-mac .item.sel .ic{outline:none;background-color:transparent}
+.L-mac .item.sel{background:rgba(120,120,140,.12)}
+.before{display:none}
+</style>
+<body>
+<div class="bar">
+  <h1>Файлы · теги как в macOS</h1>
+  <div class="seg" id="theme"><button aria-pressed="true" data-t="light">Светлая</button><button data-t="dark">Тёмная</button></div>
+  <span style="font-size:13px">Вид тега:</span><div class="seg" id="look"><button aria-pressed="true" data-l="mac">macOS 26</button><button data-l="tint">А · Цвет папки</button><button data-l="badge">Б · Значок на углу</button><button data-l="pill">В · Цветная подпись</button><button data-l="glow">Г · Сияние</button></div>
+</div>
+<div class="scen" id="scen"></div>
+<div class="story" id="story"></div>
+<div class="win" id="win"></div>
+<div class="note">
+  <b>Что за этим стоит</b>
+  <ul>
+    <li><b>Где живёт тег</b> — в самом файле, атрибут <code>user.xdg.tags</code> (стандарт freedesktop, его же читает KDE Dolphin). Копия, перенос, архив tar и «Вернуть из корзины» тег сохраняют.</li>
+    <li><b>Набор тегов</b> — 7 цветных, как в macOS (Красный, Оранжевый, Жёлтый, Зелёный, Синий, Фиолетовый, Серый), плюс любые свои имена; свои — без цвета или с цветом. Порядок и видимость в боковой панели меняются перетаскиванием и меню.</li>
+    <li><b>Страница тега</b> — все файлы с этим тегом из домашней папки и подключённых дисков, с колонкой «Где». Быстро: Файлы держат маленький индекс (<code>~/.local/share/nova/tags</code>), фоновый поток сверяет его с атрибутами при открытии страницы. Опроса нет.</li>
+    <li><b>Поиск</b> — пишешь «тег» или имя тега, в подсказке выбираешь тег: он встаёт фишкой в строку, дальше можно уточнить текстом. Две фишки — файлы с обоими тегами.</li>
+    <li><b>Клавиши</b>: ⌃1…⌃7 ставят/снимают цветной тег у выделенного, как в Finder; ⌃0 снимает все.</li>
+  </ul>
+</div>
+<script>
+const C={red:['Красный','#F0605A'],orange:['Оранжевый','#EDA23F'],yellow:['Жёлтый','#E6C440'],green:['Зелёный','#4CB86A'],blue:['Синий','#4B8BF0'],violet:['Фиолетовый','#8C6BE8'],gray:['Серый','#9A9CA8']};
+const ORDER=['red','orange','yellow','green','blue','violet','gray'];
+const custom=[['Работа',null],['Отпуск 2026','#4CB86A']];
+const dots=t=>t.length?`<span class="tags">${t.map(k=>`<i style="background:${C[k]?C[k][1]:k}"></i>`).join('')}</span>`:'';
+const FILES=[
+ {n:'Проекты',f:1,t:['green']},
+ {n:'brain-thumbs-test',f:1,t:['red']},{n:'NovaOS Tests',f:1,t:[]},{n:'novaos-archive',f:1,t:['blue','gray']},
+ {n:'NovaOS-bugs',f:1,t:['red','orange']},{n:'novaos-pr-sound-programs',f:1,t:[]},{n:'Снимки экрана',f:1,t:[]},
+ {n:'план.pdf',f:0,t:['violet'],e:'PDF'},{n:'смета.xlsx',f:0,t:['green','orange','red'],e:'XLS'},
+];
+function side(on,drop){
+ const fav=[['◷','Недавние'],['⌂','demo'],['‹›','projects'],['▭','Рабочий стол'],['▯','Документы'],['↓','Загрузки'],['▣','Изображения'],['♫','Музыка'],['▦','Видео']];
+ const tagNav=ORDER.map(k=>`<div class="nav ${on===k?'on':''} ${drop===k?'drop':''}"><span class="dotb" style="background:${C[k][1]}"></span>${C[k][0]}</div>`).join('')
+  + custom.map(([n,c])=>`<div class="nav ${on===n?'on':''}"><span class="dotb ${c?'':'ring'}" style="background:${c||'none'}"></span>${n}</div>`).join('')
+  + `<div class="nav" style="color:var(--t2)"><span class="ic">⋯</span>Все теги…</div>`;
+ return `<div class="side"><div class="gt">Избранное <span>⌄</span></div>${fav.map(([i,n])=>`<div class="nav ${on===n?'on':''}"><span class="ic">${i}</span>${n}</div>`).join('')}
+ <div class="gt">Места <span>⌄</span></div><div class="nav"><span class="ic">▭</span>Компьютер</div><div class="nav"><span class="ic">🗑</span>Корзина</div>
+ <div class="gt">Теги <span>⌄</span></div>${tagNav}</div>`;
+}
+function grid(sel,files=FILES){
+ return `<div class="grid">${files.map((f,i)=>`<div class="item ${sel===i?'sel':''} ${f.t.length?'tgi':''}" style="--tc:${f.t.length?C[f.t[0]][1]:'transparent'};--fc:${f.t.length?C[f.t[f.t.length-1]][1]:'#4E8DF0'}"><div class="ic ${f.f?'fold':'doc'} ${f.t.length?'tg':''}">${f.f?'':f.e}${f.t.length&&look!=='mac'?`<span class="more">${(look==='tint'?f.t.slice(1):f.t).map(k=>`<i style="background:${C[k][1]}"></i>`).join('')}</span>`:''}</div><div class="nm ${f.t.length?'tg':''}">${look==='pill'||look==='mac'?'':dots(f.t)}${look==='mac'&&f.t.length?`<span class="before">${f.t.map(k=>`<i style="background:${C[k][1]}"></i>`).join('')}</span>`:''}<span>${f.n}</span></div></div>`).join('')}</div>`;
+}
+function tb(title,search=''){
+ return `<div class="tb"><div class="btn">‹</div><div class="btn">›</div><div class="t">${title}</div><div class="btn">⊞</div><div class="btn">⋯</div><div class="search ${search?'f':''}">⌕ ${search||'<span style="color:var(--t3)">Поиск</span>'}</div></div>`;
+}
+const S={
+ grid:{name:'Точки у файлов',story:'Цветные точки стоят перед именем во всех видах: значки, список, колонки. До трёх точек, дальше — ещё одна серая «+». В боковой панели — семь цветных тегов и свои.',
+  html:()=>side('Изображения')+`<div class="main">${tb('Изображения')}<div class="content">${grid(-1)}</div><div class="status"><span>⌂ demo › Изображения</span><span>8 объектов · 1,24 ТБ доступно</span></div></div>`},
+ menu:{name:'Меню: поставить тег',story:'Правый щелчок по файлу или группе: под «Свойства» — ряд цветных кружков, как в Finder. Наведение показывает «Добавить тег „Красный“». Галочка — у всех выделенных есть, черта — у части. «Теги…» открывает поле со своими тегами.',
+  html:()=>side('Изображения')+`<div class="main">${tb('Изображения')}<div class="content">${grid(3)}<div class="menu" style="left:390px;top:40px"><div class="mi">Открыть</div><div class="mi">Открыть в новой вкладке</div><div class="sep"></div><div class="mi">Свойства<span class="k">⌘I</span></div><div class="mi">Переименовать</div><div class="mi">Копировать<span class="k">⌘C</span></div><div class="mi">Добавить в боковое меню</div><div class="sep"></div><div class="tagrow">${ORDER.map(k=>`<b style="background:${C[k][1]}" class="${k==='red'||k==='orange'?'on':''} ${k==='green'?'hov':''}"></b>`).join('')}</div><div class="hint">Добавить тег «Зелёный»</div><div class="mi">Теги…</div><div class="sep"></div><div class="mi">В корзину<span class="k">⌘⌫</span></div></div></div><div class="status"><span>⌂ demo › Изображения</span><span>Выбрано 1 из 8</span></div></div>`},
+ drop:{name:'Перетащить на тег',story:'Файл перетаскивают на тег в боковой панели — тег ставится, файл никуда не едет. Строка тега подсвечивается, как папка при переносе.',
+  html:()=>side('Изображения','green')+`<div class="main">${tb('Изображения')}<div class="content">${grid(1)}</div><div class="status"><span>⌂ demo › Изображения</span><span>Выбрано 1 из 8</span></div></div><div class="ghost" style="left:120px;top:560px"><span class="mini"></span>NovaOS Tests</div>`},
+ page:{name:'Страница тега',story:'Щелчок по тегу в боковой панели: все файлы с этим тегом, откуда бы они ни были. Список с колонкой «Где»; двойной щелчок по пути открывает папку с выделенным файлом. Вид можно переключить на значки.',
+  html:()=>side('red')+`<div class="main">${tb('<span class="dotb" style="background:#F0605A"></span>Красный')}<div class="content"><table><tr><th>Имя</th><th>Где</th><th>Изменён</th><th>Размер</th></tr>
+  ${[['brain-thumbs-test',1,['red'],'~/Изображения','сегодня, 11:20','—'],['NovaOS-bugs',1,['red','orange'],'~/Изображения','вчера, 18:02','—'],['смета.xlsx',0,['green','orange','red'],'~/Изображения','12 нояб.','48 КБ'],['договор аренды.pdf',0,['red'],'~/Документы/Квартира','3 нояб.','1,2 МБ'],['release-notes.md',0,['red','blue'],'~/projects/NovaOS/docs','сегодня, 09:41','6 КБ']].map(([n,f,t,p,d,s])=>`<tr><td class="n"><span class="mini ${f?'tgm':'doc'}" style="--fc:${C[t[t.length-1]][1]}"></span>${dots(t)}${n}</td><td class="path">${p}</td><td class="path">${d}</td><td class="path">${s}</td></tr>`).join('')}</table></div><div class="status"><span>Тег «Красный»</span><span>5 объектов</span></div></div>`},
+ search:{name:'Поиск по тегам',story:'В поиске начинают писать имя тега — подсказка предлагает «Тег: …». Выбранный тег встаёт фишкой; можно добавить второй тег (файлы с обоими) и уточнить текстом. Где искать — переключатель «Здесь / Везде», как в Finder.',
+  html:()=>side('Изображения')+`<div class="main"><div class="tb"><div class="btn">‹</div><div class="btn">›</div><div class="t">Поиск</div><div class="search f"><span class="chip"><span class="dotb" style="background:#F0605A"></span>Красный</span> ор<span style="border-left:1.5px solid var(--acc);height:16px"></span>
+  <div class="sugg"><div class="gt">Теги</div><div class="mi h"><span class="dotb" style="background:#EDA23F"></span>Тег: Оранжевый</div><div class="gt">Имя</div><div class="mi">⌕ Имя содержит «ор»</div></div></div></div>
+  <div style="padding:0 22px 8px;display:flex;gap:6px"><div class="seg"><button aria-pressed="false">Здесь</button><button aria-pressed="true">Везде</button></div></div>
+  <div class="content">${grid(-1,[FILES[3],FILES[7]])}</div><div class="status"><span>Красный и «ор» везде</span><span>2 объекта</span></div></div>`},
+ info:{name:'Свойства: теги',story:'В «Свойствах» (⌘I) — поле тегов: фишки, ввод с подсказкой, Enter создаёт новый свой тег. ⌫ в пустом поле снимает последний.',
+  html:()=>side('Изображения')+`<div class="main">${tb('Изображения')}<div class="content">${grid(7)}</div><div class="status"><span>⌂ demo › Изображения</span><span>Выбрано 1 из 8</span></div></div>
+  <div class="panel"><h3>смета.xlsx</h3><div style="color:var(--t2);font-size:12.5px">Таблица · 48 КБ</div><div class="lbl">Теги</div><div class="field"><span class="chip"><span class="dotb" style="background:#4CB86A"></span>Зелёный</span><span class="chip"><span class="dotb" style="background:#EDA23F"></span>Оранжевый</span><span class="chip"><span class="dotb" style="background:#F0605A"></span>Красный</span><input placeholder="Добавить тег"></div>
+  <div class="kv"><span>Где</span><b>~/Изображения</b><span>Изменён</span><b>12 ноября, 14:03</b><span>Права</span><b>чтение и запись</b></div></div>`},
+ manage:{name:'Меню тега в боковой панели',story:'Правый щелчок по тегу: переименовать (меняется у всех файлов), сменить цвет, убрать из боковой панели (тег остаётся) или удалить (снимается со всех файлов — с вопросом и числом файлов).',
+  html:()=>side('Работа')+`<div class="main">${tb('Работа')}<div class="content"><div class="path" style="padding:30px">Пока ни одного файла с тегом «Работа». Поставьте его из меню файла или перетащите файл на тег.</div></div><div class="status"><span>Тег «Работа»</span><span>0 объектов</span></div></div>
+  <div class="menu" style="left:150px;top:560px"><div class="mi">Открыть в новой вкладке</div><div class="sep"></div><div class="mi">Переименовать «Работа»</div><div class="tagrow">${ORDER.map(k=>`<b style="background:${C[k][1]}"></b>`).join('')}<b class="on" style="background:none;border:1.5px solid var(--t3);color:var(--t2)"></b></div><div class="hint">Цвет тега</div><div class="sep"></div><div class="mi">Убрать из боковой панели</div><div class="mi" style="color:#D84D63">Удалить тег «Работа»…</div></div>`},
+};
+let cur='grid',look='mac';
+function render(){const w=document.getElementById('win');w.className='win L-'+look;w.innerHTML=S[cur].html();document.getElementById('story').textContent=S[cur].story;
+ document.getElementById('scen').innerHTML=Object.entries(S).map(([k,s])=>`<button data-k="${k}" aria-pressed="${k===cur}">${s.name}</button>`).join('');}
+document.getElementById('scen').onclick=e=>{const k=e.target.dataset.k;if(k){cur=k;render();}};
+document.getElementById('theme').onclick=e=>{const t=e.target.dataset.t;if(!t)return;document.body.classList.toggle('dark',t==='dark');[...e.currentTarget.children].forEach(b=>b.setAttribute('aria-pressed',b===e.target));};
+document.getElementById('look').onclick=e=>{const l=e.target.dataset.l;if(!l)return;look=l;[...e.currentTarget.children].forEach(b=>b.setAttribute('aria-pressed',b===e.target));render();};
+render();
+</script>
+</body>
+</html>

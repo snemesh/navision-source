@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""A copy of NovaOS never changes the machine's «Полный доступ» (#1645).
+
+On a headless NovaOS of its own, whose nova-comp is a copy in the check's
+folder next to a fake `nova-sudo` that only writes down that it was run
+(`nova_launch::sibling`): so even a build without the fix never reaches the
+real `nova-sudo`, and nothing of /etc is touched by this check.
+- the Settings action «Полный доступ к системе» the other way round from
+  how the machine has it, over the control socket (as the Settings app sends it) → the fake `nova-sudo` is
+  never run, the switch is not left waiting for a password, and the log
+  says why nothing changed (`nova_root::full::COPY_REFUSED`);
+- the copy is started with NOVA_MACHINE_SESSION=1 in its environment, as a
+  check run by an agent of the user's session inherits it: the copy takes
+  that mark off itself;
+- /etc/novaos/agent-full-access is there (or not) after as before.
+
+    cargo build --release --workspace --bins
+    scripts/check-full-access-copy [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/), NOVA_CTL overrides
+nova-ctl. Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1). The desktop
+runs in a private XDG_RUNTIME_DIR and config home: the desktop on the
+monitor is never touched.
+"""
+
+import os
+import shutil
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FLAG = "/etc/novaos/agent-full-access"
+# Said by the compositor when the command did not change it
+# (crates/nova-comp/src/agent/full_access.rs) and why (nova_root::full).
+REFUSED = "полный доступ меняет только сеанс на мониторе машины"
+
+
+def copy_with_fake_sudo(release, folder):
+    """nova-comp copied into `folder`/bin beside a fake nova-sudo; the
+    other programs it starts as siblings link to the build's."""
+    bin_dir = os.path.join(folder, "bin")
+    os.makedirs(bin_dir)
+    for name in os.listdir(release):
+        src = os.path.join(release, name)
+        if name.startswith("nova-") and os.path.isfile(src) and os.access(src, os.X_OK) and name not in ("nova-comp", "nova-sudo"):
+            os.symlink(src, os.path.join(bin_dir, name))
+    shutil.copy2(os.path.join(release, "nova-comp"), os.path.join(bin_dir, "nova-comp"))
+    said = os.path.join(folder, "nova-sudo-ran")
+    with open(os.path.join(bin_dir, "nova-sudo"), "w") as f:
+        f.write("#!/bin/sh\nprintf '%%s\\n' \"$@\" >> '%s'\necho 'поддельный nova-sudo: ничего не сделано' >&2\nexit 1\n" % said)
+    os.chmod(os.path.join(bin_dir, "nova-sudo"), 0o755)
+    return os.path.join(bin_dir, "nova-comp"), said
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-full-access-copy-")
+    os.makedirs(out, exist_ok=True)
+    sys.path.insert(0, HERE)
+    import headless_desk  # noqa: E402  (NOVA_COMP is read when it loads)
+    if not os.path.exists(os.path.join(headless_desk.RELEASE, "nova-comp")):
+        headless_desk.skip("nova-comp is not built (%s)" % headless_desk.RELEASE)
+    comp, said = copy_with_fake_sudo(headless_desk.RELEASE, os.path.join(out, "copy"))
+    headless_desk.COMP = comp
+    from headless_desk import UI_WAIT, Checks, Desk, wait_for  # noqa: E402
+    from settings_inventory import Conn  # noqa: E402
+
+    flag_was = os.path.lexists(FLAG)
+    checks = Checks()
+    d = Desk("fa%d" % os.getpid(), out, env={"NOVA_MACHINE_SESSION": "1"})
+    try:
+        environ = open("/proc/%d/environ" % d.comp.pid, "rb").read().split(b"\0")
+        checks.check(b"NOVA_MACHINE_SESSION=1" in environ, "the copy started with the session's mark, as an agent's check would")
+        conn = Conn(d)
+
+        def full_access():
+            r = conn.ask({"op": "settings_model", "section": "assistant"}) or {}
+            return ((r.get("model") or {}).get("model") or {}).get("full_access")
+
+        start = full_access()
+        if not checks.check(start is not None, "Помощник's model has «Полный доступ»: %s" % start):
+            start = {"on": False}
+        # The one press that would change something: the other way round.
+        for on in [not start["on"]]:
+            r = conn.ask({"op": "settings_action", "action": {"Assistant": {"FullAccess": on}}})
+            checks.check(r and r.get("kind") == "ok", "«Полный доступ» %s is done: %s" % ("on" if on else "off", r))
+            settled = wait_for(lambda: (lambda m: m if m and not m["pending"] else None)(full_access()), limit=UI_WAIT)
+            checks.check(settled is not None and settled["on"] == start["on"], "it stays as the machine has it, not waiting: %s" % settled)
+        conn.close()
+        checks.check(not os.path.exists(said), "nova-sudo was never run (%s)" % (open(said).read().strip() if os.path.exists(said) else "-"))
+        log = open(d.log_path, encoding="utf-8", errors="replace").read()
+        checks.check(REFUSED in log, "the log says a copy does not change it")
+    finally:
+        d.close()
+    checks.check(os.path.lexists(FLAG) == flag_was, "%s is as it was (%s)" % (FLAG, "there" if flag_was else "absent"))
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

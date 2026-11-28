@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# NovaOS's login screen: greetd runs this as its greeter, as the user
+# _greetd (/etc/greetd/novaos.toml, docs/adr/0003-login-window.md). The
+# compositor comes up on its own lock screen with the machine's people;
+# the password goes to greetd, which opens the session (`novaos`) on this
+# console once the compositor has left. Its log goes to the journal:
+#   journalctl -t nova-greeter
+set -eu
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+export XDG_SESSION_TYPE=wayland
+export RUST_LOG="${RUST_LOG:-info,smithay=warn}"
+set -- "$ROOT/target/release/nova-comp" --greeter --session /usr/local/bin/novaos --backend udev --tokens "$ROOT/design/tokens.json"
+if command -v systemd-cat >/dev/null 2>&1; then
+    exec systemd-cat --identifier=nova-greeter -- "$@"
+fi
+exec "$@"

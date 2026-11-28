@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check how a segment's plate moves to a new choice against a headless
+NovaOS (the UI kit's «Сегменты»), in the shell and in NovaOS's own apps:
+
+- Settings → Стол и Док: «Выкл.» clicked, the plate under «Всегда» slides
+  over to it: midway it is between the two, stretched wider than either,
+  and then it lies under «Выкл.»; with less motion it dissolves instead:
+  midway both places show some of it;
+- Files: ⌘3 shows the columns, and the plate of the toolbar's views slides
+  from the icons' segment to theirs, stretched on its way; with less
+  motion it dissolves;
+- Disks: in «Разметить диск» «Без разметки» clicked, the plate under «GPT»
+  slides over to it (the window says where its segments are, as
+  `NOVA_DISKS_PROBE` has it, over the fake disks).
+
+Each change is read in every frame the compositor drew (`nova-comp
+--frames`), with motion moving by frames drawn, the compositor's and the
+apps' (NOVA_MOTION_FRAMES, nova_anim::clock): each step of the plate is a
+frame of its app, so a frame written, on any runner. On the clock a loaded
+runner drew the motion over between two pictures (run 43140948447), and
+pictures taken as it went caught only its start on a slow one (run
+43202292144). A step waits for the app to come to rest (its process idle, a
+starved one counts as busy) instead of a guessed time. The frames caught
+midway are kept
+in OUT_DIR as `slide-mid.png`, `dissolve-mid.png`, `files-slide-mid.png`,
+`files-dissolve-mid.png` and `disks-slide-mid.png`.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-files-app -p nova-disks-app --bins
+    scripts/check-segments [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL, NOVA_FILES and NOVA_DISKS name them. Needs a GPU render node.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_png import Png, write_png  # noqa: E402
+from headless_desk import RawFrame, drop_written, frames_env, written  # noqa: E402
+import headless_wait  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+FILES = os.environ.get("NOVA_FILES") or os.path.join(TARGET, "release", "nova-files")
+DISKS = os.environ.get("NOVA_DISKS") or os.path.join(TARGET, "release", "nova-disks")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-segments-")
+os.makedirs(OUT, exist_ok=True)
+SIZE = (1920, 1080)
+# Settings → Стол и Док at 1920×1080, scale 1: the dock's segments are
+# found by what they do (`nova-ctl hits`); a row across their plates this
+# far under their middle, under the labels.
+ROW_BELOW = 9
+# Brighter than this is the plate; the groove is darker.
+PLATE = 244
+# Files at this frame; its views' plate lies 13..37 px down its body, the
+# icon on it ends at 32: a row under the icon, and a plate brighter than
+# its groove (about 246 to 223).
+FILES_AT = (100, 100, 1100, 700)
+FILES_ROW = 33
+FILES_PLATE = 236
+# Disks: the empty WD disk, and its table's plate: a row under the labels,
+# down from the segment's top, and a plate brighter than its groove (about
+# 250 to 235; the sheet around the groove is brighter still).
+WD = 'Row(Drive(ObjectId("/org/freedesktop/UDisks2/drives/WD_BLACK_SN7100_2TB_25453Q806284")))'
+DISKS_ROW = 21
+DISKS_PLATE = 244
+
+# How long the Settings app may take to open and tell its hits: ~0.3 s on
+# the build server, seconds under llvmpipe on a loaded runner. Waited only
+# until they come; past it the check says what it waited for.
+SETTINGS_WAIT = 30.0
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Own(headless_wait.Activity):
+    """The work of process `root` itself and its children."""
+
+    def tree(self):
+        return [self.root] + super().tree()
+
+
+class Desktop:
+    """A headless NovaOS of its own at scale 1 with `settings`, started
+    with `args` and the variables `extra`; every frame it draws is written
+    to its folder of frames (`--frames`), read back by [`Desktop::burst`]."""
+
+    def __init__(self, name, settings, args=(), extra=None):
+        self.name = name
+        self.socket = "wayland-segcheck-%s-%d" % (name, os.getpid())
+        self.home = tempfile.mkdtemp(prefix="check-segments-home-")
+        for d in ("config/nova", "state", "cache"):
+            os.makedirs(os.path.join(self.home, d))
+        with open(os.path.join(self.home, "config", "nova", "settings.json"), "w") as f:
+            f.write(settings)
+        env = dict(os.environ)
+        for key in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(key, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, HOME=self.home, XDG_CONFIG_HOME=os.path.join(self.home, "config"),
+                   XDG_STATE_HOME=os.path.join(self.home, "state"), XDG_CACHE_HOME=os.path.join(self.home, "cache"), **(extra or {}))
+        # Motion by frames drawn, the compositor's and the apps'
+        # (nova_anim::clock), and every frame written: each step of a
+        # plate's motion is a frame of the app, so a frame of the
+        # compositor, on any runner. Pictures taken as it goes caught the
+        # start or nothing on a slow one (run 43202292144).
+        env.update(frames_env())
+        self.frames = os.path.join(OUT, name + "-frames")
+        shutil.rmtree(self.frames, True)
+        os.makedirs(self.frames)
+        self.log = open(os.path.join(OUT, name + "-nova-comp.log"), "w")
+        cmd = [COMP, "--backend", "headless", "--size", "%dx%d" % SIZE, "--scale", "1", "--frames", self.frames, *args]
+        self.comp = subprocess.Popen(cmd, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        path = os.path.join(RUNTIME, "nova", "comp-%s.sock" % self.socket)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket, NOVA_COMP_SOCKET=path)
+        self.apps = []
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        self.rest()
+
+    def rest(self, app_id=None):
+        """Until what the last step set going is over. The app's motion
+        moves by its frames (NOVA_MOTION_FRAMES): it is over when the app
+        neither runs nor waits for a CPU for a while (headless_wait.idle on
+        its process: a starved app is busy, not still — `nova-ctl settle`
+        alone took a starved app's pause for the end, its sheet frozen
+        halfway); then nothing is drawn anew (`nova-ctl settle`)."""
+        w = self.window(app_id) if app_id else None
+        if w and w.get("pid"):
+            try:
+                headless_wait.idle("%s to come to rest" % app_id, activity=Own(w["pid"]))
+            except headless_wait.Stuck as e:
+                check(False, str(e))
+        self.ctl("settle")
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *args], env=self.env, capture_output=True, text=True, timeout=30)
+
+    def shot(self, name):
+        path = os.path.join(OUT, "%s-%s.png" % (self.name, name))
+        self.ctl("screenshot", path)
+        return path, Png(path)
+
+    def drop_frames(self):
+        """Forget the frames written so far: what comes next is the motion."""
+        drop_written(self.frames)
+
+    def burst(self, name, app_id):
+        """Every frame drawn since `drop_frames`, once `app_id` came to rest
+        (the motion over): (path, frame) each, in the order drawn."""
+        self.rest(app_id)
+        return [(f.path, f) for f in written(self.frames)]
+
+    def app(self, argv, app_id, frame):
+        """Starts `argv`, and places its window `app_id` at `frame` once it
+        shows. Returns where its body is on the screen."""
+        log = open(os.path.join(OUT, "%s-%s.log" % (self.name, app_id)), "w")
+        self.apps.append(subprocess.Popen(argv, env=self.env, stdout=log, stderr=subprocess.STDOUT))
+        until = time.time() + 15
+        while self.window(app_id) is None:
+            if time.time() > until:
+                raise SystemExit("%s did not show a window, see %s" % (app_id, log.name))
+            time.sleep(0.1)
+        self.ctl("move", str(self.window(app_id)["id"]), *map(str, frame))
+        self.rest(app_id)
+        w = self.window(app_id)
+        return w.get("content") or w["frame"]
+
+    def window(self, app_id):
+        try:
+            ws = json.loads(self.ctl("windows", "--json").stdout)
+        except (json.JSONDecodeError, subprocess.TimeoutExpired):
+            return None
+        return next((w for w in ws if w.get("app_id") == app_id), None)
+
+    def keys(self, combo):
+        self.ctl("gesture", json.dumps({"kind": "keys", "combo": combo}), "--pace", "instant")
+
+    def close(self):
+        for a in self.apps:
+            a.terminate()
+        self.comp.terminate()
+        self.comp.wait()
+        # A motion's frames are hundreds of MB: only the pictures kept stay.
+        shutil.rmtree(self.frames, True)
+
+
+def bright(png, x, row):
+    return sum(png.rgba(x, row)[:3]) / 3
+
+
+def plate(png, row, span, level):
+    """The plate along `row` within `span`: (left, right) of its longest run
+    brighter than `level`."""
+    best, run = None, None
+    for x in range(int(span[0]), int(span[1])):
+        if bright(png, x, row) >= level:
+            run = (run[0], x) if run else (x, x)
+            if not best or run[1] - run[0] > best[1] - best[0]:
+                best = run
+        else:
+            run = None
+    return best
+
+
+def keep(path, name):
+    if path.endswith(".rgba"):
+        f = RawFrame(path)
+        write_png(os.path.join(OUT, name + ".png"), f.w, f.h, f.raw())
+    else:
+        shutil.copy(path, os.path.join(OUT, name + ".png"))
+
+
+def middle(p):
+    return (p[0] + p[1]) / 2
+
+
+def slid(tag, a, b, frames, row, span, level):
+    """The plate was at `a` and came to rest at `b`: some of `frames` caught
+    it between the two, stretched wider than either."""
+    widest = max(a[1] - a[0], b[1] - b[0])
+    lo, hi = sorted((middle(a), middle(b)))
+    seen = [(path, plate(png, row, span, level)) for path, png in frames]
+    print("        plates: %s" % ", ".join("%s-%s" % p if p else "-" for _, p in seen))
+    between = [(path, p) for path, p in seen if p and lo + 15 < middle(p) < hi - 15]
+    check(bool(between), "%s: caught on its way between the two" % tag)
+    if between:
+        keep(between[0][0], tag + "-mid")
+    stretched = [p for _, p in between if p[1] - p[0] > widest * 1.03]
+    check(bool(stretched), "%s: stretched wider than either choice on its way (%d px at rest)" % (tag, widest))
+
+
+def dissolved(tag, before, after, frames, row, span, level):
+    """The plate lay in `before` and lies in `after`: some of `frames`
+    caught some of it in both places, and none between them."""
+    a, b = plate(before, row, span, level), plate(after, row, span, level)
+    if not (a and b):
+        check(False, "%s: the plates are where they rest: %s, %s" % (tag, a, b))
+        return
+    mid_a, mid_b = int(middle(a)), int(middle(b))
+    lo, hi = bright(after, mid_a, row), bright(before, mid_a, row)
+    seen = [(path, (bright(png, mid_a, row) - lo) / max(1, hi - lo), (bright(png, mid_b, row) - lo) / max(1, hi - lo)) for path, png in frames]
+    print("        old place, new place: %s" % ", ".join("%.2f %.2f" % s[1:] for s in seen))
+    # The old place partly faded and the new one showing: both at once. The
+    # new place may be brighter than its plate all along (the pointer on it
+    # lights it), so only its showing is asked of it.
+    mid = [s for s in seen if 0.1 < s[1] < 0.9 and s[2] > 0.1]
+    check(bool(mid), "%s: caught midway: some of it in both places" % tag)
+    if mid:
+        keep(mid[0][0], tag + "-mid")
+    first, last = sorted((mid_a, mid_b))
+    # A plate between them is a plate wide: the lit rim at the old plate's
+    # edge, over the level for a pixel while it fades, is not one, and
+    # neither is a sliver of the middle choice's own glass caught while
+    # both plates are half gone (plate() then finds the longest of what is left).
+    wide = min(a[1] - a[0], b[1] - b[0]) / 2
+    found = [(os.path.basename(s[0]), plate(RawFrame(s[0]) if s[0].endswith(".rgba") else Png(s[0]), row, span, level)) for s in seen]
+    slid = [(name, p) for name, p in found if p and p[1] - p[0] >= wide and first + 15 < middle(p) < last - 15]
+    check(not slid, "%s: and nothing between them%s" % (tag, "" if not slid else ": %s" % slid))
+
+
+def dock_segments(d):
+    """«Всегда», «Автоскрытие», «Выкл.» of the dock: where to press «Выкл.»,
+    the groove's left and right, and a row across the plates."""
+    # The Settings app starts as a client of its own: its hits come once it
+    # drew, later on a slow machine (llvmpipe) than the second waited above.
+    until = time.time() + SETTINGS_WAIT
+    while True:
+        hits = json.loads(d.ctl("hits", "--json", "Settings(Dock(Dock(").stdout or "[]")
+        if len(hits) >= 3 or time.time() > until:
+            break
+        time.sleep(0.1)
+    if len(hits) < 3:
+        raise SystemExit("no segments of the dock in Settings → Стол и Док: %s" % hits)
+    hits.sort(key=lambda h: h["x"])
+    off = hits[-1]
+    mid = round(off["y"] + off["h"] / 2)
+    return (str(round(off["x"] + off["w"] / 2)), str(mid)), (round(hits[0]["x"]), round(off["x"] + off["w"])), mid + ROW_BELOW
+
+
+def shell_slide():
+    print("Settings: a new choice slides the plate over to it, stretching on its way")
+    d = Desktop("slide", '{"theme": "light", "dock": "always"}', ["--settings", "2"])
+    try:
+        OFF, GROOVE, ROW = dock_segments(d)
+        third = (GROOVE[1] - GROOVE[0]) / 3
+        _, before = d.shot("before")
+        a = plate(before, ROW, GROOVE, PLATE)
+        check(bool(a) and a[0] < GROOVE[0] + third, "the plate lies under «Всегда»: %s" % (a,))
+        # The pointer onto «Выкл.» first, so only the click changes the frame.
+        d.ctl("pointer", *OFF)
+        d.rest("nova-settings")
+        d.drop_frames()
+        d.ctl("pointer", *OFF, "--click")
+        frames = d.burst("slide", "nova-settings")
+        _, after = d.shot("after")
+        b = plate(after, ROW, GROOVE, PLATE)
+        check(bool(b) and b[0] > GROOVE[1] - third, "then under «Выкл.»: %s" % (b,))
+        if a and b:
+            slid("slide", a, b, frames, ROW, GROOVE, PLATE)
+    finally:
+        d.close()
+
+
+def shell_dissolve():
+    print("Settings: with less motion the plate dissolves into its new place")
+    d = Desktop("still", '{"theme": "light", "dock": "always", "motion": false}', ["--settings", "2"])
+    try:
+        OFF, GROOVE, ROW = dock_segments(d)
+        _, before = d.shot("before")
+        d.ctl("pointer", *OFF)
+        d.rest("nova-settings")
+        d.drop_frames()
+        d.ctl("pointer", *OFF, "--click")
+        frames = d.burst("dissolve", "nova-settings")
+        _, after = d.shot("after")
+        dissolved("dissolve", before, after, frames, ROW, GROOVE, PLATE)
+    finally:
+        d.close()
+
+
+def files(name, settings):
+    """A desktop with Files over a small folder, its icons shown. Returns
+    the desktop and the row across the views' plates on the screen."""
+    d = Desktop(name, settings)
+    folder = os.path.join(d.home, "folder")
+    os.makedirs(folder)
+    for i in range(5):
+        open(os.path.join(folder, "f%d.txt" % i), "w").close()
+    body = d.app([FILES, folder], "nova-files", FILES_AT)
+    return d, round(body["y"]) + FILES_ROW, (round(body["x"]), round(body["x"] + body["w"]))
+
+
+def views(before, after, row, across):
+    """Where the views' plates lie on `row`: before ⌘3 and after it, in
+    the span where the two frames differ there (the toolbar's other glass
+    stays as it was)."""
+    changed = [x for x in range(int(across[0]), int(across[1])) if abs(bright(before, x, row) - bright(after, x, row)) > 12]
+    if not changed:
+        return None, None, None
+    span = (changed[0] - 6, changed[-1] + 7)
+    return plate(before, row, span, FILES_PLATE), plate(after, row, span, FILES_PLATE), span
+
+
+def files_slide():
+    print("Files: ⌘3 slides the views' plate from the icons over to the columns")
+    d, row, across = files("files", '{"theme": "light"}')
+    try:
+        _, before = d.shot("before")
+        d.drop_frames()
+        d.keys("ctrl+3")
+        frames = d.burst("slide", "nova-files")
+        _, after = d.shot("after")
+        a, b, span = views(before, after, row, across)
+        check(bool(a) and bool(b) and middle(b) - middle(a) > 60, "the plate moved over two segments: %s → %s" % (a, b))
+        if a and b:
+            slid("files-slide", a, b, frames, row, span, FILES_PLATE)
+    finally:
+        d.close()
+
+
+def files_dissolve():
+    print("Files: with less motion the views' plate dissolves")
+    d, row, across = files("files-still", '{"theme": "light", "motion": false}')
+    try:
+        _, before = d.shot("before")
+        d.drop_frames()
+        d.keys("ctrl+3")
+        frames = d.burst("dissolve", "nova-files")
+        _, after = d.shot("after")
+        _, _, span = views(before, after, row, across)
+        if not span:
+            check(False, "files-dissolve: ⌘3 changed the toolbar")
+            return
+        dissolved("files-dissolve", before, after, frames, row, span, FILES_PLATE)
+    finally:
+        d.close()
+
+
+def regions(probe):
+    """What «Диски» reports it shows: each region and what it does."""
+    try:
+        text = open(probe).read()
+    except FileNotFoundError:
+        return []
+    out = []
+    for line in text.splitlines():
+        kind, _, rest = line.partition(" ")
+        if kind == "hit":
+            x, y, w, h, act = rest.split(" ", 4)
+            out.append((float(x), float(y), float(w), float(h), act))
+    return out
+
+
+def disks_slide():
+    print("Disks: a sheet's plate slides to a new choice")
+    probe = os.path.join(OUT, "disks-probe.txt")
+    if os.path.exists(probe):
+        os.remove(probe)
+    d = Desktop("disks", '{"theme": "light"}', extra=dict(NOVA_DISKS_FAKE="instant", NOVA_DISKS_PROBE=probe))
+    try:
+        body = d.app([DISKS], "nova-disks", (40, 40, 1400, 940))
+
+        def at(act, timeout=8):
+            until = time.time() + timeout
+            while time.time() < until:
+                hit = next((h for h in regions(probe) if h[4] == act), None)
+                if hit:
+                    return hit
+                time.sleep(0.05)
+            return None
+
+        def click(act):
+            hit = at(act)
+            if hit is None:
+                check(False, "a region does %s" % act)
+                return False
+            d.ctl("pointer", "%.1f" % (body["x"] + hit[0] + hit[2] / 2), "%.1f" % (body["y"] + hit[1] + hit[3] / 2), "--click")
+            d.rest("nova-disks")
+            return True
+
+        if not (click(WD) and click("Partition") and at("Choose(Table(2))")):
+            return
+        # The sheet slides down; then its segments stay where they are.
+        d.rest("nova-disks")
+        segs = [at("Choose(Table(%d))" % i) for i in range(3)]
+        row = round(body["y"] + segs[0][1]) + DISKS_ROW
+        span = (round(body["x"] + segs[0][0]), round(body["x"] + segs[2][0] + segs[2][2]))
+        _, before = d.shot("before")
+        a = plate(before, row, span, DISKS_PLATE)
+        check(bool(a) and abs(middle(a) - (body["x"] + segs[0][0] + segs[0][2] / 2)) < 6, "the plate lies under «GPT»: %s" % (a,))
+        # The pointer onto «Без разметки» first, so only the click changes the frame.
+        target = ("%.1f" % (body["x"] + segs[2][0] + segs[2][2] / 2), "%.1f" % (body["y"] + segs[2][1] + segs[2][3] / 2))
+        d.ctl("pointer", *target)
+        d.rest("nova-disks")
+        d.drop_frames()
+        d.ctl("pointer", *target, "--click")
+        frames = d.burst("slide", "nova-disks")
+        _, after = d.shot("after")
+        b = plate(after, row, span, DISKS_PLATE)
+        check(bool(b) and abs(middle(b) - (body["x"] + segs[2][0] + segs[2][2] / 2)) < 6, "then under «Без разметки»: %s" % (b,))
+        if a and b:
+            slid("disks-slide", a, b, frames, row, span, DISKS_PLATE)
+    finally:
+        d.close()
+
+
+def main():
+    for path in (COMP, CTL, FILES, DISKS):
+        if not os.path.exists(path):
+            raise SystemExit("%s is missing: cargo build --release -p nova-comp -p nova-ctl -p nova-files-app -p nova-disks-app --bins" % path)
+    shell_slide()
+    shell_dissolve()
+    files_slide()
+    files_dissolve()
+    disks_slide()
+    print("frames and logs in", OUT)
+    if failures:
+        print("%d check(s) failed" % len(failures))
+        sys.exit(1)
+    print("all good")
+
+
+if __name__ == "__main__":
+    main()

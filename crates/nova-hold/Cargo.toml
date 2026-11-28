@@ -1,0 +1,20 @@
+[package]
+name = "nova-hold"
+description = "Holds the NovaOS session: the Wayland socket stays open while the compositor restarts or crashes, and the compositor is started again"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+drm = "0.14"
+libc = "0.2"
+nova-panic.workspace = true
+nova-paths.workspace = true
+signal-hook = "0.4"
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[dev-dependencies]
+libseat = "0.2"
+
+[lints]
+workspace = true

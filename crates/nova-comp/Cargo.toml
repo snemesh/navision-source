@@ -1,0 +1,111 @@
+[package]
+name = "nova-comp"
+description = "NovaOS Wayland compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nova-comp"
+path = "src/main.rs"
+
+[dependencies]
+nova-paths.workspace = true
+nova-watch.workspace = true
+nova-words.workspace = true
+nova-auth.workspace = true
+nova-panic.workspace = true
+nova-envguard = { path = "../nova-envguard" }
+nova-agent = { path = "../nova-agent" }
+nova-agent-shell = { path = "../nova-agent-shell" }
+nova-voice = { path = "../nova-voice" }
+nova-voice-shell = { path = "../nova-voice-shell" }
+# Files as the picker of a voice sample (Settings → Голос).
+nova-pick = { path = "../nova-pick" }
+nova-packages = { path = "../nova-packages" }
+nova-child = { path = "../nova-child" }
+nova-system = { path = "../nova-system" }
+nova-media = { path = "../nova-media" }
+# Игровой режим: the service, its steps and its sleep (game/).
+nova-game = { path = "../nova-game" }
+nova-tray = { path = "../nova-tray" }
+# The XDG trash, for a screenshot thrown away from its thumbnail.
+nova-files = { path = "../nova-files" }
+nova-frame-protocol = { workspace = true, features = ["server"] }
+nova-xdg-session = { workspace = true, features = ["server"] }
+nova-record = { path = "../nova-record" }
+nova-screenshot = { path = "../nova-screenshot" }
+nova-anim.workspace = true
+nova-apps.workspace = true
+nova-autolayout.workspace = true
+nova-core.workspace = true
+nova-edit.workspace = true
+nova-ipc.workspace = true
+nova-remote-feed = { path = "../nova-remote-feed" }
+nova-remote-protocol = { path = "../nova-remote-protocol" }
+nova-keep = { path = "../nova-keep" }
+nova-motion.workspace = true
+nova-outbox.workspace = true
+nova-ocr.workspace = true
+nova-launch.workspace = true
+nova-cage = { path = "../nova-cage" }
+# Where nova-agentd's host door is, for the programs agents start (agent_spawn.rs).
+nova-host = { path = "../nova-host" }
+# Full access for agents (nova_root::full): uncaged, and the switch in Settings.
+nova-root = { path = "../nova-root" }
+nova-paint.workspace = true
+nova-raster.workspace = true
+nova-theme.workspace = true
+nova-gtk.workspace = true
+nova-render.workspace = true
+nova-search.workspace = true
+nova-settings.workspace = true
+nova-sound = { path = "../nova-sound" }
+nova-shell-live.workspace = true
+nova-shell-ui.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow = "1"
+# Who connected to the control socket (SO_PEERCRED).
+libc = "0.2"
+# `Display::set_default_max_buffer_size` (`programs/wire.rs`, #2095): the feature only
+# unlocks the method of the Rust backend, no libwayland-server is linked.
+wayland-server = { version = "0.31", features = ["libwayland_1_23"] }
+serde.workspace = true
+serde_json.workspace = true
+png = "0.17"
+base64 = "0.23"
+jiff = { workspace = true }
+nova-time = { workspace = true }
+# Asks Xwayland whether X11 clients are left (the version Smithay uses).
+x11rb = { version = "0.13", features = ["res", "sync"] }
+
+# The test clients in examples/ (not shipped): panels, lockers and taskbars
+# of other programs, to check the shell protocols against a headless NovaOS;
+# a screen capture client (capture.rs) for the capture protocols.
+[dev-dependencies]
+nova-xdg-session = { workspace = true, features = ["client"] }
+gbm = { version = "0.18", default-features = false, features = ["drm-support"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[dependencies.smithay]
+version = "0.7"
+default-features = false
+features = [
+    "wayland_frontend",
+    "desktop",
+    "renderer_gl",
+    "backend_egl",
+    "backend_gbm",
+    "backend_drm",
+    "backend_libinput",
+    "backend_udev",
+    "backend_session_libseat",
+    "backend_winit",
+    "xwayland",
+]
+
+[lints]
+workspace = true

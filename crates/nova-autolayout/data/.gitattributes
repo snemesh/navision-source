@@ -1,0 +1,3 @@
+# Made by build.py from word lists: not for reading or review.
+*.words -diff linguist-generated=true
+*.tri binary

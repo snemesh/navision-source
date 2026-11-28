@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that a dispatcher chooses who does its tasks (`crates/nova-mcp/src/
+tools/dispatch/{who,offer}.rs`, `crates/nova-agentd/src/hub/door.rs`): a
+nova-agentd of this checkout on a socket and state of its own (never the
+user's), a project whose dispatcher and tasks run on `scripts/fake-acp-agent`
+(agent «fake-acp»; a second one, «fake-acp-2», is another CLI). The
+dispatcher calls its real tools (`nova-dispatch`, its agent's child, as a
+real agent starts them), through its own door:
+
+- task_agents lists both CLIs with their models and efforts, no e-mail;
+- start_task with a model and an effort: the task's agent is set to them;
+- start_task with another CLI keeps that CLI and model in a project;
+- move_task refuses a task at work («sleep»), and a chat that is the user's;
+- move_task on the stopped task: another model and effort, and its next
+  turn resumes the same ACP session with them (nothing lost);
+- move_task to the other CLI: the task goes on there and the answer says
+  what another CLI does not take over.
+
+    cargo build -p nova-agentd -p nova-mcp
+    scripts/check-dispatch-who [--bin DIR] [OUT_DIR]
+
+DIR: where the binaries are (the newer of target/debug and target/release).
+Needs python3 only: no GPU, no display, no subscription. Exit 0 passed, 1 failed.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_script(name):
+    """A script without the .py suffix as a module (its helpers, not its main)."""
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(SCRIPTS, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+acp = load_script("check-brain-acp")
+# The service started and stopped as the other agentd checks do, with a home of its own (no CLI of the user's).
+promises = load_script("check-agentd-promises")
+Fail, Link, Watch, kind, STEP, FAKE = acp.Fail, acp.Link, acp.Watch, acp.kind, acp.STEP, acp.FAKE
+
+
+class Follow(Watch):
+    """A session's journal from now on: only what comes next is read."""
+
+    def __init__(self, path, sid):
+        self.link = Link(path)
+        self.sid, self.seen, self.backlog = sid, [], []
+        msg = self.link.ask({"op": "attach", "id": sid, "after": 1 << 40})
+        while msg.get("kind") != "attached":
+            msg = self.link.next()
+
+
+def main():
+    args = sys.argv[1:]
+    checks, failed = [], []
+
+    def check(name, ok, detail=""):
+        checks.append((name, ok, detail))
+        print(("ok    " if ok else "FAIL  ") + name + ("" if ok else ": " + detail), flush=True)
+        if not ok:
+            failed.append(name)
+
+    try:
+        bin_dir = acp.bins(args)
+    except Fail as e:
+        print(e)
+        return 1
+    if not os.path.exists(os.path.join(bin_dir, "nova-dispatch")):
+        print("build first: cargo build -p nova-agentd -p nova-mcp (no nova-dispatch in %s)" % bin_dir)
+        return 1
+    out = args[0] if args else tempfile.mkdtemp(prefix="check-dispatch-who-")
+    os.makedirs(out, exist_ok=True)
+    # A short private folder: a socket path has 108 bytes at most.
+    run = tempfile.mkdtemp(prefix="ndw-", dir="/tmp")
+    os.chmod(run, 0o700)
+    home = tempfile.mkdtemp(prefix="check-dispatch-who-home-")
+    config, state, work = (os.path.join(home, d) for d in ("config", "state", "work"))
+    for d in (os.path.join(config, "nova"), state, work):
+        os.makedirs(d)
+    # The fake agent writes its log in a folder of the check's home: in the
+    # cage (nova_cage) the home's own files are read-only (#845), and so is
+    # /tmp when the home lies in it.
+    os.makedirs(os.path.join(home, "log"))
+    log = os.path.join(home, "log", "fake-acp.log")
+    open(log, "w").close()
+    fake = lambda id_, label: {"id": id_, "label": label, "command": shutil.which("python3"), "args": [FAKE],
+                               "env": {"FAKE_ACP_LOG": log}, "modes": {"auto": "yolo"}}
+    with open(os.path.join(config, "nova", "agents.json"), "w") as f:
+        json.dump({"github": "off", "agents": [fake("fake-acp", "Fake ACP"), fake("fake-acp-2", "Fake ACP Two")]}, f)
+    env = dict(os.environ, NOVA_SANDBOX=acp.CAGED, HOME=home, XDG_DATA_HOME=os.path.join(home, "data"), XDG_CONFIG_HOME=config,
+               XDG_STATE_HOME=state, NOVA_AGENT_SOCKET=os.path.join(run, "agent.sock"))
+    sock = env["NOVA_AGENT_SOCKET"]
+    service_log = open(os.path.join(out, "agentd.log"), "w")
+    service = None
+    try:
+        service = promises.start_service(bin_dir, sock, os.path.join(state, "agents"), env, service_log, out)
+        link = Link(sock)
+        roles = {"dispatcher": {"provider": "fake-acp"}, "tasks": {"provider": "fake-acp"}}
+        project = {"id": "", "name": "Кто делает", "folders": [work], "instructions": "", "roles": roles}
+        pid = link.ask({"op": "save_project", "project": project})["project"]["id"]
+        d = link.ask({"op": "dispatcher", "project": pid, "autonomy": "auto"})["id"]
+
+        def tool(name, args=None):
+            """The dispatcher calls its tool `name`: what the tool said (an update's turn between is skipped)."""
+            watch = Follow(sock, d)
+            link.ask({"op": "say", "id": d, "text": "tool dispatch %s %s" % (name, json.dumps(args or {}, ensure_ascii=False))})
+            watch.until("%s by the dispatcher" % name, lambda e: e["type"] == "turn_finished" and "tool" in watch.text())
+            said = watch.text()
+            return said[said.index("tool"):]
+
+        def info(sid):
+            return next(s for s in link.ask({"op": "list"})["sessions"] if s["id"] == sid)
+
+        def logged(method, since=0):
+            """What the fake agents were sent of `method`, from line `since`."""
+            lines = open(log).read().splitlines()[since:]
+            return [m for m in map(json.loads, lines) if m.get("method") == method]
+
+        def opened_for(sid, method, since):
+            """`method` sent to open task `sid`'s session (a probe of the agent names no task)."""
+            of = lambda m: any(e.get("name") == "NOVA_TASK_ID" and e.get("value") == str(sid)
+                               for srv in m["params"].get("mcpServers") or [] for e in srv.get("env") or [])
+            return [m for m in logged(method, since) if of(m)]
+
+        def turn(sid, text):
+            watch = Follow(sock, sid)
+            link.ask({"op": "say", "id": sid, "text": text})
+            watch.until("task %d's turn" % sid, kind("turn_finished"))
+
+        offered = tool("task_agents")
+        check("task_agents lists both CLIs", "Fake ACP (provider «fake-acp»)" in offered and "Fake ACP Two (provider «fake-acp-2»)" in offered, offered)
+        check("…with their models and efforts", "«fake-smart» (FAKE-SMART): low, high" in offered, offered)
+        check("…and the project's tasks role, no e-mail", "tasks role (the user's choice): Fake ACP" in offered and "@" not in offered, offered)
+
+        explicit = tool("start_task", {"task": "hello", "provider": "fake-acp-2", "model": "fake-smart"})
+        found = re.search(r"Started task (\d+)", explicit)
+        if found:
+            sid = int(found.group(1))
+            Watch(sock, sid).until("the explicit task's first turn", kind("turn_finished"))
+            selected = info(sid)
+        else:
+            selected = {}
+        check("start_task keeps the explicit CLI and model in a project",
+              (selected.get("provider"), selected.get("model"), selected.get("project")) == ("fake-acp-2", "fake-smart", pid),
+              str(selected or explicit))
+
+        said = tool("start_task", {"task": "hello", "cwd": work, "model": "fake-smart", "effort": "low"})
+        found = re.search(r"Started task (\d+)", said)
+        check("start_task takes a model and an effort", found is not None and "effort «low»" in said, said)
+        task = int(found.group(1)) if found else -1
+        Watch(sock, task).until("the task's first turn", kind("turn_finished"))
+        t = info(task)
+        check("…which the task runs with", (t.get("model"), t.get("effort")) == ("fake-smart", "low"), str(t))
+        sets = [(m["params"]["configId"], m["params"]["value"]) for m in logged("session/set_config_option")]
+        # The fake's own default effort is «low»: only the model needs setting.
+        check("…and its agent was set to", ("model", "fake-smart") in sets, str(sets))
+        session = info(task).get("agent_session") or ""
+
+        # At work: refused, and nothing changes.
+        link.ask({"op": "say", "id": task, "text": "sleep"})
+        Follow(sock, task).until("the task at work", lambda e: e["type"] == "text")
+        busy = tool("move_task", {"id": task, "model": "fake-fast"})
+        check("move_task refuses a task at work", busy.startswith("tool error:") and "at work" in busy, busy)
+        ended = Follow(sock, task)
+        stopped = tool("stop_task", {"id": task})
+        check("…stop_task stops it", "is stopped" in stopped, stopped)
+        ended.until("the stopped turn's end", kind("turn_finished"))
+
+        user = link.ask({"op": "create", "provider": "fake-acp", "cwd": work, "model": None, "autonomy": "auto"})["id"]
+        theirs = tool("move_task", {"id": user, "model": "fake-fast"})
+        check("move_task refuses the user's chat", theirs.startswith("tool error:"), theirs)
+
+        since = len(open(log).read().splitlines())
+        moved = tool("move_task", {"id": task, "model": "fake-fast", "effort": "high"})
+        check("move_task changes the model and effort of a task not at work", "goes on from its next turn" in moved and "nothing of it is lost" in moved, moved)
+        t = info(task)
+        check("…as the service says", (t.get("model"), t.get("effort")) == ("fake-fast", "high"), str(t))
+        turn(task, "ещё")
+        opened = opened_for(task, "session/load", since) + opened_for(task, "session/resume", since)
+        check("…and its next turn resumes the same session", bool(opened) and all(m["params"]["sessionId"] == session for m in opened)
+              and not opened_for(task, "session/new", since), "%s %s" % (session, opened))
+        sets = [(m["params"]["configId"], m["params"]["value"]) for m in logged("session/set_config_option", since)]
+        check("…with the new effort", ("effort", "high") in sets, str(sets))
+
+        other = tool("move_task", {"id": task, "provider": "fake-acp-2"})
+        check("move_task to another CLI says what it does not take over", "not the old CLI's working memory" in other, other)
+        check("…and the task is there", info(task)["provider"] == "fake-acp-2", str(info(task)))
+        since = len(open(log).read().splitlines())
+        turn(task, "дальше")
+        handed = [p for p in logged("session/prompt", since) if "</handoff>" in "".join(b.get("text", "") for b in p["params"]["prompt"])]
+        check("…where its next turn is handed the chat", bool(opened_for(task, "session/new", since)) and bool(handed), str(handed)[:400])
+    except (Fail, StopIteration, KeyError, subprocess.TimeoutExpired, OSError, ValueError) as e:
+        check("ran to the end", False, repr(e))
+    finally:
+        if service:
+            promises.stop_service(service)
+        shutil.rmtree(run, ignore_errors=True)
+        if os.path.exists(log):
+            shutil.copy(log, os.path.join(out, "fake-acp.log"))
+        shutil.rmtree(home, ignore_errors=True)
+    with open(os.path.join(out, "report.md"), "w") as f:
+        f.write("# check-dispatch-who\n\n" + "\n".join("- %s %s%s" % ("✓" if ok else "✗", n, "" if ok else ": " + d) for n, ok, d in checks) + "\n")
+    print("%d checks, %d failed; %s/report.md" % (len(checks), len(failed), out))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

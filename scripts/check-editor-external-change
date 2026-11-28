@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that the text editor (nova-editor) never loses or mangles what is
+on the disk, against a headless NovaOS of its own:
+
+a) a file changed on the disk by someone else (an agent, `git checkout`):
+   - with no changes of its own, the editor reads it again by itself, so a
+     later edit and ⌘S keep the outside change;
+   - with changes of its own, ⌘S does not write blindly over it: the file
+     keeps the outside change and the editor asks («Перезаписать» /
+     «Перечитать», screenshot `a-conflict`); ⌘D («Перечитать») takes the
+     disk's text and the title loses its mark;
+b) Backspace after 👨‍👩‍👧, 🇷🇺 and é (e + U+0301) removes the whole letter,
+   not one code point of it (the saved file says);
+c) a CRLF file edited and saved keeps CRLF line ends;
+d) a latin-1 file (not UTF-8) opened, typed into and ⌘S'd is not
+   corrupted: the bytes stay as they were (the editor shows it read-only)
+   or only the typed letter is added in the file's own encoding;
+e) a 50 MB file and a 5 MB single line open (or are refused with a note)
+   within UI_WAIT, and the window stays responsive: another file opened
+   after them shows up. `METRIC editor_*_ms` lines time them.
+
+(a) and (b) are red on main until the editor rework (outside changes,
+grapheme steps; worktree editor-rework-a512d7) lands.
+
+⌘ is Ctrl here: the headless desk is not in Mac mode (as check-editor).
+Waits never sleep and hope: they poll the file, the window's title or its
+pixels (nova-ctl screenshot --window) until what is awaited shows.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-editor-app --bins
+    scripts/check-editor-external-change [OUT_DIR]
+
+Binaries from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP, NOVA_CTL
+and NOVA_EDITOR name them. Needs a GPU render node.
+"""
+
+import os
+import shutil
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, UI_WAIT, Checks, Desk, metric, need, wait_for  # noqa: E402
+
+EDITOR = os.environ.get("NOVA_EDITOR") or os.path.join(RELEASE, "nova-editor")
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-editor-ext-")
+# How long the editor may take to notice a file changed on the disk: its
+# watcher gathers changes for 120 ms and the read is on its worker, so it is
+# well under a second on a quiet machine; seconds under load 90. Main has
+# no watcher, so on main this wait always runs out: kept short of UI_WAIT
+# so the red run stays quick; still ten times what a loaded run needed.
+RELOAD_WAIT = 10.0
+# Big files go to the SSD scratch when there is one: /tmp is a tmpfs with a quota.
+BIG_BASE = "/srv/scratch/claude-tmp" if os.path.isdir("/srv/scratch/claude-tmp") else None
+
+c = Checks()
+
+
+def put(path, data):
+    with open(path, "wb") as f:
+        f.write(data.encode() if isinstance(data, str) else data)
+
+
+def get(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+class Editor:
+    def __init__(self, d):
+        self.d = d
+
+    def window(self):
+        return self.d.window(lambda w: w.get("app_id") == "nova-editor")
+
+    def title(self):
+        w = self.window()
+        return w["title"] if w else None
+
+    def wait_title(self, want, limit=UI_WAIT):
+        """The window's title once `want(title)` holds, else None."""
+        return wait_for(lambda: (lambda t: t if t is not None and want(t) else None)(self.title()), limit, self.d.alive)
+
+    def open(self, path, line=None):
+        """Open `path` (a second launch hands it to the running window) and
+        wait for its tab: the title names it."""
+        args = ["--line", str(line)] if line else []
+        self.d.ctl("spawn", EDITOR, *args, path)
+        name = os.path.basename(path)
+        return self.wait_title(lambda t: t.lstrip("● ").startswith(name + " · "))
+
+    def pixels(self, name):
+        """The window's body as bytes (a PNG): equal bytes, equal pixels."""
+        w = self.window()
+        path = os.path.join(OUT, name + ".png")
+        if w:
+            self.d.ctl("screenshot", path, "--window", w["id"])
+        return get(path) if os.path.exists(path) else b""
+
+
+def outside_change(d, ed, folder):
+    print("a) a file changed on the disk by someone else")
+    quiet = os.path.join(folder, "quiet.txt")
+    put(quiet, "alpha\n")
+    c.check(ed.open(quiet, 1) is not None, "quiet.txt opens")
+    d.settle()
+    before = ed.pixels("a-quiet-before")
+    put(quiet, "alpha\nOUTSIDE-1\n")
+    reloaded = wait_for(lambda: ed.pixels("a-quiet-after") != before, RELOAD_WAIT, d.alive)
+    c.check(bool(reloaded), "with no changes of its own the editor shows the outside change (within %.0f s)" % RELOAD_WAIT)
+    d.type("Z")
+    d.keys("ctrl+s")
+    text = wait_for(lambda: (lambda b: b if b"Z" in b else None)(get(quiet)), UI_WAIT, d.alive) or get(quiet)
+    c.check(b"OUTSIDE-1" in text and b"Z" in text, "an edit and ⌘S after it keep the outside change: %r" % text)
+
+    busy = os.path.join(folder, "busy.txt")
+    put(busy, "line one\n")
+    c.check(ed.open(busy, 1) is not None, "busy.txt opens")
+    d.type("TYPED ")
+    c.check(ed.wait_title(lambda t: t.startswith("● busy.txt")) is not None, "typing marks it changed")
+    put(busy, "line one\nOUTSIDE-2\n")
+    # Give the editor the moment it needs to learn of the change, as a
+    # person would take before pressing ⌘S; on main it never learns.
+    d.settle()
+    shot = ed.pixels("a-busy-before-save")
+    d.keys("ctrl+s")
+    # Either the save writes (the file changes) or the editor asks (its
+    # window changes while the file does not); then let the screen rest.
+    wait_for(lambda: b"TYPED" in get(busy) or ed.pixels("a-conflict") != shot, UI_WAIT, d.alive)
+    d.settle()
+    ed.pixels("a-conflict")
+    text = get(busy)
+    c.check(b"OUTSIDE-2" in text, "⌘S over a file changed outside does not lose the outside change: %r" % text)
+    if b"TYPED" not in text:
+        c.check((ed.title() or "").startswith("● "), "the editor's text is kept, still marked unsaved (it asks: a-conflict.png)")
+        d.keys("ctrl+d")  # «Перечитать»: the disk's text, the editor's changes let go
+        c.check(ed.wait_title(lambda t: t.startswith("busy.txt")) is not None, "⌘D («Перечитать») takes the disk's text: the mark goes")
+
+
+def graphemes(d, ed, folder):
+    print("b) Backspace removes a whole letter")
+    path = os.path.join(folder, "letters.txt")
+    lines = ["a👨‍👩‍👧", "b🇷🇺", "cé"]
+    put(path, "\n".join(lines) + "\n")
+    c.check(ed.open(path, 1) is not None, "letters.txt opens")
+    for i in range(len(lines)):
+        if i:
+            d.keys("down")
+        d.keys("end")
+        d.keys("backspace")
+    d.keys("ctrl+s")
+    text = wait_for(lambda: (lambda b: b if b != ("\n".join(lines) + "\n").encode() else None)(get(path)), UI_WAIT, d.alive)
+    got = (text or b"").decode("utf-8", "replace").split("\n")
+    for i, (want, what) in enumerate((("a", "👨‍👩‍👧 (a family: 5 code points)"), ("b", "🇷🇺 (a flag: 2 code points)"), ("c", "é (e + U+0301)"))):
+        c.check(got[i:i + 1] == [want], "one Backspace after %s leaves %r: %r" % (what, want, got[i] if i < len(got) else None))
+
+
+def crlf(d, ed, folder):
+    print("c) CRLF stays CRLF")
+    path = os.path.join(folder, "windows.txt")
+    put(path, b"one\r\ntwo\r\nthree\r\n")
+    c.check(ed.open(path, 1) is not None, "windows.txt opens")
+    d.type("X")
+    d.keys("ctrl+s")
+    text = wait_for(lambda: (lambda b: b if b.startswith(b"X") else None)(get(path)), UI_WAIT, d.alive) or get(path)
+    c.check(text == b"Xone\r\ntwo\r\nthree\r\n", "saved with CRLF line ends: %r" % text)
+
+
+def latin1(d, ed, folder):
+    print("d) a latin-1 file is not corrupted")
+    path = os.path.join(folder, "latin1.txt")
+    orig = "café naïve\nzweite Zeile\n".encode("latin-1")
+    put(path, orig)
+    c.check(ed.open(path, 1) is not None, "latin1.txt opens")
+    d.type("Q")
+    d.keys("ctrl+s")
+    d.settle()
+    ed.pixels("d-latin1")
+    text = get(path)
+    c.check(text in (orig, b"Q" + orig), "the bytes are as they were, or only the typed Q added: %r" % text)
+
+
+def big(d, ed, folder):
+    print("e) big files open, the window stays responsive")
+    base = tempfile.mkdtemp(prefix="editor-big-", dir=BIG_BASE)
+    try:
+        many = os.path.join(base, "lines50.txt")
+        with open(many, "wb") as f:
+            line = b"%08d the quick brown fox jumps over the lazy dog, \xd1\x81\xd1\x8a\xd0\xb5\xd1\x88\xd1\x8c\n"
+            n = 0
+            while f.tell() < 50 << 20:
+                f.write(b"".join(line % (n + k) for k in range(1000)))
+                n += 1000
+        one = os.path.join(base, "oneline5.txt")
+        put(one, b"word " * (1 << 20))
+        small = os.path.join(folder, "after.txt")
+        put(small, "after\n")
+        for path, label in ((many, "50mb"), (one, "5mb_line")):
+            t0 = time.time()
+            opened = ed.open(path)
+            d.settle()
+            ms = int((time.time() - t0) * 1000)
+            metric("editor_open_%s_ms" % label, ms, "ms")
+            c.check(opened is not None, "%s opens or is refused with a note within UI_WAIT (%d ms)" % (os.path.basename(path), ms))
+            ed.pixels("e-" + label)
+            t0 = time.time()
+            back = ed.open(small)
+            metric("editor_responsive_after_%s_ms" % label, int((time.time() - t0) * 1000), "ms")
+            c.check(back is not None, "after it the window still answers: after.txt shows up")
+        c.check(d.ctl("settle").returncode == 0 and ed.window() is not None, "nova-ctl settle answers and the editor is still there")
+    finally:
+        shutil.rmtree(base, True)
+
+
+def main():
+    need(EDITOR, "nova-editor")
+    folder = tempfile.mkdtemp(prefix="editor-ext-")
+    with Desk("editext", OUT) as d:
+        ed = Editor(d)
+        try:
+            outside_change(d, ed, folder)
+            graphemes(d, ed, folder)
+            crlf(d, ed, folder)
+            latin1(d, ed, folder)
+            big(d, ed, folder)
+        finally:
+            shutil.rmtree(folder, True)
+    c.finish(OUT)
+
+
+if __name__ == "__main__":
+    main()

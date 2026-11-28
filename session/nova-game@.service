@@ -1,0 +1,36 @@
+# Game mode of NovaOS for user %i: Steam's console interface (the one of
+# Steam Deck) in gamescope, a login session of its own on tty7 beside NovaOS.
+# NovaOS starts and stops it from the control centre and switches between the
+# two consoles; leaving Steam ends it and brings NovaOS back. Installed with
+# scripts/install-game-mode, which also lets %i start and stop it without a
+# password (50-nova-game.rules). The VT is `game::VT` in nova-comp.
+[Unit]
+Description=NovaOS game mode for %i (Steam in gamescope on tty7)
+After=systemd-user-sessions.service getty@tty7.service
+Conflicts=getty@tty7.service
+
+[Service]
+User=%i
+WorkingDirectory=~
+# A logind session on tty7: the seat's GPU and input go to it while tty7 is shown.
+PAMName=login
+TTYPath=/dev/tty7
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+UtmpIdentifier=tty7
+UtmpMode=user
+Environment=XDG_SESSION_TYPE=wayland XDG_SESSION_DESKTOP=gamescope XDG_CURRENT_DESKTOP=gamescope
+# Shown at once: NovaOS lets the GPU go, gamescope takes it.
+ExecStartPre=+/usr/bin/chvt 7
+ExecStart=/usr/local/lib/nova/nova-game run
+# Turned off: only the session's shell gets SIGTERM and asks Steam to close
+# itself; what is left after the timeout is killed. (An ExecStop would open a
+# second PAM session on the taken tty7.)
+KillMode=mixed
+TimeoutStopSec=20
+ExecStopPost=+/usr/local/lib/nova/nova-game back %i
+Restart=no

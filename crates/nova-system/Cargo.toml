@@ -1,0 +1,19 @@
+[package]
+name = "nova-system"
+description = "What NovaOS's control centre shows of the system: the protocol of the nova-sysd service and the compositor's end of it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# No D-Bus, async runtime or child programs here: those live in nova-sysd.
+[dependencies]
+nova-child = { path = "../nova-child" }
+nova-packages = { path = "../nova-packages" }
+nova-wifi = { path = "../nova-wifi" }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+zeroize = "1"
+
+[lints]
+workspace = true

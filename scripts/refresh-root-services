@@ -1,0 +1,153 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Bring root's services (nova-rootd, nova-wifid, nova-phone-authd: the
+# `separate` rows of scripts/apply-table) to the release this script is in.
+# They do not run from the release: their installers copy them to
+# /usr/local/libexec, and before #2450 nothing copied them again — an install
+# only said the copy was older, nobody read it, and merged fixes of the broker
+# did not run for weeks. scripts/promote runs this, as root, right after it
+# installed a release (the new release's own copy, root's file).
+#
+#   refresh-root-services                 refresh every installed copy that differs
+#   refresh-root-services --check [DEST]  the ones that differ, `program installer` a line
+#   refresh-root-services --dry-run DEST  the same refresh with DEST before every path, as yourself
+#
+# Only a service that is installed is refreshed: one never installed stays so
+# (installing it is the person's decision — install-phone makes a key for the
+# owner). What a service is comes from its installer (`--files`), one list.
+#
+# A running service is not stopped. Every file is replaced by a rename, so a
+# running one keeps its old program (the kernel keeps the inode) and finishes
+# what it does — nova-rootd its commands, including the one this very refresh
+# came through (nova-sudo); each stops by itself when idle, and D-Bus starts
+# the new one on the next call. So this adds no waits and no timeouts.
+#
+# A service that does not stop when idle (nova-phone-authd while nova-agentd
+# follows its feed: weeks) is asked to make way — the table's word `retire`,
+# its installer's `--make-way`: it ends by itself once nothing is in progress
+# in it and its unit starts the new program. One too old to be asked stays,
+# and that is said, not waited for.
+#
+# Lines `nova-separate: PROGRAM STATE` on stdout are for scripts/promote and
+# apply-release's summary: `idle` (runs the old program until its idle stop),
+# `retiring` (asked, makes way by itself), `old` (cannot be asked: it stays
+# until someone stops it).
+set -eu
+
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+TABLE="$HERE/apply-table"
+
+mode=refresh
+prefix=
+case "${1:-}" in
+    '') ;;
+    --check)
+        mode=check
+        [ -z "${2:-}" ] || prefix=$(cd "$2" && pwd)
+        ;;
+    --dry-run)
+        [ -n "${2:-}" ] || { echo "refresh-root-services --dry-run DEST" >&2; exit 2; }
+        mode=dry
+        prefix=$(cd "$2" && pwd)
+        ;;
+    *) sed -n '12,14p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+if [ "$mode" = refresh ] && [ "$(id -u)" -ne 0 ]; then
+    echo "Нужны права root: sudo $0" >&2
+    exit 1
+fi
+
+# `program installer`, one a line: the separate rows of the table.
+services() { awk '$1 !~ /^#/ && $2 == "separate" { print $1, $3 }' "$TABLE"; }
+# Whether program $1 is one that must be asked to make way (the word `retire`).
+retires() { awk -v p="$1" '$1 == p && $2 == "separate" && $4 == "retire" { f = 1 } END { exit !f }' "$TABLE"; }
+
+# The files of installer $1 that differ from what is installed, `from to mode`
+# a line; nothing when its program is not installed at all.
+differ() {
+    list=$("$HERE/$1" --files) || { echo "refresh-root-services: $1 --files не ответил" >&2; return 1; }
+    bin=$(printf '%s\n' "$list" | awk 'NR == 1 { print $2 }')
+    [ -e "$prefix$bin" ] || return 0
+    printf '%s\n' "$list" | while read -r from to perm; do
+        cmp -s "$ROOT/$from" "$prefix$to" || echo "$from $to $perm"
+    done
+}
+
+# Put $ROOT/$1 at $2 with mode $3 in one step: a copy beside it, then rename.
+put() {
+    [ -f "$ROOT/$1" ] || { echo "refresh-root-services: в версии нет $1" >&2; return 1; }
+    tmp="$(dirname "$2")/.$(basename "$2").nova-new"
+    if [ "$mode" = dry ]; then
+        install -D -m "$3" "$ROOT/$1" "$tmp"
+    else
+        install -D -o root -g root -m "$3" "$ROOT/$1" "$tmp"
+    fi
+    mv -f "$tmp" "$2"
+}
+
+# D-Bus rereads its policy and activation files.
+reload_bus() {
+    busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig >/dev/null 2>&1 \
+        || systemctl reload dbus 2>/dev/null || true
+}
+
+changed=
+failed=
+for line in $(services | tr ' ' ':'); do
+    prog=${line%%:*}
+    installer=${line#*:}
+    files=$(differ "$installer") || { failed="$failed $prog"; continue; }
+    [ -n "$files" ] || continue
+    if [ "$mode" = check ]; then
+        echo "$prog $installer"
+        continue
+    fi
+    ok=1
+    for f in $(printf '%s\n' "$files" | tr ' ' ':'); do
+        from=${f%%:*}; rest=${f#*:}; to=${rest%%:*}; perm=${rest#*:}
+        put "$from" "$prefix$to" "$perm" || ok=
+    done
+    if [ -z "$ok" ]; then
+        failed="$failed $prog"
+        continue
+    fi
+    changed="$changed $prog"
+    if retires "$prog"; then
+        echo "$prog обновлена."
+    elif [ "$mode" = refresh ] && systemctl is-active --quiet "$prog.service"; then
+        echo "$prog обновлена; работающая доделывает своё на прежней и погаснет сама, следующий запуск — новая."
+        echo "nova-separate: $prog idle"
+    else
+        echo "$prog обновлена."
+    fi
+done
+
+if [ -n "$changed" ] && [ "$mode" = refresh ]; then
+    systemctl daemon-reload
+    reload_bus
+fi
+# After the reload: the unit that starts the new program in place of the one
+# that made way is the release's. Asked of every such service that runs, not
+# only one refreshed now: one refreshed by an earlier install may still run.
+if [ "$mode" = refresh ]; then
+    for line in $(services | tr ' ' ':'); do
+        prog=${line%%:*}
+        retires "$prog" || continue
+        case "$("$HERE/${line#*:}" --make-way)" in
+            retiring)
+                echo "$prog: работающая уступит место новой сама, как только в ней не будет вызова, вопроса и подключения телефона."
+                echo "nova-separate: $prog retiring"
+                ;;
+            old)
+                echo "$prog: работает прежняя и уступить место по просьбе не умеет (она старше этой возможности)." >&2
+                echo "nova-separate: $prog old"
+                ;;
+        esac
+    done
+fi
+if [ -n "$failed" ]; then
+    echo "refresh-root-services: не обновились:$failed — sudo $HERE/<установщик> поставит их заново" >&2
+    exit 1
+fi

@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that the agent's test browser stays reachable, against a headless NovaOS.
+
+`nova-mcp` is driven over its stdio like an agent drives it: `browser_open`
+starts Google Chrome (or Chromium) through the compositor and must name its
+window and bring it to the front; `web_page` must say it is on top; a
+terminal then opens over it, as the user's Помощник did in the Otter.ai
+task, and `web_page` must say what covers it and that `focus_window` brings
+it back; after `focus_window` it is on top again; `browser_close` ends it.
+Then acting in a page through DevTools, one call each, on a page of
+its own (http.server on 127.0.0.1): browser_go opens the browser and reads
+the page with its @numbers; browser_fill fills a field by its label and
+chooses an option; browser_click by words runs the page's script, at once
+on a local page; a click as a person (pace human) follows a link; each
+answer is the page after (times printed). Then the same through the
+agents' door (its control socket runs commands with /bin/sh -c): an
+address with `<`, `&` and `;` opens as it is.
+
+    cargo build --release -p nova-comp -p nova-mcp --bins
+    scripts/check-browser-window [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP and
+NOVA_MCP name them. Needs a GPU render node, Chrome or Chromium, and foot.
+Runs in a private, short XDG_RUNTIME_DIR: the desktop on the monitor is never
+touched.
+"""
+
+import http.server
+import json
+import os
+import threading
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+MCP = os.environ.get("NOVA_MCP") or os.path.join(TARGET, "release", "nova-mcp")
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-browser-window-")
+os.makedirs(OUT, exist_ok=True)
+# Chrome raises its own window during its first second: the cover comes later,
+# as the user's click elsewhere would.
+COVER_AFTER = 3.0
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+if not shutil.which("foot") or not any(os.path.exists(p) for p in ("/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/snap/bin/chromium")):
+    raise SystemExit("needs foot and Google Chrome or Chromium")
+
+# Short: Wayland socket paths are limited to 108 bytes. Private: nothing is
+# left in the user's runtime folder.
+RUNTIME = tempfile.mkdtemp(prefix="nova-bw-", dir="/tmp")
+os.chmod(RUNTIME, 0o700)
+sock = "wayland-browsercheck"
+conf = tempfile.mkdtemp(prefix="check-browser-conf-")
+os.makedirs(os.path.join(conf, "config", "nova"))
+os.makedirs(os.path.join(conf, "state"))
+with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+    f.write('{"theme": "light"}')
+env = dict(os.environ)
+for name in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+    env.pop(name, None)
+env.update(XDG_RUNTIME_DIR=RUNTIME, NOVA_WAYLAND_SOCKET=sock, XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"))
+log = open(os.path.join(OUT, "nova-comp.log"), "w")
+comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "1920x1080"], env=env, stdout=log, stderr=subprocess.STDOUT)
+# The control socket, not the Wayland one: the compositor binds its Wayland
+# socket first and opens the control socket only after the renderer (~35 ms
+# later on a quiet machine, much more under load). A browser_open sent in
+# between found no socket: «NovaOS: No such file or directory».
+control = os.path.join(RUNTIME, "nova", "comp-%s.sock" % sock)
+until = time.time() + 10
+while not os.path.exists(control):
+    if time.time() > until or comp.poll() is not None:
+        raise SystemExit("nova-comp did not start, see %s" % log.name)
+    time.sleep(0.05)
+
+mcp = subprocess.Popen([MCP], env=dict(env, WAYLAND_DISPLAY=sock), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(os.path.join(OUT, "nova-mcp.err"), "w"), text=True)
+seq = [0]
+
+
+def rpc(method, params=None, notify=False):
+    msg = {"jsonrpc": "2.0", "method": method}
+    if params is not None:
+        msg["params"] = params
+    if not notify:
+        seq[0] += 1
+        msg["id"] = seq[0]
+    mcp.stdin.write(json.dumps(msg) + "\n")
+    mcp.stdin.flush()
+    while not notify:
+        line = mcp.stdout.readline()
+        if not line:
+            raise SystemExit("nova-mcp ended, see %s" % os.path.join(OUT, "nova-mcp.err"))
+        reply = json.loads(line)
+        if reply.get("id") == seq[0]:
+            return reply
+
+
+def call(name, args=None):
+    res = rpc("tools/call", {"name": name, "arguments": args or {}}).get("result", {})
+    text = "\n".join(c.get("text", "") for c in res.get("content", []))
+    with open(os.path.join(OUT, "calls.txt"), "a") as f:
+        f.write("--- %s %s\n%s\n" % (name, json.dumps(args or {}), text))
+    return text
+
+
+try:
+    rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check-browser-window", "version": "1"}})
+    rpc("notifications/initialized", notify=True)
+    call("desk_use", {"target": "user", "why": "this check tests its own headless desktop"})  # This fixture intentionally tests its own outer desktop.
+    said = call("browser_open", {"url": "data:text/html,<title>Window check</title><h1>hello</h1>"})
+    m = re.search(r"Its window (\d+) is in front", said)
+    check(m is not None, "browser_open names its window and brings it to the front")
+    wid = int(m.group(1)) if m else -1
+    check(("Its window %d is on top" % wid) in call("web_page"), "web_page: on top right after opening")
+    time.sleep(COVER_AFTER)
+    call("run", {"command": "foot"})
+    said = ""
+    until = time.time() + 10
+    while "foot" not in said and time.time() < until:
+        time.sleep(0.2)
+        said = call("web_page")
+    check(("Its window %d is under" % wid) in said and "«foot» (foot)" in said and ("focus_window %d" % wid) in said, "web_page: under the terminal, with the way back")
+    call("focus_window", {"id": wid})
+    check(("Its window %d is on top" % wid) in call("web_page"), "focus_window brings it back on top")
+    check("is closed" in call("browser_close"), "browser_close closes it")
+
+    # Acting in a page through DevTools, at once on a local page.
+    site = tempfile.mkdtemp(prefix="check-browser-site-")
+    with open(os.path.join(site, "index.html"), "w") as f:
+        f.write('<!doctype html><meta charset="utf-8"><title>Act check</title><label for="n">Имя</label><input id="n">'
+                '<select id="s" aria-label="Цвет"><option>Красный</option><option>Синий</option></select>'
+                '<button onclick="document.getElementById(\'out\').textContent=\'Привет, \'+n.value+\' \'+s.value">Поздороваться</button>'
+                '<a href="/two.html">Дальше</a><p id="out"></p>')
+    with open(os.path.join(site, "two.html"), "w") as f:
+        f.write('<!doctype html><meta charset="utf-8"><title>Two</title><p>Вторая страница</p>')
+    handler = lambda *a: http.server.SimpleHTTPRequestHandler(*a, directory=site)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.RequestHandlerClass.log_message = lambda *a: None
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    home = "http://127.0.0.1:%d/" % server.server_address[1]
+    timed = {}
+
+    def act(name, args):
+        start = time.time()
+        said = call(name, args)
+        timed[name + (" human" if args.get("pace") == "human" else "")] = time.time() - start
+        return said
+
+    said = act("browser_go", {"url": home})
+    check("«Act check»" in said and re.search(r'@\d+ field "Имя"', said) is not None, "browser_go opens the browser and reads the page with @numbers: %s" % said[:300])
+    said = act("browser_fill", {"text": "Имя", "value": "Nova"})
+    check(said.startswith("Filled ") and '= "Nova"' in said and "(at once)" in said, "browser_fill fills the field by its label, at once on a local page: %s" % said[:300])
+    said = act("browser_fill", {"text": "Цвет", "value": "Синий"})
+    check(said.startswith("Chose «Синий»"), "browser_fill chooses an option of a select: %s" % said[:200])
+    said = act("browser_click", {"text": "Поздороваться"})
+    check("Привет, Nova Синий" in said, "browser_click runs the page's script and the answer shows the page after: %s" % said[-300:])
+    said = act("browser_click", {"text": "Дальше", "pace": "human"})
+    check("«Two»" in said and "Вторая страница" in said and "(as a person)" in said, "a click as a person follows the link: %s" % said[:300])
+    print("  times: " + ", ".join("%s %.2f s" % kv for kv in timed.items()))
+    check("is closed" in call("browser_close"), "browser_close closes the browser browser_go opened")
+    server.shutdown()
+    shutil.rmtree(site, ignore_errors=True)
+
+    # Through the agents' door, as an agent's own nova-mcp reaches it: the
+    # compositor runs the command line with /bin/sh -c there, where `<`,
+    # `&` and `;` in an address once broke the shell and the browser never
+    # started («did not start: it had not taken its profile»).
+    mcp.terminate()
+    agent = os.path.join(RUNTIME, "nova", "agent-%s" % sock)
+    mcp = subprocess.Popen([MCP], env=dict(env, NOVA_COMP_SOCKET=os.path.join(agent, "comp.sock"), WAYLAND_DISPLAY=os.path.join(agent, "wayland")),
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(os.path.join(OUT, "nova-mcp-agent.err"), "w"), text=True)
+    seq[0] = 0
+    rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check-browser-window", "version": "1"}})
+    rpc("notifications/initialized", notify=True)
+    call("desk_use", {"target": "user", "why": "this check tests its own headless desktop"})  # This fixture intentionally tests its own outer desktop.
+    url = "data:text/html,<title>AgentDoor</title><h1>a=1&b=2;c=3</h1>"
+    said = call("browser_open", {"url": url})
+    check(re.search(r"Its window \d+ is in front", said) is not None, "agents' door: browser_open with <, & and ; in the address")
+    said = ""
+    # Waits for the page to load, not a pause: a data: address loads at once
+    # once Chrome is up; 10 s covers a loaded machine, and the check below
+    # says what it saw if it never did.
+    until = time.time() + 10
+    while "load: complete" not in said and time.time() < until:
+        time.sleep(0.2)  # between looks: each web_page is a CDP round trip
+        said = call("web_page")
+    check(("«%s»" % url) in said, "agents' door: web_page shows that very address, loaded")
+    check("is closed" in call("browser_close"), "agents' door: browser_close closes it")
+finally:
+    mcp.terminate()
+    comp.terminate()
+    try:
+        comp.wait(10)
+    except subprocess.TimeoutExpired:
+        comp.kill()
+    shutil.rmtree(conf, ignore_errors=True)
+    shutil.rmtree(RUNTIME, ignore_errors=True)
+
+print("calls and logs in", OUT)
+if failures:
+    print("FAILED: %d" % len(failures))
+    sys.exit(1)
+print("all ok")

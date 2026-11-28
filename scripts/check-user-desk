@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""An agent never takes the user's own desktop by itself (2026-11-14: a task's
+live check typed into the user's windows after desk_use("user")).
+
+Against a headless NovaOS that plays a desktop a person sits at
+(NOVA_ASK_PERSON=1), with nova-mcp as an agent's tools come with «Полный
+доступ» (the user's own control socket):
+
+- desk_use("user") without why is refused before anything is asked;
+- with why, NovaOS shows its own window «Агент просит разрешение» with the
+  reason; the call waits; «Отмена» answers an error and desk_status says
+  the tools did not move;
+- asked again, other calls are answered meanwhile, and the agent giving
+  the call up (notifications/cancelled) takes the window down; the tools
+  did not move;
+- asked once more and «Разрешить»: the call answers that the user allowed
+  it and desk_status says the tools act on the user's desktop.
+
+The buttons are clicked by nova-ctl's test pointer, as the user's mouse.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-mcp -p nova-polkit-agent
+    scripts/check-user-desk [OUT_DIR]
+"""
+
+import json
+import os
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import headless_desk as hd  # noqa: E402
+
+MCP = os.environ.get("NOVA_MCP") or os.path.join(hd.RELEASE, "nova-mcp")
+# Where the window's buttons are, from its top left corner (logical pixels;
+# the window is 460×229, nova-polkit-agent's ask layout).
+CANCEL, ALLOW = (265, 188), (378, 188)
+
+
+class Tools:
+    """nova-mcp over stdio; answers come on a queue, so a call that waits for
+    the user can be clicked through meanwhile."""
+
+    def __init__(self, env, log):
+        self.p = subprocess.Popen([MCP], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True)
+        self.answers, self.n = queue.Queue(), 0
+        threading.Thread(target=self._read, daemon=True).start()
+        self.ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "check", "version": "1"}})
+        self.wait()
+
+    def _read(self):
+        for line in self.p.stdout:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if "id" in r:
+                self.answers.put(r)
+
+    def ask(self, method, params):
+        self.n += 1
+        self.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params}) + "\n")
+        self.p.stdin.flush()
+
+    def notify(self, method, params):
+        self.p.stdin.write(json.dumps({"jsonrpc": "2.0", "method": method, "params": params}) + "\n")
+        self.p.stdin.flush()
+
+    def call(self, name, **args):
+        self.ask("tools/call", {"name": name, "arguments": args})
+
+    def wait(self, limit=hd.MCP_WAIT):
+        """(is error, text) of the next answer; None when none came in `limit`."""
+        try:
+            r = self.answers.get(timeout=limit)
+        except queue.Empty:
+            return None
+        res = r.get("result") or {}
+        return bool(res.get("isError")), "".join(c.get("text", "") for c in res.get("content", []))
+
+    def close(self):
+        self.p.stdin.close()
+        try:
+            self.p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-user-desk-")
+    hd.need(MCP, "nova-mcp")
+    hd.need(os.path.join(hd.RELEASE, "nova-polkit-agent"), "nova-polkit-agent")
+    checks = hd.Checks()
+    # No nova-agentd for this copy: the compositor finds no lease and asks in the window, never the user's service (#1645).
+    no_service = os.path.join(tempfile.mkdtemp(prefix="nd-agent.", dir="/tmp"), "agent.sock")
+    with hd.Desk("ud", out, env={"NOVA_ASK_PERSON": "1", "NOVA_AGENT_SOCKET": no_service}) as desk:
+        log = open(os.path.join(out, "nova-mcp.log"), "w")
+        tools = Tools(desk.env, log)
+
+        def ask_window():
+            # Drawn, not only listed: the window is in the list from its
+            # toplevel on, and its first frame comes after the app's GL start
+            # (0.6 s on a loaded runner's llvmpipe). A press before it lands on
+            # no surface and «Разрешить» goes unanswered (#1661, #1772).
+            try:
+                return desk.drawn(lambda w: w.get("app_id") == "nova-polkit-agent", "the ask window drawn")
+            except hd.Stuck as e:
+                print("  the ask window: %s" % e)
+                return None
+
+        def press(w, at):
+            f = w["frame"]
+            x, y = f["x"] + at[0], f["y"] + at[1]
+            desk.click(x, y)
+
+        tools.call("desk_use", target="user")
+        err, text = tools.wait() or (False, "no answer")
+        checks.check(err and "needs why" in text, "without why nothing is asked: %s" % text[:120])
+        checks.check(not desk.window(lambda w: w.get("app_id") == "nova-polkit-agent"), "and no window is shown")
+
+        tools.call("desk_use", target="user", why="закрыть окно Настроек, о котором вы сказали")
+        w = ask_window()
+        checks.check(w is not None, "with why NovaOS asks the user in its own window")
+        if w:
+            desk.shot("ask")
+            checks.check(tools.wait(limit=2) is None, "the call waits for the user's answer")
+            press(w, CANCEL)
+            err, text = tools.wait() or (False, "no answer")
+            checks.check(err and "did not allow" in text, "«Отмена»: the agent hears no: %s" % text[:120])
+            tools.call("desk_status")
+            _, text = tools.wait() or (True, "")
+            checks.check("automatically" in text and "user's desktop" not in text, "and the tools did not move: %s" % text[:160])
+
+        # Given up while the user has not answered: the rest of the tools
+        # do not wait for it, and the question is withdrawn.
+        tools.call("desk_use", target="user", why="закрыть окно Настроек, о котором вы сказали")
+        given_up = tools.n
+        w = ask_window()
+        checks.check(w is not None, "asked again, the window comes again")
+        tools.call("desk_status")
+        answer = tools.wait(limit=30)
+        checks.check(answer is not None and not answer[0], "other calls go on while the user has not answered")
+        tools.notify("notifications/cancelled", {"requestId": given_up})
+        gone = hd.wait_for(lambda: not desk.window(lambda w: w.get("app_id") == "nova-polkit-agent"), limit=30)
+        checks.check(gone, "the agent gave the call up: the question is withdrawn")
+        tools.call("desk_status")
+        _, text = tools.wait() or (True, "")
+        checks.check("automatically" in text, "and the tools did not move: %s" % text[:160])
+
+        tools.call("desk_use", target="user", why="закрыть окно Настроек, о котором вы сказали")
+        w = ask_window()
+        checks.check(w is not None, "asked once more, the window comes again")
+        if w:
+            press(w, ALLOW)
+            err, text = tools.wait() or (True, "no answer")
+            checks.check(not err and "allowed" in text, "«Разрешить»: the tools move: %s" % text[:120])
+            tools.call("desk_status")
+            _, text = tools.wait() or (True, "")
+            checks.check("act on the user's desktop" in text, "desk_status says so: %s" % text[:160])
+        tools.close()
+        log.close()
+        gone = hd.wait_for(lambda: not desk.window(lambda w: w.get("app_id") == "nova-polkit-agent"), limit=10)
+        checks.check(gone, "no ask window is left")
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

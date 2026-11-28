@@ -1,0 +1,15 @@
+[package]
+name = "nova-markdown"
+description = "An agent's Markdown as a document of styled runs, and which of its spans are links to files: one rule for the Помощник window and for the phone"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-paths.workspace = true
+# A relative path of a link is taken from the chat's folder as a click takes it (`link::resolve`).
+nova-launch.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }
+
+[lints]
+workspace = true

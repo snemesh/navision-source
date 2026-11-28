@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""A stand-in for GitHub's `gh`, for `scripts/check-brain-forge`: the
+Помощник's «Изменения» and «PR» panes run it as `gh` from PATH. It knows
+one repository, kept in $FAKE_GH_STATE (a JSON file): the pull requests
+it opened, by branch. Each call is written to $FAKE_GH_STATE.calls.
+
+What it answers, as gh 2.46 does:
+- `pr view BRANCH --json …`: the branch's pull request, its checks in
+  `statusCheckRollup` — `clippy` passes, `build and test` fails, `docs`
+  runs until a `pr checks N --watch` is waited for; «no pull requests
+  found» and exit 1 when there is none;
+- `pr create --base B --head H --title T --body-file -`: opens #12, only
+  if the branch is on the remote (as GitHub needs it pushed);
+- `pr checks N --watch`: ends `docs` (pass) and exits 1 (a check failed);
+- `api repos/{owner}/{repo}/pulls/N/comments`: one comment on a line;
+- `run view RUN --job JOB --log-failed`: a failed step's log.
+Nothing goes to the network.
+"""
+
+import json
+import os
+import subprocess
+import sys
+
+STATE = os.environ["FAKE_GH_STATE"]
+NUMBER = 12
+LOG = "build and test\tRun cargo test\t2026-10-27T10:00:00Z error[E0425]: cannot find value `x` in this scope\n" \
+      "build and test\tRun cargo test\t2026-10-27T10:00:01Z error: could not compile `nova-brain`\n"
+
+
+def load():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"prs": {}, "docs": "IN_PROGRESS"}
+
+
+def save(s):
+    with open(STATE + ".new", "w") as f:
+        json.dump(s, f)
+    os.replace(STATE + ".new", STATE)
+
+
+def arg(args, name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+def view(pr, docs):
+    run = "https://github.com/demo/site/actions/runs/7001"
+    return {
+        "number": pr["number"], "title": pr["title"], "state": "OPEN", "isDraft": False,
+        "url": "https://github.com/demo/site/pull/%d" % pr["number"],
+        "headRefName": pr["head"], "baseRefName": pr["base"], "reviewDecision": "CHANGES_REQUESTED",
+        "statusCheckRollup": [
+            {"__typename": "CheckRun", "name": "clippy", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": run + "/job/1", "workflowName": "CI"},
+            {"__typename": "CheckRun", "name": "build and test", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": run + "/job/2", "workflowName": "CI"},
+            {"__typename": "CheckRun", "name": "docs", "status": docs, "conclusion": "SUCCESS" if docs == "COMPLETED" else "", "detailsUrl": run + "/job/3", "workflowName": "CI"},
+        ],
+        "comments": [{"author": {"login": "ann"}, "body": "Проверь, пожалуйста, тёмную тему.", "url": "https://github.com/demo/site/pull/12#issuecomment-1"}],
+        "reviews": [{"author": {"login": "bob"}, "body": "Нужен тест на push без сети.", "state": "CHANGES_REQUESTED", "url": ""}],
+    }
+
+
+def main():
+    args = sys.argv[1:]
+    with open(STATE + ".calls", "a") as f:
+        f.write(" ".join(args) + "\n")
+    s = load()
+    if args[:2] == ["pr", "view"]:
+        branch = args[2]
+        pr = s["prs"].get(branch)
+        if pr is None:
+            print('no pull requests found for branch "%s"' % branch, file=sys.stderr)
+            return 1
+        print(json.dumps(view(pr, s["docs"])))
+        return 0
+    if args[:2] == ["pr", "create"]:
+        head, base, title = arg(args, "--head"), arg(args, "--base"), arg(args, "--title")
+        body = sys.stdin.read()
+        remote = subprocess.run(["git", "ls-remote", "--heads", "origin", head], capture_output=True, text=True)
+        if not remote.stdout.strip():
+            print("pull request create failed: GraphQL: Head sha can't be blank, No commits between %s and %s" % (base, head), file=sys.stderr)
+            return 1
+        s["prs"][head] = {"number": NUMBER, "title": title, "body": body, "head": head, "base": base}
+        save(s)
+        print("https://github.com/demo/site/pull/%d" % NUMBER)
+        return 0
+    if args[:2] == ["pr", "checks"] and "--watch" in args:
+        s["docs"] = "COMPLETED"
+        save(s)
+        return 1
+    # Who is signed in: a profile that hides its e-mail (the no-reply address).
+    if args == ["api", "user"]:
+        print(json.dumps({"login": "check", "id": 7, "name": "Check Bot", "email": None}))
+        return 0
+    if args[:1] == ["api"] and args[1].endswith("/comments"):
+        print(json.dumps([{"user": {"login": "bob"}, "body": "Здесь опечатка.", "path": "index.html", "line": 3, "html_url": ""}]))
+        return 0
+    if args[:2] == ["run", "view"] and "--log-failed" in args:
+        sys.stdout.write(LOG)
+        return 0
+    print("fake gh: unknown command: %s" % " ".join(args), file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

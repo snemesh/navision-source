@@ -1,0 +1,22 @@
+[package]
+name = "nova-sound"
+description = "NovaOS's interface sounds: synthesized at start, mixed and played through PipeWire only while they sound"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = "0.2"
+nova-child = { path = "../nova-child" }
+nova-panic.workspace = true
+nova-paths.workspace = true
+serde.workspace = true
+# The sound library's files (MP3, Ogg Vorbis, FLAC, WAV): pure Rust, MPL-2.0.
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "flac", "wav", "pcm"] }
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

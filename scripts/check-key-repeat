@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""A NovaOS app types a key once when the compositor or the app starves
+between its press and its release, and a held key still repeats (#1227).
+
+On a loaded machine an app on `nova-app` typed «Говорииии спокоойно»: it
+read a press, the release came later than the compositor's repeat delay
+(200 ms, REPEAT_DELAY_MS), and its repeat timer, on the app's own clock,
+went first. Calloop reads the socket before its timers, so an app starved
+alone does not do it; a compositor starved past the delay does — on waking
+it answers the app and plays the release that waited in one go. Here the
+starvation is made, not hoped for: the hands type into a field of Settings
+→ Голос at their fast pace while the check stops the compositor (SIGSTOP)
+for STARVE seconds at a time and lets it run for FED between, then does the
+same to the app. The field must hold exactly what was typed, ROUNDS times
+over for each (NOVA_REPEAT_ROUNDS). Then a key held by a virtual keyboard
+(`nova-ctl keyboard`) repeats, and stops at its release.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-settings-app --bins
+    scripts/check-key-repeat [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/), NOVA_COMP and
+NOVA_CTL override them. Needs a GPU render node. The desktop runs in a
+private XDG_RUNTIME_DIR and config home: the desktop on the monitor is never
+touched.
+"""
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import CTL, RELEASE, UI_WAIT, Checks, Desk, need, wait_for  # noqa: E402
+
+APP = os.path.join(RELEASE, "nova-settings")
+SIZE = (1920, 1080)
+SETTINGS = {"theme": "light", "dust": False, "motion": False}
+TEXT = "the quick brown fox jumps over the lazy dog"
+ROUNDS = int(os.environ.get("NOVA_REPEAT_ROUNDS", "3"))
+# The starvation the check makes, not a wait: stopped past the compositor's
+# repeat delay (200 ms) with room for a slow wake, then run for a moment —
+# long enough to send or read a press, rarely its release (the fast hands
+# hold a key 35–80 ms).
+STARVE, FED = 0.35, 0.03
+
+
+class Conn:
+    def __init__(self, d):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(UI_WAIT)
+        self.sock.connect(os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket))
+        self.file = self.sock.makefile("rb")
+
+    def ask(self, req):
+        self.sock.sendall(json.dumps(req).encode() + b"\n")
+        return json.loads(self.file.readline() or b"null")
+
+
+def hits(d, what=""):
+    try:
+        return json.loads(d.ctl("hits", "--json", what).stdout) or []
+    except json.JSONDecodeError:
+        return []
+
+
+def app_pid(d):
+    """The pid of this desk's nova-settings: its comm, and our socket in its environment."""
+    mine = ("WAYLAND_DISPLAY=%s" % d.socket).encode()
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/comm" % name) as f:
+                if f.read().strip() != "nova-settings":
+                    continue
+            with open("/proc/%s/environ" % name, "rb") as f:
+                if mine in f.read().split(b"\0"):
+                    return int(name)
+        except OSError:
+            continue
+    return None
+
+
+# The key held by the virtual keyboard: «a» (evdev KEY_A).
+KEY_A = 30
+
+
+def starve(pid, typing):
+    """Stop and run `pid` by turns while `typing` is set; leave it running."""
+    try:
+        while typing.is_set():
+            os.kill(pid, signal.SIGSTOP)
+            time.sleep(STARVE)
+            os.kill(pid, signal.SIGCONT)
+            time.sleep(FED)
+    finally:
+        os.kill(pid, signal.SIGCONT)
+
+
+def type_starved(d, pid, text):
+    """`text` by the hands at their fast pace, `pid` starved meanwhile."""
+    typing = threading.Event()
+    typing.set()
+    starver = threading.Thread(target=starve, args=(pid, typing))
+    starver.start()
+    try:
+        return subprocess.run([CTL, "gesture", json.dumps({"kind": "type", "text": text}), "--pace", "fast"],
+                              env=d.env, capture_output=True, text=True)
+    finally:
+        typing.clear()
+        starver.join()
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="key-repeat-")
+    need(APP, "nova-settings")
+    checks = Checks()
+    with Desk("kr", out, size=SIZE, settings=dict(SETTINGS)) as d:
+        c = Conn(d)
+        checks.check(c.ask({"op": "open_settings", "section": "speech"}).get("kind") == "ok", "Settings → Голос opens")
+        phrase = lambda: c.ask({"op": "settings_model", "section": "speech"}).get("model", {}).get("model", {}).get("phrase", {}).get("text", "")
+        pid = wait_for(lambda: app_pid(d))
+        checks.check(pid is not None, "the app's process is found")
+        def empty(what):
+            field = wait_for(lambda: next(iter(hits(d, "Caret(SpeechPhrase")), None))
+            if not checks.check(field is not None, "%s: the phrase field is there" % what):
+                return False
+            d.click(field["x"] + field["w"] - 4, field["y"] + field["h"] / 2)
+            d.keys("ctrl+a")
+            d.keys("backspace")
+            return checks.check(wait_for(lambda: phrase() == "", limit=10) is not None, "%s: the field is emptied: %r" % (what, phrase()))
+
+        victims = [("the compositor", d.comp.pid), ("the app", pid)] if pid else []
+        for (who, victim), n in ((v, n) for v in victims for n in range(ROUNDS)):
+            what = "%s starved, round %d" % (who, n)
+            if not empty(what):
+                break
+            typed = type_starved(d, victim, TEXT)
+            checks.check(typed.returncode == 0, "%s: typed (%s)" % (what, (typed.stdout + typed.stderr).strip()))
+            d.settle()
+            # Both run again: what was typed reaches the model within a frame
+            # or so; 10 s only bounds a check that would wait for good.
+            got = wait_for(lambda: (lambda p: p if len(p) >= len(TEXT) else None)(phrase()), limit=10) or phrase()
+            checks.check(got == TEXT, "%s: the field holds what was typed, no key twice: %r" % (what, got))
+
+        if pid and empty("a held key"):
+            d.ctl("keyboard", "+%d" % KEY_A)
+            # Repeats come at 25 a second after 200 ms: three are a held key's.
+            held = wait_for(lambda: (lambda p: p if len(p) >= 4 else None)(phrase()), limit=10)
+            d.ctl("keyboard", "-%d" % KEY_A)
+            checks.check(bool(held) and set(held) == {"a"}, "a held key repeats: %r" % held)
+            d.settle()
+            after = phrase()
+            d.settle()
+            checks.check(phrase() == after and set(after) == {"a"}, "and stops at its release: %r, then %r" % (after, phrase()))
+        d.shot("typed")
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

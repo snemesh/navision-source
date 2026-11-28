@@ -1,0 +1,131 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# The phone's registration authority (crates/nova-phone-authd,
+# docs/phone/b2-authd-adapters.md): the computer's identity key and the registry
+# of phones, root-owned; a phone is connected only after the user allowed it in
+# NovaOS's protected window. Build it, then run once as root, with consent:
+#
+#   cargo build --release -p nova-phone-authd
+#   sudo scripts/install-phone            install, or update after a rebuild
+#   sudo scripts/install-phone remove     take the service away (the state stays)
+#   scripts/install-phone --owner UID     install as root itself, not through
+#                                         sudo: the computer's owner said outright
+#   scripts/install-phone --make-way      ask a running service that is not the
+#                                         installed program to end once nothing
+#                                         is in progress (root; says `retiring`,
+#                                         or `old` when it cannot be asked)
+#
+# The service is copied to /usr/local/libexec, owned by root. D-Bus starts it
+# on the first call and it stops by itself when idle. The first install makes
+# /var/lib/novaos/phone (0700) with a new root key and an empty registry for the
+# owner — the user who ran sudo, or the one --owner names — and that user's
+# /var/lib/novaos/phone-owner/UID (0700, theirs); an existing state is kept as it is.
+set -eu
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+BIN=/usr/local/libexec/nova-phone-authd
+UNIT=/etc/systemd/system/nova-phone-authd.service
+ACTIVATION=/usr/share/dbus-1/system-services/org.novaos.Phone1.service
+POLICY=/usr/share/dbus-1/system.d/org.novaos.Phone1.conf
+ACTIONS=/usr/share/polkit-1/actions/eu.novaos.phone.policy
+STATE=/var/lib/novaos/phone
+
+# What it is, one `FROM TO MODE` a line, FROM inside this checkout or release.
+# The install below copies them; scripts/refresh-root-services reads them
+# (`--files`, no root needed) to bring an installed copy to a new release.
+files() {
+    cat <<EOF
+target/release/nova-phone-authd $BIN 0755
+session/nova-phone-authd.service $UNIT 0644
+session/org.novaos.Phone1.service $ACTIVATION 0644
+session/org.novaos.Phone1.conf $POLICY 0644
+session/eu.novaos.phone.policy $ACTIONS 0644
+EOF
+}
+
+if [ "${1:-}" = --files ]; then
+    files
+    exit 0
+fi
+
+# The service runs while nova-agentd follows its feed: for weeks, so a program
+# refreshed under it (scripts/refresh-root-services) would never start. Asked
+# to `Retire`, it ends with 75 once no call, question or pairing is in
+# progress, and its unit starts the installed program at once
+# (RestartForceExitStatus). It is never stopped here: nothing outside says
+# whether a pairing is in progress in it. One that already runs the installed
+# program is left alone; one older than `Retire` cannot be asked and stays.
+if [ "${1:-}" = --make-way ]; then
+    systemctl is-active --quiet nova-phone-authd.service || exit 0
+    pid=$(systemctl show -p MainPID --value nova-phone-authd.service)
+    [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" != "$BIN" ] || exit 0
+    if busctl --system call org.novaos.Phone1 /org/novaos/Phone1 org.novaos.Phone1 Retire >/dev/null 2>&1; then
+        echo retiring
+    else
+        echo old
+    fi
+    exit 0
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Нужны права root: sudo $0 ${1:-}" >&2
+    exit 1
+fi
+
+reload_bus() {
+    busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig >/dev/null 2>&1 \
+        || systemctl reload dbus 2>/dev/null || true
+}
+
+named=
+case "${1:-}" in
+    '') ;;
+    --owner) named=${2:-} ;;
+    remove)
+        systemctl stop nova-phone-authd.service 2>/dev/null || true
+        rm -f "$BIN" "$UNIT" "$ACTIVATION" "$POLICY" "$ACTIONS"
+        systemctl daemon-reload
+        reload_bus
+        echo "Служба телефона убрана; ключ и реестр остались в $STATE."
+        exit 0
+        ;;
+    *) sed -n '10,17p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+
+BUILT="$ROOT/target/release/nova-phone-authd"
+if [ ! -x "$BUILT" ]; then
+    echo "Сначала соберите службу: cd $ROOT && cargo build --release -p nova-phone-authd" >&2
+    exit 1
+fi
+# The owner is a user of this machine, never root: the service talks only to them.
+OWNER="${named:-${SUDO_UID:-}}"
+case "$OWNER" in
+    '' | 0 | *[!0-9]*)
+        echo "Запустите через sudo от имени владельца компьютера или назовите его: --owner UID. Служба говорит только с ним." >&2
+        exit 1
+        ;;
+esac
+if ! id -g "$OWNER" >/dev/null 2>&1; then
+    echo "Нет пользователя с uid $OWNER (--owner)." >&2
+    exit 1
+fi
+
+systemctl stop nova-phone-authd.service 2>/dev/null || true
+files | while read -r from to mode; do
+    install -D -o root -g root -m "$mode" "$ROOT/$from" "$to"
+done
+install -d -o root -g root -m 0755 /var/lib/novaos
+# The owner's state in nova-agentd (its working keys and delivery ledger, crates/nova-agentd/src/phone/owner/layout.rs):
+# root-owned ancestors, the last directory the user's own, 0700. The owner makes `keys` and `delivery` inside it.
+install -d -o root -g root -m 0755 /var/lib/novaos/phone-owner
+if [ ! -d "/var/lib/novaos/phone-owner/$OWNER" ]; then
+    install -d -o "$OWNER" -g "$(id -g "$OWNER")" -m 0700 "/var/lib/novaos/phone-owner/$OWNER"
+fi
+if [ ! -d "$STATE" ]; then
+    "$BIN" init --owner "$OWNER" --state "$STATE"
+fi
+systemctl daemon-reload
+reload_bus
+
+echo "Готово: служба телефона установлена ($BIN), состояние в $STATE."

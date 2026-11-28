@@ -1,0 +1,75 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Background Claude agents for NovaOS desktops.
+#
+# Claude Code started in the Claude Desktop window is part of that window, and
+# windows close whenever NovaOS restarts. Agents run by a systemd user service
+# keep working; Claude Desktop, claude.ai/code or the phone only show them.
+# Desktop 1 uses the main login (~/.claude) and claude-remote.service. A
+# desktop N with its own account (see scripts/nova-claude) gets ~/.claude-N
+# and claude-remote@N.service.
+#
+#   nova-agents add N   sign in desktop N's account and start its service
+#   nova-agents status  show the agent services
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CLAUDE="${CLAUDE:-$HOME/.local/bin/claude}"
+PROJECTS="$HOME/projects"
+
+# Everything but the login and run state is shared with the main profile, so
+# every account sees the same settings, skills, plugins and transcripts.
+link_shared() {
+    for f in settings.json CLAUDE.md skills agents commands hooks plugins projects; do
+        if [ -e "$HOME/.claude/$f" ] && [ ! -e "$1/$f" ] && [ ! -L "$1/$f" ]; then
+            ln -s "$HOME/.claude/$f" "$1/$f"
+        fi
+    done
+}
+
+trusted() {
+    python3 - "$1/.claude.json" "$PROJECTS" <<'EOF'
+import json, sys
+try:
+    projects = json.load(open(sys.argv[1])).get("projects", {})
+except (OSError, ValueError):
+    sys.exit(1)
+sys.exit(0 if projects.get(sys.argv[2], {}).get("hasTrustDialogAccepted") else 1)
+EOF
+}
+
+case "${1:-}" in
+add)
+    n="${2:-}"
+    case "$n" in
+        '' | *[!0-9]* | 0 | 1)
+            echo "usage: nova-agents add N   (N from 2; desktop 1 uses claude-remote.service)" >&2
+            exit 2 ;;
+    esac
+    dir="$HOME/.claude-$n"
+    mkdir -p "$dir"
+    chmod 700 "$dir"
+    link_shared "$dir"
+    export CLAUDE_CONFIG_DIR="$dir"
+    if ! "$CLAUDE" auth status >/dev/null 2>&1; then
+        echo "Sign in with the Claude account of desktop $n."
+        "$CLAUDE" auth login
+    fi
+    if ! trusted "$dir"; then
+        echo "Claude will ask whether to trust $PROJECTS: answer yes, then type /exit."
+        (cd "$PROJECTS" && "$CLAUDE")
+    fi
+    unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    [ -e "$unit_dir/claude-remote@.service" ] || systemctl --user link "$ROOT/session/claude-remote@.service"
+    systemctl --user enable --now "claude-remote@$n.service"
+    echo "Desktop $n agents run as $(hostname)-$n: pick it as the environment when starting a task."
+    ;;
+status)
+    systemctl --user list-units --all --no-pager 'claude-remote*'
+    ;;
+*)
+    sed -n '4,14p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

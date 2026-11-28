@@ -1,0 +1,19 @@
+[package]
+name = "nova-host"
+description = "Commands that leave an agent's cage through nova-agentd: the protocol, which commands only look, and nova-host, the client (systemctl, systemd-run and busctl --user for agents)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nova-host"
+path = "src/bin/nova-host.rs"
+
+[dependencies]
+nova-panic.workspace = true
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

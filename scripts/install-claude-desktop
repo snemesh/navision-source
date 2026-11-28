@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Install the official Anthropic package and its Chromium sandbox helper.
+# NOVA_ASSUME_YES=1 (scripts/install-system): without apt's question.
+set -eu
+
+KEY=$(mktemp /tmp/nova-claude-key.XXXXXX)
+trap 'rm -f "$KEY"' EXIT HUP INT TERM
+curl -fsSL https://downloads.claude.ai/claude-desktop/key.asc -o "$KEY"
+FINGERPRINT=$(gpg --batch --show-keys --with-colons "$KEY" | awk -F: '$1 == "fpr" { print $10; exit }')
+if [ "$FINGERPRINT" != '31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE' ]; then
+    echo 'Anthropic signing key changed; check the official installation documentation.' >&2
+    exit 1
+fi
+sudo install -m 644 "$KEY" /usr/share/keyrings/claude-desktop-archive-keyring.asc
+echo 'deb [signed-by=/usr/share/keyrings/claude-desktop-archive-keyring.asc] https://downloads.claude.ai/claude-desktop/apt/stable stable main' |
+    sudo tee /etc/apt/sources.list.d/claude-desktop.list >/dev/null
+sudo apt-get update
+sudo apt-get install ${NOVA_ASSUME_YES:+-y} --no-install-recommends claude-desktop gnome-keyring libpam-gnome-keyring libsecret-tools

@@ -1,0 +1,164 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Open a NovaOS terminal whose programs survive a restart of the desktop.
+#
+# The shell runs in a session of nova-keeper (crates/nova-keeper): a process
+# of its own that holds the PTY and the programs. The foot window only shows
+# it, and the programs' output goes to foot unchanged, so foot's speed,
+# scrollback, search, prompt jumps and selection are all there. When NovaOS
+# restarts, the window closes but the session (and Claude Code, Codex,
+# builds inside it) keeps running; the next window draws it again.
+#
+#   nova-term            new terminal window with a new session
+#   nova-term --restore  reopen a window for every session that has none,
+#                        or a new terminal when there is nothing to restore
+#   nova-term CMD ARG..  new terminal running CMD (e.g. an editor from Files);
+#                        it closes when CMD exits
+#   nova-term --cwd-of S new terminal in the folder the shell of session S
+#                        is in (a new tab, ⌘T: the compositor asks so)
+#   nova-term --cwd DIR  new terminal in DIR («Открыть в терминале» in Files)
+#
+# The window's app id is nova-term-<session>; the compositor uses it to end
+# the session when the user closes the window. «Стол агента» (the agent's own
+# NovaOS in a window) sets NOVA_KEEP_DIR to a folder of its own: its terminal
+# sessions are nova-keeper's there, so the user's session never reopens or
+# ends them, and it does not reopen the user's old tmux terminals either.
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+FOOT_INI="$ROOT/session/foot.ini"
+# NovaOS's foot (vendor/foot, scripts/build-foot): a link under the pointer
+# is underlined and opens on a click. Not built: the system's foot.
+FOOT=foot
+[ -x "$ROOT/target/release/nova-foot" ] && FOOT="$ROOT/target/release/nova-foot"
+
+# The user's own terminal settings (font, size, colours, cursor…) go on top
+# of NovaOS's: $XDG_CONFIG_HOME/nova/foot.ini, in foot's own format. It is
+# created with examples the first time. A file foot cannot read leaves the
+# terminal on NovaOS's settings and the reason in foot-ini.error, which the
+# shell shows when it starts (session/bashrc).
+USER_INI="${XDG_CONFIG_HOME:-$HOME/.config}/nova/foot.ini"
+ERROR_FILE="${XDG_RUNTIME_DIR:-/tmp}/nova/foot-ini.error"
+if [ ! -e "$USER_INI" ] && mkdir -p "$(dirname "$USER_INI")" 2>/dev/null; then
+    cat >"$USER_INI" 2>/dev/null <<'EOF' || true
+# Your NovaOS terminal settings, on top of NovaOS's own (session/foot.ini in
+# the NovaOS folder). Uncomment a line and open a new terminal window.
+# Every option: man foot.ini. Font, size, cursor and line spacing are also
+# in Settings → Терминал; what is chosen there wins over this file.
+#
+# [main]
+# font=JetBrains Mono:size=11
+# font-bold=JetBrains Mono:weight=bold:size=11
+# line-height=17
+# pad=20x10
+#
+# [cursor]
+# style=block
+# blink=no
+#
+# [colors]
+# foreground=e6e9f5
+# selection-background=b79cff
+#
+# [scrollback]
+# multiplier=5.0
+EOF
+fi
+# Settings → Терминал writes terminal.ini next to it (nova-comp's
+# term_look); it comes last, so what is chosen there wins.
+SETTINGS_INI="$(dirname "$USER_INI")/terminal.ini"
+foot_user=""
+foot_settings=""
+if [ -r "$USER_INI" ]; then
+    mkdir -p "$(dirname "$ERROR_FILE")" 2>/dev/null || true
+    if "$FOOT" -c "$FOOT_INI" -o "main.include=$USER_INI" --check-config >"$ERROR_FILE" 2>&1; then
+        foot_user="main.include=$USER_INI"
+        rm -f "$ERROR_FILE"
+    fi
+fi
+if [ -r "$SETTINGS_INI" ] && "$FOOT" -c "$FOOT_INI" ${foot_user:+-o "$foot_user"} -o "main.include=$SETTINGS_INI" --check-config >/dev/null 2>&1; then
+    foot_settings="main.include=$SETTINGS_INI"
+fi
+foot_nova() {
+    "$FOOT" -c "$FOOT_INI" ${foot_user:+-o "$foot_user"} ${foot_settings:+-o "$foot_settings"} "$@"
+}
+
+keeper="${NOVA_KEEPER:-}"
+if [ -z "$keeper" ]; then
+    for bin in "$ROOT/target/release/nova-keeper" "${NOVA_SAFE_DIR:-$HOME/.local/lib/nova/safe}/nova-keeper"; do
+        [ -x "$bin" ] && { keeper=$bin; break; }
+    done
+fi
+if [ -z "$keeper" ]; then
+    echo "nova-term: nova-keeper is not built (cargo build --release -p nova-keeper); terminal programs will not survive a restart" >&2
+    foot_nova "$@"
+    exit
+fi
+
+# A link clicked (or chosen in link mode, ⌘⇧O) opens through nova-ctl
+# term open, told the session so a folder becomes that shell's own
+# (session/foot.ini, [url]).
+ctl=
+for bin in "$ROOT/target/release/nova-ctl" "${NOVA_SAFE_DIR:-$HOME/.local/lib/nova/safe}/nova-ctl"; do
+    [ -x "$bin" ] && { ctl=$bin; break; }
+done
+show() {
+    if [ -n "$ctl" ]; then
+        foot_nova --app-id "nova-term-$1" -o "url.launch='$ctl' term open --session $1 \${url}" \
+            -o "regex:reveal.launch='$ctl' term open --session $1 --reveal \${match}" "$keeper" attach "$1"
+    else
+        foot_nova --app-id "nova-term-$1" "$keeper" attach "$1"
+    fi
+}
+
+if [ "${1:-}" = "--restore" ]; then
+    shift
+    restored=
+    for session in $("$keeper" list --detached); do
+        show "$session" &
+        restored=1
+    done
+    # Terminals from before nova-keeper live on in tmux until they end. One
+    # name a line, taken whole: a session renamed "my build" or "*" is one
+    # session, not words or files.
+    if [ -z "${NOVA_AGENT_DESK:-}" ] && command -v tmux >/dev/null 2>&1; then
+        detached="$(tmux -L nova list-sessions -F '#{session_attached} #{session_name}' 2>/dev/null | sed -n 's/^0 //p')" || true
+        if [ -n "$detached" ]; then
+            restored=1
+            printf '%s\n' "$detached" | while IFS= read -r session; do
+                foot_nova --app-id "nova-term-tmux-$session" tmux -L nova attach-session -t "=$session" &
+            done
+        fi
+    fi
+    [ -z "$restored" ] || exit 0
+fi
+
+if [ "${1:-}" = "--cwd-of" ]; then
+    # `nova-keeper shell S` says "<folder>\t<prompt|busy>"; a session gone
+    # or a folder gone leaves the terminal where it would open anyway.
+    dir="$("$keeper" shell "${2:-}" 2>/dev/null | cut -f1)" || dir=
+    [ -n "$dir" ] && [ -d "$dir" ] && cd "$dir" 2>/dev/null || true
+    if [ $# -ge 2 ]; then shift 2; else shift $#; fi
+fi
+
+if [ "${1:-}" = "--cwd" ]; then
+    # A folder gone leaves the terminal where it would open anyway.
+    [ -n "${2:-}" ] && cd -- "$2" 2>/dev/null || true
+    if [ $# -ge 2 ]; then shift 2; else shift $#; fi
+fi
+
+# bash gets NovaOS's additions on top of the user's own files (the agent at
+# the prompt, shared history, the prompt; session/bashrc); other shells
+# start as login shells, as they are.
+if [ $# -eq 0 ]; then
+    case "${SHELL:-/bin/bash}" in
+        */bash) set -- "${SHELL:-/bin/bash}" --rcfile "$ROOT/session/bashrc" ;;
+    esac
+fi
+if [ $# -gt 0 ]; then
+    session="$("$keeper" new --cwd "${PWD:-$HOME}" -- "$@")"
+else
+    session="$("$keeper" new --cwd "${PWD:-$HOME}")"
+fi
+show "$session"

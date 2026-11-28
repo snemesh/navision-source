@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Measure copying a big file in «Файлы» against `cp`, headless: the speed a
+user gets from ⌘C/⌘V, to compare before and after the file operations
+rework (`docs/TEST-PLAN.md`, задача 3).
+
+A folder with one big file of real (not sparse) bytes: Files opens it,
+type-to-select picks the file, Ctrl+C, Ctrl+V pastes a copy next to it
+(«big копия.bin»). The copy is done when the new file has the source's
+size; the time runs from the paste. `cp` of the same file on the same disk is the reference. Printed
+as METRIC lines, and as JSON with --json FILE.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-files-app --bins
+    scripts/bench-copy [--gb N] [--dir DIR] [--json FILE] [OUT_DIR]
+
+The data lives on DIR (default /srv/scratch/claude-tmp/bench-copy when that
+exists: /tmp is a tmpfs with a quota) and stays for the next run.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, UI_WAIT, Checks, Desk, need, wait_for  # noqa: E402
+
+FILES = os.environ.get("NOVA_FILES") or os.path.join(RELEASE, "nova-files")
+# A copy may legitimately take minutes (10 GB on a slow disk). It is not cut
+# by a total limit: it is waited for while the target keeps growing, and
+# called stuck only when it has not grown for this long. 60 s covers a
+# full page cache being written back on a loaded machine.
+STALL = 60.0
+CHUNK = 8 << 20
+
+
+def make(path, size):
+    """A file of `size` real bytes (not a hole: a copy must move data)."""
+    if os.path.exists(path) and os.path.getsize(path) == size:
+        return
+    block = os.urandom(CHUNK)
+    with open(path, "wb") as f:
+        left = size
+        while left > 0:
+            f.write(block[:min(CHUNK, left)])
+            left -= CHUNK
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def drop_target(path):
+    if os.path.exists(path):
+        os.remove(path)
+    subprocess.run(["sync"])
+
+
+def new_file(folder, before):
+    """The path of an entry of `folder` not in `before` (the paste's copy)."""
+    names = [n for n in os.listdir(folder) if n not in before]
+    return os.path.join(folder, names[0]) if names else None
+
+
+def wait_copied(folder, before, size, alive):
+    """(seconds until the pasted copy has `size` bytes, its path); seconds
+    None when it stalls for STALL or Files dies."""
+    start, last, grown = time.monotonic(), -1, time.monotonic()
+    path = None
+    while True:
+        now = time.monotonic()
+        path = path or new_file(folder, before)
+        cur = os.path.getsize(path) if path and os.path.exists(path) else -1
+        if cur == size:
+            return now - start, path
+        if cur != last:
+            last, grown = cur, now
+        if now - grown > STALL or not alive():
+            return None, path
+        time.sleep(0.05)  # poll step: 50 ms is 1 % of the shortest copy measured (5 s)
+
+
+def main():
+    args = sys.argv[1:]
+    gb, base, dest_json = 2.0, None, None
+    while args and args[0].startswith("--"):
+        flag = args.pop(0)
+        if flag == "--gb":
+            gb = float(args.pop(0))
+        elif flag == "--dir":
+            base = args.pop(0)
+        elif flag == "--json":
+            dest_json = args.pop(0)
+    out = args[0] if args else os.path.join(RELEASE, "bench-copy")
+    need(FILES, "nova-files")
+    base = base or ("/srv/scratch/claude-tmp/bench-copy" if os.path.isdir("/srv/scratch/claude-tmp") else os.path.join(RELEASE, "bench-copy-data"))
+    src_dir = os.path.join(base, "src")
+    os.makedirs(src_dir, exist_ok=True)
+    size = int(gb * (1 << 30))
+    src = os.path.join(src_dir, "big.bin")
+    target = os.path.join(base, "cp-reference.bin")
+    for name in os.listdir(src_dir):  # copies a run before left behind
+        if name != "big.bin":
+            p = os.path.join(src_dir, name)
+            shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
+    print("making %.1f GB of data in %s" % (gb, src_dir), flush=True)
+    make(src, size)
+    c = Checks()
+
+    drop_target(target)
+    t0 = time.monotonic()
+    subprocess.run(["cp", "--reflink=never", src, target], check=True)
+    subprocess.run(["sync", "-f", target])
+    cp_s = time.monotonic() - t0
+    drop_target(target)
+
+    res = {"gb": gb, "cp_s": round(cp_s, 2), "cp_mb_s": round(size / cp_s / 1e6, 1)}
+    with Desk("copy", out) as d:
+        files = d.spawn([FILES, src_dir], log="files.log")
+        w = d.wait_window(lambda w: w.get("app_id") in ("nova-files", "dev.nova.files") or "src" in (w.get("title") or ""), alive=lambda: files.poll() is None)
+        c.check(w is not None, "Files shows the folder")
+        if w:
+            d.ctl("focus", w["id"])
+            d.settle()
+            d.type("big")
+            d.keys("ctrl+c")
+            before = set(os.listdir(src_dir))
+            d.keys("ctrl+v")
+            secs, copy = wait_copied(src_dir, before, size, lambda: files.poll() is None)
+            d.shot("copied")
+            c.check(secs is not None, "Files copied %.1f GB%s" % (gb, "" if secs else " (stalled for %d s or Files died)" % STALL))
+            if secs:
+                # Done when the size is right; data must be on disk too.
+                t1 = time.monotonic()
+                subprocess.run(["sync", "-f", copy])
+                secs += time.monotonic() - t1
+                res.update(files_s=round(secs, 2), files_mb_s=round(size / secs / 1e6, 1), ratio_vs_cp=round(secs / cp_s, 2))
+                c.check(wait_for(lambda: os.path.getsize(copy) == size, UI_WAIT), "the copy has the source's size")
+            if copy:
+                drop_target(copy)
+    for k, v in res.items():
+        print("METRIC copy_%s=%s" % (k, v))
+    if dest_json:
+        with open(dest_json, "w") as f:
+            json.dump(res, f, indent=1)
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,36 @@
+[package]
+name = "nova-shot-app"
+description = "NovaOS's screenshot markup editor (nova-shot): the nova-shot model in a window of its own"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nova-shot"
+path = "src/main.rs"
+
+[dependencies]
+nova-log.workspace = true
+nova-paths.workspace = true
+nova-words.workspace = true
+nova-panic.workspace = true
+nova-anim.workspace = true
+nova-agent = { path = "../nova-agent" }
+nova-app = { path = "../nova-app" }
+nova-edit.workspace = true
+nova-ipc.workspace = true
+nova-ocr.workspace = true
+nova-paint.workspace = true
+nova-shot = { path = "../nova-shot" }
+nova-theme.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tiny-skia = "0.12"
+tracing.workspace = true
+
+[dev-dependencies]
+# The prints of its windows (`nova_app::prints`), for its tests only.
+nova-app = { path = "../nova-app", features = ["prints"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Smoothness of the installed release on this machine's own GPU, judged
+against the release measured before (docs/AUTO-INSTALL.md, «Плавность на
+GPU»). CI's runners draw with llvmpipe and judge no times (docs/test-baseline/ci/):
+this is where the times of a real GPU are judged, after every install.
+
+    scripts/gpu-hitch [SHA]      measure the installed release once, judge it
+    scripts/gpu-hitch --accept   the last measure is the new base
+
+`.github/workflows/install.yml` runs it after `scripts/auto-install`. SHA is
+the commit the install was for: when another release is installed (main
+moved on, the install waits for its turn), nothing is measured. A release
+already measured is not measured again.
+
+What it does: waits out a game (it shares the GPU); builds check-hitch's
+test clients (frame_probe, dialog_client, response_probe) in promote's tree,
+which is at the installed commit (`cargo build --release --workspace`
+builds no examples); runs the installed release's own `check-hitch
+--repeat 3` headless, with its binaries, on this GPU; and compares with the
+base (`gpu_hitch_judge`): a number worse is measured once more, and only
+the same number worse twice is a regression. Then an issue with the label
+`bug` is opened (or the open one commented), and the job is red. The base
+stays the release it was until `--accept`: a slow creep of small steps
+then still adds up against it, and a change of the driver (Mesa, the
+kernel: both written down beside the numbers) is caught like one of code.
+
+What it cannot see: the monitor. The headless NovaOS shows frames on a
+virtual 60 Hz vblank: page flips, VRR, planes and scanout are the udev
+backend's and need a monitor (`check-hitch --live`, by hand). It sees what
+frames cost this GPU and when the compositor and a client get them out.
+
+Report and runs: ~/projects/out-live/gpu-hitch-<sha8>/ (NOVA_REPORT_DIR).
+State: ~/.local/state/nova/gpu-hitch/ (base.json, last.json).
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPTS)
+import gpu_hitch_judge as judge  # noqa: E402
+from gpu_hitch_context import GPU_TIMER, SCENE_MARKS, frame_context, gpu_programs  # noqa: E402
+
+INSTALLED = "/usr/lib/novaos"
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "nova")
+HERE_STATE = os.path.join(STATE, "gpu-hitch")
+TREE = os.path.join(STATE, "promote")
+REPORTS = os.environ.get("NOVA_REPORT_DIR") or os.path.expanduser("~/projects/out-live")
+EXAMPLES = ("frame_probe", "dialog_client", "response_probe")
+# Runs a measure takes: the fewest whose all-above-all comes by chance
+# seldom enough (1 in 20 a number, before the margin; gpu_hitch_judge).
+RUNS = 3
+# What counts as a game (scripts/auto-install's GAME): it draws on this GPU
+# for hours, and its frames would be ours.
+GAME = "Hearthstone|steam_app"
+# How often to look again while a game runs: there is no event for its end;
+# a minute is short next to a game and costs one pgrep.
+GAME_POLL = 60
+# check-hitch's names of programs that share the GPU (GPU_NEIGHBOURS) which
+# are a game session: a measure that saw one is taken again after it.
+GAMES = ("gamescope", "gamescope-wl", "steamwebhelper", "steam")
+# Measures a game may spoil before the release is left unjudged: a game
+# started three times during one release's measures is an evening of play.
+TRIES = 3
+ISSUE_TITLE = "Плавность на GPU хуже после установки"
+
+
+def say(*a):
+    print(time.strftime("%H:%M:%SZ", time.gmtime()), "gpu-hitch:", *a, flush=True)
+
+
+def installed():
+    return os.path.basename(os.path.realpath(os.path.join(INSTALLED, "current")))
+
+
+def no_game():
+    waited = False
+    while subprocess.run(["pgrep", "-f", GAME], stdout=subprocess.DEVNULL).returncode == 0:
+        if not waited:
+            say("идёт игра, жду её конца")
+        waited = True
+        time.sleep(GAME_POLL)
+    if waited:
+        say("игра закончилась")
+
+
+def env_of_driver():
+    """What besides the code makes frames cost what they do here."""
+    def out(argv):
+        r = subprocess.run(argv, capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else "?"
+    return {"kernel": os.uname().release, "mesa": out(["dpkg-query", "-W", "-f", "${Version}\\n", "libgl1-mesa-dri"]).split("\n")[0],
+            "gpu": out(["sh", "-c", "lspci | grep -iE 'vga|3d' | head -1 | cut -d: -f3-"])}
+
+
+def build_examples(sha):
+    """check-hitch's clients at the installed commit, in promote's tree,
+    under promote's lock (a promote meanwhile would move the tree)."""
+    head = subprocess.run(["git", "-C", TREE, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    if head != sha:
+        raise SystemExit("дерево promote (%s) на %s, а установлен %s: не меряю" % (TREE, head[:8] or "?", sha[:8]))
+    argv = ["flock", os.path.join(STATE, "promote.lock"), "nice", "-n", "19", "ionice", "-c", "3",
+            "cargo", "build", "--release", "--locked", "-p", "nova-comp"] + [a for e in EXAMPLES for a in ("--example", e)]
+    r = subprocess.run(argv, cwd=TREE, env=dict(os.environ, CARGO_TARGET_DIR=os.path.join(TREE, "target")))
+    if r.returncode:
+        raise SystemExit("не собрались клиенты check-hitch (cargo build, код %d)" % r.returncode)
+
+
+def target(out):
+    """A target dir check-hitch takes as its own: the installed release's
+    binaries (links: nova-comp starts its siblings from its own dir, the
+    installed one) and copies of the clients, which a promote may rebuild."""
+    rel = os.path.join(out, "target", "release")
+    shutil.rmtree(os.path.join(out, "target"), ignore_errors=True)
+    os.makedirs(os.path.join(rel, "examples"))
+    src = os.path.join(INSTALLED, "current", "target", "release")
+    for name in os.listdir(src):
+        os.symlink(os.path.join(src, name), os.path.join(rel, name))
+    for e in EXAMPLES:
+        shutil.copy2(os.path.join(TREE, "target", "release", "examples", e), os.path.join(rel, "examples", e))
+    return os.path.join(out, "target")
+
+
+def measure(out, tgt, only=None, replay=None):
+    """check-hitch --repeat RUNS of the installed release: its runs."""
+    argv = [os.path.join(INSTALLED, "current", "scripts", "check-hitch"), "--repeat", str(RUNS)]
+    if only:
+        argv += ["--only", ",".join(only)]
+    os.makedirs(out, exist_ok=True)
+    log_path = os.path.join(out, "check-hitch.log")
+    summary = os.path.join(out, "summary.json")
+    before = os.stat(summary).st_mtime_ns if os.path.isfile(summary) else None
+    env = dict(os.environ, CARGO_TARGET_DIR=tgt)
+    env.pop("HITCH_REPLAY_GESTURES", None)
+    if replay and any(replay):
+        env["HITCH_REPLAY_GESTURES"] = json.dumps(replay)
+    with open(log_path, "w") as log:
+        done = subprocess.run(argv + [out], stdout=log, stderr=subprocess.STDOUT, env=env)
+    # check-hitch also returns 1 for a completed comparison with its own
+    # baseline. A fresh summary distinguishes that from a failed setup with
+    # previous runs left in this release directory after a retry.
+    if done.returncode and (not os.path.isfile(summary) or os.stat(summary).st_mtime_ns == before):
+        raise SystemExit("check-hitch прервался (код %d, %s)" % (done.returncode, log_path))
+    runs = read_runs(out)
+    if len(runs) != RUNS:
+        raise SystemExit("check-hitch дал %d/%d прогонов (%s)" % (len(runs), RUNS, log_path))
+    return runs
+
+
+def read_runs(out):
+    """Read recorded runs. Older results kept GPU timer queries only in the profile lines."""
+    runs = []
+    for i in range(RUNS):
+        folder = os.path.join(out, "run-%d" % (i + 1))
+        p = os.path.join(folder, "results.json")
+        if os.path.exists(p):
+            with open(p) as f:
+                run = json.load(f)
+            run.setdefault("meta", {})["run_number"] = i + 1
+            profiles = os.path.join(folder, "profile-lines.txt")
+            if os.path.isfile(profiles):
+                with open(profiles) as f:
+                    for line in f:
+                        name, _, line = line.partition(":")
+                        comp = run.get("scenarios", {}).get(name, {}).get("comp", {})
+                        gpu = GPU_TIMER.search(line)
+                        if comp and gpu and "gpu_avg_ms" not in comp:
+                            comp["gpu_avg_ms"], comp["gpu_max_ms"] = map(float, gpu.groups())
+                        marks = SCENE_MARKS.search(line)
+                        if comp and marks:
+                            comp["scene_marks"] = marks.group(1)
+            runs.append(run)
+    return runs
+
+
+def measure_without_game(out, tgt, only=None, replay=None):
+    for n in range(1, TRIES + 1):
+        no_game()
+        runs = measure(out if n == 1 else "%s-%d" % (out, n), tgt, only, replay)
+        games = [x for x in gpu_programs(runs) if x in GAMES]
+        if not games:
+            return runs
+        say("во время замера на GPU была игра (%s): замерю снова" % ", ".join(games))
+    raise SystemExit("игра %d раза мешала замеру: эту установку не сужу" % TRIES)
+
+
+def load(name):
+    p = os.path.join(HERE_STATE, name)
+    if os.path.exists(p):
+        with open(p) as f:
+            return json.load(f)
+    return None
+
+
+def save(name, data):
+    os.makedirs(HERE_STATE, exist_ok=True)
+    p = os.path.join(HERE_STATE, name)
+    with open(p + ".tmp", "w") as f:
+        json.dump(data, f, indent=1, ensure_ascii=False)
+    os.replace(p + ".tmp", p)
+
+
+def file_issue(report, sha):
+    """Comment the open regression issue, or open one; the link."""
+    found = subprocess.run(["gh", "issue", "list", "--state", "open", "--label", "bug", "--search", ISSUE_TITLE + " in:title",
+                            "--json", "number", "--jq", ".[0].number"], capture_output=True, text=True).stdout.strip()
+    if found:
+        subprocess.run(["gh", "issue", "comment", found, "--body-file", report], check=True)
+        return "#" + found
+    r = subprocess.run(["gh", "issue", "create", "--label", "bug", "--title", "%s %s" % (ISSUE_TITLE, sha[:8]), "--body-file", report],
+                       capture_output=True, text=True, check=True)
+    return r.stdout.strip()
+
+
+def write_report(path, sha, base, kind, metrics, runs, again, env, extra):
+    lines = ["# Плавность на GPU: %s против %s" % (sha[:8], base["sha"][:8]), "",
+             "`scripts/gpu-hitch` после установки: `check-hitch --repeat %d` headless на GPU этой машины (%s)." % (RUNS, env["gpu"]),
+             "Хуже — каждый прогон этой установки хуже каждого прогона базы, на %d %% и порог единицы, и так оба замера." % (judge.MARGIN * 100), ""]
+    first_values, repeat_values = judge.values(runs), judge.values(again)
+    missing = judge.incomplete(metrics, first_values, repeat_values, RUNS)
+    verdicts = {"same": "Не хуже базы ни по одному числу.", "noise": "Рост в первом замере не подтвердился при повторе.",
+                "incomplete": "Рост в первом замере не проверен полностью.",
+                "worse": "**Хуже базы в обоих замерах:** " + ", ".join(sorted(set(metrics) - missing))}
+    lines.append(verdicts[kind])
+    for k in sorted(missing):
+        lines.append("Рост `%s` не проверен: первый замер %d/%d, повтор %d/%d значений." %
+                     (k, len(first_values[k]), RUNS, len(repeat_values.get(k, [])), RUNS))
+    if metrics:
+        lines += [""] + judge.table(base["values"], first_values, repeat_values, sorted(metrics))
+        try:
+            archived = read_runs(os.path.join(REPORTS, "gpu-hitch-" + base["sha"][:8], "first"))
+        except (OSError, ValueError) as error:
+            say("контекст базовых прогонов недоступен:", error)
+            archived = []
+        # A retry may have populated base.json from a different series. Only
+        # attribute an archived frame profile if its judged values match it.
+        series = [("база", archived)] if judge.values(archived) == base["values"] else []
+        lines += frame_context(judge.scenarios(metrics), series + [("первый", runs), ("повтор", again)])
+    if env != base.get("env"):
+        lines += ["", "Драйвер сменился с базы: %s → %s." % (base.get("env"), env)]
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    span = "%s...%s" % (base["sha"][:12], sha[:12])
+    lines += ["", "Коммиты с базы: %s" % ("%s/%s/compare/%s" % (os.environ.get("GITHUB_SERVER_URL", "https://github.com"), repo, span) if repo else "`git log %s`" % span.replace("...", ".."))]
+    games = gpu_programs(runs + again)
+    if games:
+        lines += ["", "Обнаруженные игровые процессы: %s." % ", ".join(games)]
+    lines += ["", "Прогоны: `%s`. Если рост цены ожидаем, новая база — `scripts/gpu-hitch --accept`." % extra, ""]
+    with open(path, "w") as f:
+        f.write("\n".join(lines))
+
+
+def accept():
+    last = load("last.json")
+    if not last:
+        raise SystemExit("ещё ничего не мерил")
+    save("base.json", last)
+    say("база — %s (%s)" % (last["sha"][:8], last["date"]))
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["--accept"]:
+        return accept()
+    if len(args) > 1 or (args and args[0].startswith("-")):
+        raise SystemExit(__doc__)
+    sha = installed()
+    if args and not sha.startswith(args[0]):
+        say("установлен %s, а не %s: меряет установку того" % (sha[:8], args[0][:8]))
+        return
+    if (load("last.json") or {}).get("sha") == sha:
+        say("%s уже мерил" % sha[:8])
+        return
+    out = os.path.join(REPORTS, "gpu-hitch-%s" % sha[:8])
+    os.makedirs(out, exist_ok=True)
+    build_examples(sha)
+    tgt = target(out)
+    env = env_of_driver()
+    runs = measure_without_game(os.path.join(out, "first"), tgt)
+    new = judge.values(runs)
+    this = {"sha": sha, "date": time.strftime("%Y-%m-%d %H:%M"), "env": env, "values": new}
+    base = load("base.json")
+    if not base:
+        save("base.json", this)
+        save("last.json", this)
+        say("%s — первая база, сравнивать не с чем" % sha[:8])
+        return
+    kind, bad = judge.verdict(base["values"], new)
+    again = []
+    if kind == "confirm":
+        say("хуже базы %s: замерю эти сценарии снова" % ", ".join(sorted(bad)))
+        repeat_scenarios = judge.scenarios(bad)
+        # The first Electron scroll comes from the control centre's clock
+        # in a full run. The centred pointer on a fresh desk skips its scene frames.
+        if "electron" in repeat_scenarios and "control" not in repeat_scenarios:
+            repeat_scenarios.insert(0, "control")
+        replay = [{k: s["gesture_seed"] for k, s in r.get("scenarios", {}).items()
+                   if k in repeat_scenarios and "gesture_seed" in s} for r in runs]
+        again = measure_without_game(os.path.join(out, "again"), tgt, repeat_scenarios, replay)
+        kind, bad = judge.verdict(base["values"], new, judge.values(again), runs=RUNS)
+    shutil.rmtree(os.path.join(out, "target"), ignore_errors=True)
+    report = os.path.join(out, "report.md")
+    write_report(report, sha, base, kind, bad, runs, again, env, out)
+    say("%s: %s; отчёт %s" % (sha[:8], kind, report))
+    if kind == "incomplete":
+        sys.exit(2)  # the same installed release can be measured again
+    save("last.json", this)
+    if kind == "worse":
+        say("issue: %s" % file_issue(report, sha))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

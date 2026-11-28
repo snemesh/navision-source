@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that other people's apps come out the right size at a fractional
+monitor scale, as they do at 1, and stay so when the scale changes while
+they run (docs/shell/foreign.md, «Масштаб чужих программ»).
+
+Each toolkit shows the same line of text, started as the dock starts apps
+(`nova-ctl spawn`, so with `nova-launch`'s environment); its width in
+logical pixels at --scale 1.5 is that at --scale 1, within TOLERANCE:
+GTK 3 on Wayland and on X11 (python3-gi), GTK 4 (zenity), and Telegram
+Desktop (Qt 6 that rounds the scale for itself) when it is installed.
+X11 apps with bitmap fonts (xmessage) are known to come out at 2/3
+(`nova-comp/src/xwayland/mod.rs`) and are not measured.
+
+Then the scale changes while they run (1 → 1.5): Telegram keeps its
+logical size and its text, and NovaOS names the X11 app that needs a
+restart to be sharp again.
+
+Telegram runs as a copy of its binary under a HOME, workdir and session
+bus of its own, never the user's profile (memory: never start the user's
+Telegram with -workdir). TELEGRAM names the binary; by default the one in
+~/.local/opt/Telegram.
+
+    cargo build --release -p nova-comp -p nova-ctl
+    scripts/check-app-scale [OUT_DIR]
+
+Needs a GPU render node.
+"""
+
+import os
+import shutil
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import Checks, Desk, wait_for  # noqa: E402
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-app-scale-")
+TEXT = "Quick_brown_fox_jumps_over_the_lazy_dog_0123456789"
+# How far a size at 1.5 may be from the one at 1: text is hinted to whole
+# device pixels at each scale, which moves a long line by a few percent.
+TOLERANCE = 0.10
+# How long an app may take to draw its first frame once its window is
+# there: Telegram lays out and loads fonts after mapping (~1 s here, more
+# under load). A look before that sees an empty window, and the check fails
+# naming the app, so this is a ceiling, not a pause.
+DRAWN = 30.0
+# Telegram's first window comes after it set up its profile in a fresh
+# workdir: seconds on a quiet machine, much more under load.
+TELEGRAM_START = 120.0
+
+GTK3 = """import sys, gi
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gtk
+w = Gtk.Window(title=sys.argv[1]); w.add(Gtk.Label(label=sys.argv[2])); w.connect('destroy', Gtk.main_quit); w.show_all(); Gtk.main()
+"""
+
+checks = Checks()
+
+
+def text_width(png, scale):
+    """The width in logical pixels of the widest line of dark text in a
+    window's picture: the row with the most dark pixels, the rows around it
+    that have a good share of them, and in those the widest run of dark
+    pixels whose gaps are no wider than a few letters. 0 without a picture."""
+    if png is None:
+        return 0
+    rows, stride, bpp = png.rows(), png.stride, png.bpp
+    mask = [[sum(rows[y * stride + x * bpp:y * stride + x * bpp + 3]) < 330 for x in range(png.w)] for y in range(png.h)]
+    counts = [sum(r) for r in mask]
+    top = max(range(png.h), key=lambda y: counts[y])
+    if counts[top] == 0:
+        return 0
+    band = [y for y in range(png.h) if counts[y] > counts[top] * 0.15 and abs(y - top) < 40 * scale]
+    xs = sorted({x for y in band for x in range(png.w) if mask[y][x]})
+    gap, best, start, prev = 12 * scale, 0, xs[0], xs[0]
+    for x in xs[1:] + [None]:
+        if x is None or x - prev > gap:
+            best = max(best, prev - start)
+            start = x
+        if x is not None:
+            prev = x
+    return best / scale
+
+
+def telegram():
+    path = os.environ.get("TELEGRAM") or os.path.expanduser("~/.local/opt/Telegram/Telegram")
+    return path if os.path.isfile(path) and shutil.which("dbus-run-session") else None
+
+
+class Telegram:
+    """A throwaway copy of Telegram with a home of its own."""
+
+    def __init__(self, desk):
+        self.home = tempfile.mkdtemp(prefix="check-app-scale-tg-")
+        os.makedirs(os.path.join(self.home, "opt"))
+        binary = shutil.copy(telegram(), os.path.join(self.home, "opt"))
+        env = {"HOME": self.home, "XDG_DATA_HOME": os.path.join(self.home, "data"),
+               "XDG_CONFIG_HOME": os.path.join(self.home, "config"), "XDG_CACHE_HOME": os.path.join(self.home, "cache")}
+        desk.ctl("spawn", "env", *("%s=%s" % kv for kv in env.items()), "dbus-run-session", "--", binary,
+                 "-noupdate", "-workdir", os.path.join(self.home, "work") + "/")
+
+    def close(self):
+        shutil.rmtree(self.home, True)
+
+
+def apps():
+    """(name, argv) of the toolkits this machine has."""
+    found = []
+    if shutil.which("python3"):
+        script = os.path.join(OUT, "gtk3_label.py")
+        with open(script, "w") as f:
+            f.write(GTK3)
+        found += [("gtk3-wayland", ["env", "GDK_BACKEND=wayland", "python3", script, "gtk3-wayland", TEXT]),
+                  ("gtk3-x11", ["env", "GDK_BACKEND=x11", "python3", script, "gtk3-x11", TEXT])]
+    if shutil.which("zenity"):
+        found.append(("gtk4", ["zenity", "--info", "--title", "gtk4", "--text", TEXT]))
+    return found
+
+
+def look(desk, title, scale, name):
+    """The text width in a window titled `title` once it shows text."""
+    w = desk.wait_window(lambda w: w.get("title") == title)
+    if not w:
+        return None, None
+    width = wait_for(lambda: text_width(desk.shot(name, "--window", w["id"]), scale), DRAWN)
+    return w, width
+
+
+def widths(scale):
+    out = os.path.join(OUT, "scale-%s" % scale)
+    got = {}
+    with Desk("as%d" % int(scale * 100), out, scale=scale) as d:
+        for name, argv in apps():
+            d.ctl("spawn", *argv)
+            w, width = look(d, name, scale, name)
+            got[name] = width
+            if w:
+                d.ctl("close", w["id"])
+        if telegram():
+            tg = Telegram(d)
+            try:
+                w = d.wait_window(lambda w: (w.get("app_id") or "").startswith("org.telegram.desktop"), TELEGRAM_START)
+                got["telegram"] = w and wait_for(lambda: text_width(d.shot("telegram", "--window", w["id"]), scale), DRAWN)
+            finally:
+                tg.close()
+    return got
+
+
+def live():
+    """Telegram and an X11 app at 1, then the monitor goes to 1.5."""
+    out = os.path.join(OUT, "live")
+    with Desk("asl", out, scale=1) as d:
+        tg = Telegram(d) if telegram() else None
+        try:
+            if shutil.which("xmessage"):
+                d.ctl("spawn", "xmessage", "-title", "xmessage", TEXT)
+                d.wait_window(lambda w: w.get("title") == "xmessage")
+            before = after = None
+            if tg:
+                w = d.wait_window(lambda w: (w.get("app_id") or "").startswith("org.telegram.desktop"), TELEGRAM_START)
+                checks.check(w is not None, "Telegram opens a window")
+                if w:
+                    floor = smallest_frame(d, w)
+                    before = (w["frame"]["w"], w["frame"]["h"], wait_for(lambda: text_width(d.shot("tg-1", "--window", w["id"]), 1.0), DRAWN))
+            name = d.ctl_json("outputs")[0]["name"]
+            d.ctl("output-set", name, "--scale", "1.5")
+            d.settle()
+            if tg and before:
+                w = wait_for(lambda: d.window(lambda x: x["id"] == w["id"] and abs(x["frame"]["w"] - before[0]) < 2), DRAWN) or d.window(lambda x: x["id"] == w["id"])
+                # Telegram draws again at the new scale a frame or two later.
+                kept = lambda: text_width(d.shot("tg-1.5", "--window", w["id"]), 1.5)  # noqa: E731
+                text = wait_for(lambda: (lambda t: t if abs(t - before[2]) <= before[2] * TOLERANCE else None)(kept()), DRAWN) or kept()
+                after = (w["frame"]["w"], w["frame"]["h"], text)
+                print("  Telegram at 1: %.0fx%.0f, text %.0f; after 1.5: %.0fx%.0f, text %.0f; no smaller than %.0fx%.0f" % (before + after + floor))
+                # A window that no longer fits the smaller logical screen is fitted
+                # into its work area (set_screen, PR 333), as macOS does; one that
+                # fits keeps its size. Never below the client's own minimum
+                # (PR 380, `desktop/minimums.rs` `fit_into`): Telegram's frame
+                # is at least 380×540, taller than the work area at 1.5 (521).
+                area = d.ctl_json("outputs")[0]["work_area"]
+                want = (max(floor[0], min(before[0], area["w"])), max(floor[1], min(before[1], area["h"])))
+                checks.check(abs(after[0] - want[0]) < 2 and abs(after[1] - want[1]) < 2, "Telegram keeps its logical size when the scale changes under it, fitted into the work area if it no longer fits (%.0fx%.0f)" % want)
+                checks.check(abs(after[2] - before[2]) <= before[2] * TOLERANCE, "Telegram's text keeps its size when the scale changes under it")
+            if shutil.which("xmessage"):
+                said = wait_for(lambda: "sharp again after a restart" in open(d.log_path).read(), DRAWN)
+                checks.check(bool(said), "NovaOS names the X11 app that needs a restart to be sharp")
+                d.shot("note")
+        finally:
+            if tg:
+                tg.close()
+
+
+def smallest_frame(d, w):
+    """The smallest frame NovaOS gives window `w` (its client's minimum,
+    `xdg_toplevel.set_min_size`, or the layout's): asked for 1×1 with
+    `nova-ctl move`, which stops there; then `w` is put back where it was."""
+    f = w["frame"]
+    d.ctl("move", w["id"], f["x"], f["y"], 1, 1)
+    d.settle()
+    got = d.window(lambda x: x["id"] == w["id"])["frame"]
+    d.ctl("move", w["id"], f["x"], f["y"], f["w"], f["h"])
+    d.settle()
+    wait_for(lambda: d.window(lambda x: x["id"] == w["id"] and abs(x["frame"]["w"] - f["w"]) < 2 and abs(x["frame"]["h"] - f["h"]) < 2), DRAWN)
+    return got["w"], got["h"]
+
+
+def main():
+    one, half = widths(1), widths(1.5)
+    for name in one:
+        a, b = one.get(name), half.get(name)
+        print("  %-12s text at 1: %s, at 1.5: %s (logical px)" % (name, a and round(a), b and round(b)))
+        checks.check(bool(a) and bool(b) and abs(b - a) <= a * TOLERANCE, "%s has the same size at 1.5 as at 1" % name)
+    live()
+    checks.finish(OUT)
+
+
+main()

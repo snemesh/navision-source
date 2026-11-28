@@ -1,0 +1,498 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# After an install (scripts/promote, docs/ROOT.md stage 3): bring the new
+# release to the running NovaOS with the least disruption, and say what
+# still waits — above all whether NovaOS itself must restart, which ends the
+# windows of every app, while the agents' work lives on elsewhere.
+#
+#   apply-release OLD NEW          apply, print the summary, write apply.json
+#   apply-release --check OLD NEW  say what it would do, change nothing
+#   apply-release --plan OLD NEW   the plan, one `bucket program [detail]` a line
+#
+# OLD and NEW are releases (folders with SHA256SUMS, `current` as is) or
+# SHA256SUMS files; OLD `-` is no release before. A program counts as new
+# when its hash differs: a merge that changes no program needs nothing. A
+# running one counts as old when the hash of its process's own file differs
+# from NEW's (so two installs without a restart still say the truth). How
+# each program is applied is data: scripts/apply-table.
+#
+# It runs as the user and restarts only the user's own nova-agentd, and only
+# when no agent works, waits for an answer or talks by voice under it; while
+# one does, a user unit restarts it the first moment none does. Root's services (nova-rootd,
+# nova-wifid, nova-phone-authd) do not run from the release at all: their
+# installers copy them to /usr/local/libexec, and promote refreshes the copies
+# before this runs (scripts/refresh-root-services), so it only says when a
+# copy is still older — that refresh failed. It adds no
+# waits of its own: `systemctl --user stop` of an agentd with nothing under
+# it ends at once, and systemd's own stop timeout covers the rest.
+#
+# For tests (scripts/check-apply): NOVA_APPLY_RUNNING is a file of
+# `pid program sha256 path` lines in place of /proc, NOVA_APPLY_AGENTS what
+# keeps nova-agentd busy (`nova-ctl agent busy`), NOVA_APPLY_WAIT what starts
+# the waiter for its agents (given its command line), NOVA_APPLY_LIBEXEC the folder of
+# root's copies, NOVA_APPLY_STATE where apply.json goes, NOVA_APPLY_CTL the
+# nova-ctl that asks the compositor to read the theme again and to start a
+# program, NOVA_APPLY_END what ends old processes (given their pids).
+#
+# NOVA_APPLY_ROOT_SERVICES, from scripts/promote: a file of `program state`
+# lines, what scripts/refresh-root-services said of root's services that
+# still run their old program.
+set -eu
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+TABLE="$HERE/apply-table"
+LIBEXEC="${NOVA_APPLY_LIBEXEC:-/usr/local/libexec}"
+STATE="${NOVA_APPLY_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/nova}"
+
+mode=apply
+case "${1:-}" in
+    --check) mode=check; shift ;;
+    --plan) mode=plan; shift ;;
+esac
+if [ $# -ne 2 ]; then
+    sed -n '9,11p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 2
+fi
+die() { printf 'apply-release: %s\n' "$*" >&2; exit 1; }
+
+# SHA256SUMS of a release folder, or the file itself; empty for `-`.
+sums() {
+    case "$1" in
+        -) echo /dev/null ;;
+        *) if [ -d "$1" ]; then echo "$1/SHA256SUMS"; else echo "$1"; fi ;;
+    esac
+}
+OLD=$(sums "$1")
+NEW=$(sums "$2")
+NEW_DIR=$2
+OLD_DIR=$1
+[ -r "$OLD" ] || die "нет $OLD"
+[ -r "$NEW" ] || die "нет $NEW"
+[ -r "$TABLE" ] || die "нет $TABLE"
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+# The hash of program $2 in sums file $1, empty when it has none.
+hash_of() { awk -v p="target/release/$2" '$2 == p { print $1; exit }' "$1"; }
+
+# The NovaOS programs this user runs: `pid program sha256 path`.
+awk '!/^#/ && NF { print $1 }' "$TABLE" >"$TMP/known"
+# Modes the table names apart (PROGRAM:MODE, `respawn`): a process of
+# PROGRAM run with `--MODE` counts as PROGRAM:MODE.
+awk '!/^#/ && $1 ~ /:/ { print $1 }' "$TABLE" >"$TMP/modes"
+running() {
+    if [ -n "${NOVA_APPLY_RUNNING:-}" ]; then
+        cat "$NOVA_APPLY_RUNNING"
+        return
+    fi
+    find /proc -mindepth 2 -maxdepth 2 -name exe -user "$(id -u)" -printf '%h %l\n' 2>/dev/null |
+        while read -r dir path; do
+            prog=${path##*/}
+            prog=${prog% (deleted)}
+            grep -qxF -- "$prog" "$TMP/known" || continue
+            # The session's compositor drives the monitors; a headless check
+            # or a nested «Стенд» of a working folder is not the session.
+            if [ "$prog" = nova-comp ]; then
+                case " $(tr '\0' ' ' 2>/dev/null <"$dir/cmdline") " in
+                    *" --backend udev "*) ;;
+                    *) continue ;;
+                esac
+            fi
+            while IFS=: read -r base m; do
+                [ "$prog" = "$base" ] || continue
+                case " $(tr '\0' ' ' 2>/dev/null <"$dir/cmdline") " in
+                    *" --$m "*) prog="$base:$m" ;;
+                esac
+            done <"$TMP/modes"
+            # The process's own file, even one a later install deleted.
+            # stderr first: a process gone since the listing makes the shell
+            # itself complain about the `<`, and that is no news.
+            sum=$(sha256sum 2>/dev/null <"$dir/exe") || continue
+            echo "${dir#/proc/} $prog ${sum%% *} $path"
+        done
+}
+running >"$TMP/running"
+
+# Processes running program $1: all of them, or only those not at hash $2.
+count() {
+    awk -v p="$1" -v h="${2:-}" '$2 == p && (h == "" || $3 != h) { n++ } END { print n + 0 }' "$TMP/running"
+}
+
+# What keeps nova-agentd from a restart now, asked of the service itself
+# (`nova-ctl agent busy`): agents at work or waiting for the person, voice
+# talks. Chats that only wait for a message do not count: their CLIs end
+# with the old service and the next message picks them up again. (Counting
+# the processes under the unit counted those too: with a chat open it never
+# reached 0, and a new release never came to the service.) Not known (no
+# service, an answer that is not a number) counts as busy.
+agents_busy() {
+    if [ -n "${NOVA_APPLY_AGENTS:-}" ]; then
+        echo "$NOVA_APPLY_AGENTS"
+        return
+    fi
+    if ! n=$("$NEW_DIR/target/release/nova-ctl" agent busy 2>/dev/null </dev/null) || ! [ "$n" -ge 0 ] 2>/dev/null; then
+        echo unknown
+        return
+    fi
+    echo "$n"
+}
+
+# The restart of the service, and the moment for it, are one step decided
+# by the service itself (`nova-ctl agent when-idle`, nova_agent::drain):
+# once nothing holds it, it starts no new turn until the restart is done,
+# and a message meanwhile waits for the next service instead of starting a
+# turn the restart would cut (2026-11-17: a dispatcher told its task in the
+# very second the look said free). An older service is looked at, then
+# restarted: the race it was.
+#
+# Now: only if nothing holds it in that very moment (exit 3: busy, the
+# number on stdout). NOVA_APPLY_AGENTS, for tests: that count instead.
+restart_now() {
+    if [ -n "${NOVA_APPLY_AGENTS:-}" ]; then
+        [ "$NOVA_APPLY_AGENTS" = 0 ] || { echo "$NOVA_APPLY_AGENTS"; return 3; }
+        "$NEW_DIR/scripts/nova-agentd" restart >&2
+        return
+    fi
+    "$NEW_DIR/target/release/nova-ctl" agent when-idle --now "$NEW_DIR/scripts/nova-agentd" restart
+}
+
+# Later: a user unit of its own restarts it from the new release the first
+# moment nothing keeps it (the service tells it; no polling, no time
+# limit: the agents' work may take hours). A waiter of an earlier install
+# gives way to this one, and the turns it held back go. The service gone
+# meanwhile (someone restarted it) ends the wait without a restart.
+# NOVA_APPLY_WAIT, for tests, is run with the waiter's command line instead
+# of systemd-run.
+WAITER=nova-agentd-apply
+start_waiter() {
+    set -- "$NEW_DIR/target/release/nova-ctl" agent when-idle "$NEW_DIR/scripts/nova-agentd" restart
+    if [ -n "${NOVA_APPLY_WAIT:-}" ]; then
+        "$NOVA_APPLY_WAIT" "$@"
+        return
+    fi
+    systemctl --user stop "$WAITER" 2>/dev/null || true
+    systemctl --user reset-failed "$WAITER" 2>/dev/null || true
+    systemd-run --user --quiet --collect --unit="$WAITER" \
+        --description="NovaOS: nova-agentd onto the new release once its agents are free" \
+        "$@"
+}
+
+# The plan: `bucket program [detail]` a line.
+#   restart      the running compositor is old
+#   dev          the session runs from a working folder, not the release
+#   applied      new, nothing more to do (next start, next call)
+#   restarted    restarted now (nova-agentd)
+#   wait-idle    an idle-stopping service is running: new after it stops
+#   wait-agents  nova-agentd: agents keep it busy (detail: how many, or unknown;
+#                then `failed` when its restart failed, `nowaiter` when no waiter started)
+#   open         an app with old windows open (detail: count, then its name)
+#   respawn      a mode the compositor starts: old ones are ended and the
+#                new one started now (detail: count, then its name)
+#   terminals    terminals on the old nova-keeper (detail: count)
+#   session      new with the next restart of NovaOS
+#   login        new with the next login on tty1 (the session's holder)
+#   separate     root's copy is older (detail: its installer)
+#   separate-wait  root's copy is the release's, the running service is not
+#                yet (detail: `idle` — until its idle stop; `retiring` — it
+#                was asked to make way and does once nothing is in progress)
+#   separate-old   …and it cannot be asked: it runs until someone stops it
+#   unknown      a program the table does not know
+#   reload       data the running compositor reads again on request (the
+#                theme), when it is not restarted anyway
+plan() {
+    agents_new=
+    while read -r prog how word; do
+        case "$prog" in '' | '#'*) continue ;; esac
+        new=$(hash_of "$NEW" "${prog%%:*}")
+        [ -n "$new" ] || continue
+        old=$(hash_of "$OLD" "${prog%%:*}")
+        changed=
+        [ "$old" = "$new" ] || changed=1
+        stale=$(count "$prog" "$new")
+        case "$how" in
+            restart)
+                path=$(awk -v p="$prog" '$2 == p { $1 = $2 = $3 = ""; sub(/^ +/, ""); print; exit }' "$TMP/running")
+                case "$path" in
+                    '' | */releases/* | */current/*) ;;
+                    *) echo "dev $prog $path" ;;
+                esac
+                if [ "$stale" -gt 0 ]; then echo "restart $prog"; elif [ -n "$changed" ]; then echo "applied $prog"; fi ;;
+            session)
+                # Not a process of its own (the GTK module): loaded by what
+                # the compositor starts, from the folder it started in.
+                case "$prog" in
+                    *.so) if [ -n "$changed" ] && [ "$(count nova-comp)" -gt 0 ]; then stale=1; fi ;;
+                esac
+                if [ "$stale" -gt 0 ]; then echo "session $prog"; elif [ -n "$changed" ]; then echo "applied $prog"; fi ;;
+            login)
+                if [ "$stale" -gt 0 ]; then echo "login $prog"; elif [ -n "$changed" ]; then echo "applied $prog"; fi ;;
+            idle)
+                if [ "$stale" -gt 0 ]; then echo "wait-idle $prog"; elif [ -n "$changed" ]; then echo "applied $prog"; fi ;;
+            agents)
+                if [ -n "$changed" ] || [ "$stale" -gt 0 ]; then agents_new="$agents_new $prog"; fi ;;
+            terminal)
+                if [ "$stale" -gt 0 ]; then echo "terminals $prog $stale"; elif [ -n "$changed" ]; then echo "applied $prog"; fi ;;
+            app)
+                if [ "$stale" -gt 0 ]; then echo "open $prog $stale ${word:-$prog}"; elif [ -n "$changed" ]; then echo "applied $prog"; fi ;;
+            respawn)
+                [ "$stale" -eq 0 ] || echo "respawn $prog $stale ${word:-$prog}" ;;
+            call)
+                [ -z "$changed" ] || echo "applied $prog" ;;
+            separate)
+                # Only where it was installed; its own copy is what runs.
+                [ -f "$LIBEXEC/$prog" ] || continue
+                have=$(sha256sum <"$LIBEXEC/$prog" 2>/dev/null) || { echo "separate $prog ${word:-}"; continue; }
+                [ "${have%% *}" = "$new" ] || echo "separate $prog ${word:-}" ;;
+            *) echo "unknown $prog" ;;
+        esac
+    done <"$TABLE"
+    # Root's services refreshed in this install that still run the old
+    # program: root sees that, this user does not, so it is taken on its word.
+    if [ -r "${NOVA_APPLY_ROOT_SERVICES:-}" ]; then
+        awk '$2 == "idle" || $2 == "retiring" { print "separate-wait", $1, $2 } $2 == "old" { print "separate-old", $1 }' "$NOVA_APPLY_ROOT_SERVICES"
+    fi
+    # nova-agentd finds what it starts for agents next to its own file, so
+    # one restart brings them all.
+    if [ -n "$agents_new" ]; then
+        if [ "$(count nova-agentd)" -eq 0 ]; then
+            for p in $agents_new; do echo "applied $p"; done
+        else
+            busy=$(agents_busy)
+            if [ "$busy" = 0 ]; then
+                for p in $agents_new; do echo "restarted $p"; done
+            else
+                for p in $agents_new; do echo "wait-agents $p $busy"; done
+            fi
+        fi
+    fi
+    # The theme: a running compositor that stays reads it again when asked
+    # (nova-ctl reload); one that restarts, or none, reads it at start.
+    old_tokens=$(tokens_hash "$OLD_DIR")
+    new_tokens=$(tokens_hash "$NEW_DIR")
+    if [ -n "$new_tokens" ] && [ "$old_tokens" != "$new_tokens" ] && [ "$(count nova-comp)" -gt 0 ] &&
+        [ "$(count nova-comp "$(hash_of "$NEW" nova-comp)")" -eq 0 ]; then
+        echo "reload design/tokens.json"
+    fi
+    # Programs of the release the table does not know.
+    awk '{ sub(/^target\/release\//, "", $2); print $2 }' "$NEW" | while read -r prog; do
+        grep -qxF -- "$prog" "$TMP/known" || echo "unknown $prog"
+    done
+}
+# The hash of release folder $1's theme, empty without one.
+tokens_hash() {
+    [ -f "$1/design/tokens.json" ] || return 0
+    sha256sum <"$1/design/tokens.json" | cut -d' ' -f1
+}
+plan >"$TMP/plan"
+
+if [ "$mode" = plan ]; then
+    cat "$TMP/plan"
+    exit 0
+fi
+
+# Do what the plan says can be done now.
+if [ "$mode" = apply ] && grep -q '^restarted nova-' "$TMP/plan"; then
+    # Asked again right before: an agent started since the plan stays; one
+    # that starts between this look and the restart waits for the restart
+    # ([`restart_now`]). The new release's own script: it starts the unit
+    # from `current`.
+    busy=$(agents_busy)
+    rc=3
+    if [ "$busy" = 0 ]; then
+        rc=0
+        now=$(restart_now) || rc=$?
+        [ "$rc" != 3 ] || busy=${now:-unknown}
+    fi
+    if [ "$rc" = 3 ]; then
+        sed -i "s/^restarted \(.*\)/wait-agents \1 $busy/" "$TMP/plan"
+    elif [ "$rc" != 0 ]; then
+        echo "apply-release: nova-agentd не перезапустился: scripts/nova-agentd log" >&2
+        sed -i 's/^restarted /wait-agents /; /^wait-agents /s/$/ failed/' "$TMP/plan"
+    fi
+fi
+if [ "$mode" = apply ] && grep -q '^wait-agents ' "$TMP/plan" && ! grep -q '^wait-agents .* failed$' "$TMP/plan"; then
+    if ! start_waiter; then
+        echo "apply-release: не удалось поставить ожидание агентов ($WAITER): перезапуск службы — scripts/nova-agentd restart" >&2
+        sed -i '/^wait-agents /s/$/ nowaiter/' "$TMP/plan"
+    fi
+fi
+
+# Desktop entries and default programs (scripts/nova-portals: the viewer
+# for pictures, the editor for text…) follow the release. The session runs
+# it only at login, so an install that changes it runs the new one now; an
+# install that does not, nothing. It writes only the user's own files.
+if [ "$mode" = apply ] && [ -x "$NEW_DIR/scripts/nova-portals" ] &&
+    ! cmp -s "$OLD_DIR/scripts/nova-portals" "$NEW_DIR/scripts/nova-portals" 2>/dev/null; then
+    if ! "$NEW_DIR/scripts/nova-portals" >/dev/null; then
+        echo "apply-release: scripts/nova-portals не прошёл; программы по умолчанию — со следующего входа" >&2
+    fi
+fi
+
+# Old processes of a mode the compositor starts (the desktop's widgets):
+# they hold nothing of their own, so they are ended and the compositor
+# asked to start the new release's at once (`nova-ctl spawn`), not left
+# until the next restart of NovaOS. Without a compositor nothing is
+# started: the next one starts them.
+end_pids() {
+    if [ -n "${NOVA_APPLY_END:-}" ]; then
+        "$NOVA_APPLY_END" "$@"
+        return
+    fi
+    kill -TERM "$@" 2>/dev/null || true
+    # SIGTERM ends them at once (no work to finish); 5 s is a loaded
+    # machine, then they are killed, so the new one is never handed to them
+    # as their single instance.
+    n=0
+    while [ $n -lt 50 ]; do
+        alive=
+        for pid; do [ ! -d "/proc/$pid" ] || alive=1; done
+        [ -n "$alive" ] || return 0
+        sleep 0.1
+        n=$((n + 1))
+    done
+    echo "apply-release: не ушли за 5 с после SIGTERM, убиты: $*" >&2
+    kill -KILL "$@" 2>/dev/null || true
+}
+if [ "$mode" = apply ] && grep -q '^respawn ' "$TMP/plan"; then
+    ctl=${NOVA_APPLY_CTL:-$NEW_DIR/target/release/nova-ctl}
+    for prog in $(awk '$1 == "respawn" { print $2 }' "$TMP/plan"); do
+        new=$(hash_of "$NEW" "${prog%%:*}")
+        # shellcheck disable=SC2046 # the pids, one word each
+        end_pids $(awk -v p="$prog" -v h="$new" '$2 == p && $3 != h { print $1 }' "$TMP/running")
+        [ "$(count nova-comp)" -gt 0 ] || continue
+        if ! why=$("$ctl" spawn "$NEW_DIR/target/release/${prog%%:*}" "--${prog#*:}" 2>&1); then
+            echo "apply-release: nova-ctl spawn ${prog%%:*} --${prog#*:}: $why" >&2
+            sed -i "s|^respawn $prog |respawn-failed $prog |" "$TMP/plan"
+        fi
+    done
+fi
+
+# The running compositor reads the theme again (the new release's nova-ctl).
+if [ "$mode" = apply ] && grep -q '^reload ' "$TMP/plan"; then
+    ctl=${NOVA_APPLY_CTL:-$NEW_DIR/target/release/nova-ctl}
+    if ! why=$("$ctl" reload 2>&1); then
+        echo "apply-release: nova-ctl reload: $why" >&2
+        sed -i 's/^reload \(.*\)/reload-failed \1/' "$TMP/plan"
+    fi
+fi
+
+# The programs of bucket $1, comma-separated; $2 picks what to show.
+list() {
+    awk -v b="$1" -v how="${2:-name}" '
+        $1 != b { next }
+        { s = $2 }
+        how == "app" { s = $4; for (i = 5; i <= NF; i++) s = s " " $i; if ($3 > 1) s = s " (" $3 ")" }
+        { out = out (out == "" ? "" : ", ") s }
+        END { print out }' "$TMP/plan"
+}
+
+# The programs of bucket $1 whose detail is $2, comma-separated.
+list_of() {
+    awk -v b="$1" -v d="$2" '$1 == b && $3 == d { out = out (out == "" ? "" : ", ") $2 } END { print out }' "$TMP/plan"
+}
+
+summary() {
+    lead=$1
+    say() { printf '%s%s\n' "$lead" "$*"; }
+    if dev=$(awk '$1 == "dev" { print $3; exit }' "$TMP/plan") && [ -n "$dev" ]; then
+        say "Сеанс идёт из рабочей папки ($dev), не из установленной версии: она начнёт работать после выхода из NovaOS и входа на tty1."
+    fi
+    l=$(list applied); [ -z "$l" ] || say "Применено без перезапуска: $l."
+    l=$(list restarted)
+    if [ -n "$l" ]; then
+        if [ "$mode" = check ]; then
+            say "Будет перезапущена служба агентов (агентов в ней сейчас нет): $l."
+        else
+            say "Перезапущена служба агентов (агентов в ней не было): $l."
+        fi
+    fi
+    l=$(list wait-idle); [ -z "$l" ] || say "Работают сейчас — новая версия со следующего запуска, когда погаснут сами: $l."
+    l=$(list wait-agents)
+    if [ -n "$l" ]; then
+        busy=$(awk '$1 == "wait-agents" { print $3; exit }' "$TMP/plan")
+        case "$busy" in
+            unknown) why="не видно, заняты ли агенты" ;;
+            *) why="заняты сейчас: $busy — агенты за работой, ждут ответа или идёт голосовой разговор" ;;
+        esac
+        if grep -q '^wait-agents .* failed$' "$TMP/plan"; then
+            say "Не применилось (перезапуск не удался): $l — scripts/nova-agentd restart."
+        elif [ "$mode" = check ] || grep -q '^wait-agents .* nowaiter$' "$TMP/plan"; then
+            say "Применится, когда агенты освободятся ($why): $l — тогда scripts/nova-agentd restart."
+        else
+            say "Применится сама, как только агенты освободятся ($why): $l — службу перезапустит $WAITER; простаивающие чаты продолжатся с того же места."
+        fi
+    fi
+    l=$(list open app); [ -z "$l" ] || say "Откроются новыми при следующем запуске (сейчас открыты со старой версией): $l."
+    l=$(list respawn app)
+    if [ -n "$l" ]; then
+        if [ "$mode" = check ]; then say "Будут запущены заново с новой версией: $l."; else say "Запущены заново с новой версией: $l."; fi
+    fi
+    l=$(list respawn-failed app); [ -z "$l" ] || say "Не удалось запустить заново (см. выше), запустятся с ближайшим перезапуском NovaOS: $l."
+    l=$(awk '$1 == "terminals" { print $3 }' "$TMP/plan")
+    [ -z "$l" ] || say "Открытые терминалы ($l) остаются на прежней nova-keeper, новые — на новой."
+    if grep -q '^reload ' "$TMP/plan"; then
+        if [ "$mode" = check ]; then say "Тема будет прочитана заново без перезапуска."; else say "Тема прочитана заново без перезапуска."; fi
+    fi
+    if grep -q '^reload-failed ' "$TMP/plan"; then say "Тему перечитать не удалось (см. выше): она обновится с ближайшим перезапуском NovaOS."; fi
+    l=$(list login); [ -z "$l" ] || say "Со следующего входа на tty1 (держит сеанс, «Перезапустить NovaOS» его не меняет): $l."
+    l=$(list separate)
+    if [ -n "$l" ]; then
+        how=$(awk '$1 == "separate" { printf "%s%s", (n++ ? ", " : ""), "sudo '"$NEW_DIR"'/scripts/" $3 }' "$TMP/plan")
+        say "Службы root остались прежними (обновить их от root не вышло): $l — $how."
+    fi
+    l=$(list_of separate-wait idle)
+    [ -z "$l" ] || say "Службы root обновлены, но работают сейчас прежние — новая со следующего запуска, когда погаснут сами после простоя: $l."
+    l=$(list_of separate-wait retiring)
+    [ -z "$l" ] || say "Служба root обновлена, работающая уступит место новой сама, как только в ней не будет вызова, вопроса и подключения телефона: $l."
+    l=$(list separate-old)
+    [ -z "$l" ] || say "ВНИМАНИЕ: служба root обновлена на диске, но работает прежняя и уступить место по просьбе не умеет" \
+        "(она старше этой возможности): $l — новая начнёт работать после sudo systemctl stop $l," \
+        "когда не идёт подключение телефона, или после перезагрузки."
+    l=$(list unknown); [ -z "$l" ] || say "Не знаю, как применить (нет в scripts/apply-table): $l — надёжно только перезапуск NovaOS."
+    l=$(list session)
+    r=$(list restart)
+    if [ -n "$r" ]; then
+        say "Нужен перезапуск NovaOS: да (изменился $r${l:+; с ним же: $l})."
+    elif [ -n "$(list unknown)" ]; then
+        say "Нужен перезапуск NovaOS: да (неизвестные программы)."
+    elif [ -n "$l" ]; then
+        say "Нужен перезапуск NovaOS: не срочно — с ближайшим перезапуском обновятся $l."
+    else
+        say "Нужен перезапуск NovaOS: нет."
+    fi
+}
+
+# A JSON array of the programs of bucket $1.
+json_list() {
+    awk -v b="$1" '$1 == b { gsub(/[\\"]/, ""); printf "%s\"%s\"", (n++ ? ", " : ""), $2 } END { if (n) print "" }' "$TMP/plan" | sed 's/^/[/; s/$/]/'
+}
+
+json() {
+    release=$(sed -n 's/^sha=//p' "$NEW_DIR/RELEASE" 2>/dev/null || true)
+    before=$(sed -n 's/^sha=//p' "$1/RELEASE" 2>/dev/null || true)
+    restart=false
+    if grep -q '^restart \|^unknown ' "$TMP/plan"; then restart=true; fi
+    soon=false
+    if grep -q '^session ' "$TMP/plan"; then soon=true; fi
+    # Each bucket even when empty: readers need not guess.
+    printf '{\n'
+    printf '  "release": "%s",\n  "before": "%s",\n  "date": "%s",\n' "$release" "$before" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf '  "restart_needed": %s,\n  "restart_soon": %s,\n' "$restart" "$soon"
+    for b in restart session login reload applied restarted respawn respawn-failed wait-idle wait-agents open terminals separate separate-wait separate-old unknown; do
+        key=$(echo "$b" | tr - _)
+        printf '  "%s": %s,\n' "$key" "$(json_list "$b" | grep . || echo '[]')"
+    done
+    printf '  "summary": "%s"\n}\n' "$(summary '' | tr '\n' ' ' | sed 's/[\\"]//g; s/ $//')"
+}
+
+if [ "$mode" = check ]; then
+    echo "Применение новой версии (проверка, ничего не меняется):"
+    summary '  '
+    exit 0
+fi
+summary ''
+mkdir -p "$STATE"
+json "$1" >"$STATE/apply.json.new"
+mv -f "$STATE/apply.json.new" "$STATE/apply.json"

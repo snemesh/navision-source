@@ -1,0 +1,179 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: FSL-1.1-ALv2 -->
+<!-- Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com> -->
+<!--
+  «Разговор»: распознаваемая речь в самой голосовой строке поля ввода (#1699).
+  Фраза, сказанная в идущий ход, ждёт в службе конца слов агента
+  (Journal::push, held) и встаёт в тред после его реплики — порядок истории
+  не меняется. Пока «думает», строка поля ввода показывает, что услышано.
+  Три варианта на одном содержимом; `?theme=dark`. Цвета и размеры —
+  design/brain/index.html, ui/talk.rs (status, switch, button).
+-->
+<html lang="ru">
+<meta charset="utf-8">
+<title>Помощник — услышанное в голосовой строке: три варианта</title>
+<style>
+:root {
+  --wall: radial-gradient(60% 70% at 15% 20%, #A7BCF8, transparent 70%), radial-gradient(55% 60% at 85% 15%, #D7B3F5, transparent 70%),
+          radial-gradient(60% 70% at 80% 85%, #F8C2AE, transparent 70%), #E7C3F4;
+  --pane: rgba(250, 250, 255, 0.82); --solid: rgba(255, 255, 255, 0.94);
+  --text: #1B1D2E; --text-2: #5D6178; --muted: #8B8FA8; --line: rgba(27, 29, 46, 0.08); --border: rgba(40, 40, 110, 0.13);
+  --accent: #5B5BF0; --from: #7C5CFF; --to: #36C9F0; --success: #2FA57C; --bubble: rgba(124, 92, 255, 0.10);
+  --soft: rgba(124, 92, 255, 0.09); --soft-ok: rgba(47, 165, 124, 0.10);
+  --shadow: 0 0 0 1px var(--border), 0 6px 18px rgba(30, 30, 80, 0.07);
+  --ui: "Inter", system-ui, sans-serif;
+}
+:root[data-theme="dark"] {
+  --wall: radial-gradient(60% 70% at 15% 20%, #33429A, transparent 70%), radial-gradient(55% 60% at 85% 15%, #4E33A0, transparent 70%),
+          radial-gradient(60% 70% at 80% 85%, #7A3872, transparent 70%), #3E3A9A;
+  --pane: rgba(28, 30, 52, 0.88); --solid: rgba(42, 44, 72, 0.96);
+  --text: #ECEEFA; --text-2: #A3A8C3; --muted: #757A98; --line: rgba(255, 255, 255, 0.07); --border: rgba(255, 255, 255, 0.11);
+  --accent: #8EA2FF; --success: #7FDDB3; --bubble: rgba(124, 92, 255, 0.24);
+  --soft: rgba(142, 162, 255, 0.14); --soft-ok: rgba(127, 221, 179, 0.12);
+  --shadow: 0 0 0 1px var(--border), 0 8px 22px rgba(0, 0, 0, 0.28);
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { background: var(--wall); font: 14px/20px var(--ui); color: var(--text); padding: 26px; -webkit-font-smoothing: antialiased; }
+h1 { font-size: 17px; font-weight: 650; margin-bottom: 4px; }
+.sub { color: var(--text-2); font-size: 13px; max-width: 1500px; margin-bottom: 18px; }
+table { border-collapse: separate; border-spacing: 18px 14px; margin: -14px -18px; }
+th { text-align: left; font-size: 13px; font-weight: 650; vertical-align: bottom; padding-bottom: 2px; }
+th small { display: block; font-weight: 400; color: var(--text-2); font-size: 12.5px; max-width: 980px; }
+td.state { font-size: 12.5px; font-weight: 600; color: var(--text-2); width: 120px; vertical-align: middle; }
+td.state small { display: block; font-weight: 400; color: var(--muted); }
+.cell { width: 1000px; background: var(--pane); border-radius: 14px; box-shadow: var(--shadow); padding: 12px 16px 14px; }
+.narrow .cell { width: 560px; }
+.think { display: flex; gap: 8px; align-items: center; color: var(--muted); font-size: 13px; margin: 0 4px 10px; }
+.bead { background: linear-gradient(90deg, var(--from), var(--to)); -webkit-background-clip: text; background-clip: text; color: transparent; font-weight: 700; letter-spacing: 1px; }
+/* the composer as it is while talking: +, the status line, «Голос: …», «Завершить», stop */
+.box { border-radius: 14px; background: var(--solid); padding: 0 8px 0 8px; display: grid; align-items: center;
+  box-shadow: 0 0 0 1.5px rgba(124, 92, 255, .45), 0 0 0 5px rgba(124, 92, 255, .08); font-size: 14px; }
+.bar { display: flex; align-items: center; gap: 8px; height: 50px; min-width: 0; }
+.plus { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; color: var(--text-2); box-shadow: 0 0 0 1px var(--border); flex: none; font-size: 17px; }
+.d { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.word { font-weight: 600; white-space: nowrap; flex: none; }
+.help { color: var(--text-2); flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.switch { font-size: 12.5px; color: var(--text-2); border-radius: 9px; padding: 4px 9px; box-shadow: 0 0 0 1px var(--border); white-space: nowrap; flex: none; }
+.end { display: flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 500; padding: 0 11px; height: 30px; border-radius: 15px; box-shadow: 0 0 0 1px var(--border); white-space: nowrap; flex: none; }
+.end .d { background: var(--from); }
+.stop { width: 32px; height: 32px; border-radius: 50%; background: linear-gradient(135deg, #A890F2, #7255D8); display: grid; place-items: center; flex: none; }
+.stop i { width: 10px; height: 10px; border-radius: 2px; background: #fff; }
+.narrow .switch { display: none; }
+.bars { display: flex; gap: 2px; align-items: center; width: 14px; height: 14px; flex: none; }
+.bars i { width: 3px; border-radius: 2px; background: var(--success); display: block; }
+.ok { width: 14px; height: 14px; flex: none; stroke: var(--success); fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.tail { color: var(--muted); }
+.heard { color: var(--text); }
+.n { font-size: 11.5px; font-weight: 650; color: var(--accent); background: var(--soft); border-radius: 9px; padding: 0 7px; line-height: 18px; flex: none; white-space: nowrap; }
+/* A: the words take the help's place; the newest end is kept (the start fades) */
+.a-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; direction: rtl; text-align: left;
+  -webkit-mask: linear-gradient(90deg, transparent, #000 28px); mask: linear-gradient(90deg, transparent, #000 28px); }
+.a-text span { direction: ltr; unicode-bidi: isolate; }
+.a-text.fits { -webkit-mask: none; mask: none; }
+.after { font-size: 12px; color: var(--muted); white-space: nowrap; flex: none; }
+/* B: the composer grows up by a line of words over its bar, inside the same outline */
+.b-words { padding: 9px 6px 0 40px; font-size: 14px; line-height: 20px; display: flex; gap: 8px; align-items: flex-start; }
+.b-words .t { flex: 1; min-width: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.b-words .k { font-size: 11.5px; font-weight: 600; color: var(--muted); padding-top: 1px; white-space: nowrap; }
+.b-words + .b-words { padding-top: 4px; }
+.b-sep { height: 1px; background: var(--line); margin: 8px 6px 0 40px; }
+/* C: a capsule in the bar: what is heard, tinted; accepted turns green with a check */
+.cap { flex: 1; min-width: 0; display: flex; align-items: center; gap: 7px; height: 30px; padding: 0 11px; border-radius: 15px; background: var(--soft); }
+.cap.okay { background: var(--soft-ok); }
+.cap .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cap .t.end-kept { direction: rtl; text-align: left; text-overflow: clip; -webkit-mask: linear-gradient(90deg, transparent, #000 22px); mask: linear-gradient(90deg, transparent, #000 22px); }
+.cap .t.end-kept span { direction: ltr; unicode-bidi: isolate; }
+.rules { margin-top: 22px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; max-width: 2000px; }
+.rules section { background: var(--pane); border-radius: 14px; box-shadow: var(--shadow); padding: 12px 16px; font-size: 12.5px; color: var(--text-2); }
+.rules h2 { font-size: 13px; color: var(--text); margin-bottom: 4px; }
+.rules p + p { margin-top: 4px; }
+</style>
+<script>
+if (new URLSearchParams(location.search).get('theme') === 'dark') document.documentElement.dataset.theme = 'dark';
+</script>
+<body>
+<h1>Где видно, что я вас слышу: в самой голосовой строке поля ввода</h1>
+<div class="sub">Без карточек и тостов сверху. Строка «Слушаю — говорите, фраза уйдёт сама…» сама показывает распознаваемое; закончили фразу — «Принято», пока агент дописывает реплику; когда фраза встаёт в тред (один раз, после его реплики, как сейчас), строка возвращается к обычной подсказке. Одно и то же содержимое в трёх вариантах.</div>
+
+<table>
+<tr><th></th>
+  <th>A · Текст вместо подсказки<small>Одна строка, высота поля не меняется. Слова занимают место подсказки; длинная фраза показывает свой конец, начало уходит в прозрачность.</small></th>
+  <th>B · Поле подрастает на строку вверх<small>Внутри той же рамки над кнопками появляется строка слов (до двух строк). Нижняя строка остаётся как есть: «Слышу», «Отвечаю».</small></th>
+  <th>C · Капсула в строке<small>Высота не меняется. Слова — в тонированной капсуле на месте подсказки; принятая фраза — зелёная с галочкой, несколько — счётчик.</small></th></tr>
+
+<!-- 1: hearing now -->
+<tr><td class="state">Слышу сейчас<small>агент думает, вы говорите</small></td>
+  <td><div class="cell"><div class="think"><span class="bead">···</span> Думает 14 с</div><div class="box"><div class="bar">
+    <span class="plus">+</span><span class="bars"><i style="height:7px"></i><i style="height:13px"></i><i style="height:9px"></i></span><span class="word">Слышу</span>
+    <span class="a-text fits"><span><span class="heard">а если там тот же тест</span> <span class="tail">что вчера</span></span></span>
+    <span class="switch">🎙 Голос: Диспетчер NovaOS</span><span class="end"><span class="d"></span>Завершить</span><span class="stop"><i></i></span></div></div></div></td>
+  <td><div class="cell"><div class="think"><span class="bead">···</span> Думает 14 с</div><div class="box">
+    <div class="b-words"><span class="t"><span class="heard">а если там тот же тест</span> <span class="tail">что вчера</span></span></div>
+    <div class="bar"><span class="plus">+</span><span class="bars"><i style="height:7px"></i><i style="height:13px"></i><i style="height:9px"></i></span><span class="word">Слышу</span><span class="help">— Диспетчер думает</span>
+    <span class="switch">🎙 Голос: Диспетчер NovaOS</span><span class="end"><span class="d"></span>Завершить</span><span class="stop"><i></i></span></div></div></div></td>
+  <td><div class="cell"><div class="think"><span class="bead">···</span> Думает 14 с</div><div class="box"><div class="bar">
+    <span class="plus">+</span><span class="d" style="background:var(--from)"></span><span class="word">Думает</span>
+    <span class="cap"><span class="bars"><i style="height:7px"></i><i style="height:13px"></i><i style="height:9px"></i></span><span class="t"><span class="heard">а если там тот же тест</span> <span class="tail">что вчера</span></span></span>
+    <span class="switch">🎙 Голос: Диспетчер NovaOS</span><span class="end"><span class="d"></span>Завершить</span><span class="stop"><i></i></span></div></div></div></td></tr>
+
+<!-- 2: accepted, waits for the answer's end -->
+<tr><td class="state">Принято<small>фраза у агента, в тред — после его реплики</small></td>
+  <td><div class="cell"><div class="think"><span class="bead">···</span> Пишет ответ</div><div class="box"><div class="bar">
+    <span class="plus">+</span><svg class="ok" viewBox="0 0 14 14"><path d="M2.5 7.5l3 3 6-7"/></svg><span class="word">Принято</span>
+    <span class="help"><span class="heard">А если там тот же тест, что вчера падал?</span></span><span class="after">в тред после ответа</span>
+    <span class="switch">🎙 Голос: Диспетчер NovaOS</span><span class="end"><span class="d"></span>Завершить</span><span class="stop"><i></i></span></div></div></div></td>
+  <td><div class="cell"><div class="think"><span class="bead">···</span> Пишет ответ</div><div class="box">
+    <div class="b-words"><svg class="ok" viewBox="0 0 14 14" style="margin:3px 0 0 -22px"><path d="M2.5 7.5l3 3 6-7"/></svg><span class="t">А если там тот же тест, что вчера падал?</span><span class="k">в тред после ответа</span></div>
+    <div class="b-words"><span class="t"><span class="heard">и посмотри</span> <span class="tail">заодно поезд</span></span></div>
+    <div class="bar"><span class="plus">+</span><span class="bars"><i style="height:5px"></i><i style="height:11px"></i><i style="height:8px"></i></span><span class="word">Слышу</span><span class="help">— Диспетчер отвечает</span>
+    <span class="switch">🎙 Голос: Диспетчер NovaOS</span><span class="end"><span class="d"></span>Завершить</span><span class="stop"><i></i></span></div></div></div></td>
+  <td><div class="cell"><div class="think"><span class="bead">···</span> Пишет ответ</div><div class="box"><div class="bar">
+    <span class="plus">+</span><span class="d" style="background:var(--to)"></span><span class="word">Отвечаю</span>
+    <span class="cap okay"><svg class="ok" viewBox="0 0 14 14"><path d="M2.5 7.5l3 3 6-7"/></svg><span class="t">А если там тот же тест, что вчера падал?</span></span><span class="n">+1</span>
+    <span class="switch">🎙 Голос: Диспетчер NovaOS</span><span class="end"><span class="d"></span>Завершить</span><span class="stop"><i></i></span></div></div></div></td></tr>
+
+<!-- 3: a long phrase -->
+<tr><td class="state">Длинная реплика<small>видно последние слова</small></td>
+  <td><div class="cell"><div class="think"><span class="bead">···</span> Думает 31 с</div><div class="box"><div class="bar">
+    <span class="plus">+</span><span class="bars"><i style="height:7px"></i><i style="height:13px"></i><i style="height:9px"></i></span><span class="word">Слышу</span>
+    <span class="a-text"><span><span class="heard">и ещё посмотри, пожалуйста, почему вчера ночью headless упал на check-hitch, там вроде было перешейдено больше базы, и если это</span> <span class="tail">тот же тест</span></span></span>
+    <span class="switch">🎙 Голос: Диспетчер NovaOS</span><span class="end"><span class="d"></span>Завершить</span><span class="stop"><i></i></span></div></div></div></td>
+  <td><div class="cell"><div class="think"><span class="bead">···</span> Думает 31 с</div><div class="box">
+    <div class="b-words"><span class="t">…почему вчера ночью headless упал на check-hitch, там вроде было перешейдено больше базы, и если это <span class="tail">тот же тест</span></span></div>
+    <div class="bar"><span class="plus">+</span><span class="bars"><i style="height:7px"></i><i style="height:13px"></i><i style="height:9px"></i></span><span class="word">Слышу</span><span class="help">— Диспетчер думает</span>
+    <span class="switch">🎙 Голос: Диспетчер NovaOS</span><span class="end"><span class="d"></span>Завершить</span><span class="stop"><i></i></span></div></div></div></td>
+  <td><div class="cell"><div class="think"><span class="bead">···</span> Думает 31 с</div><div class="box"><div class="bar">
+    <span class="plus">+</span><span class="d" style="background:var(--from)"></span><span class="word">Думает</span>
+    <span class="cap"><span class="bars"><i style="height:7px"></i><i style="height:13px"></i><i style="height:9px"></i></span><span class="t end-kept"><span><span class="heard">и ещё посмотри, пожалуйста, почему вчера ночью headless упал на check-hitch, там вроде было перешейдено больше базы, и если это</span> <span class="tail">тот же тест</span></span></span></span>
+    <span class="switch">🎙 Голос: Диспетчер NovaOS</span><span class="end"><span class="d"></span>Завершить</span><span class="stop"><i></i></span></div></div></div></td></tr>
+</table>
+
+<table class="narrow" style="margin-top:14px">
+<tr><td class="state">Узкое окно<small>слышу · принято</small></td>
+  <td><div class="cell"><div class="box"><div class="bar">
+    <span class="plus">+</span><span class="bars"><i style="height:7px"></i><i style="height:13px"></i><i style="height:9px"></i></span><span class="word">Слышу</span>
+    <span class="a-text"><span><span class="heard">а если там тот же тест</span> <span class="tail">что вчера</span></span></span><span class="end"><span class="d"></span>Завершить</span></div></div>
+    <div class="box" style="margin-top:10px"><div class="bar">
+    <span class="plus">+</span><svg class="ok" viewBox="0 0 14 14"><path d="M2.5 7.5l3 3 6-7"/></svg><span class="word">Принято</span>
+    <span class="help"><span class="heard">А если там тот же тест, что вчера падал?</span></span><span class="end"><span class="d"></span>Завершить</span></div></div></div></td>
+  <td><div class="cell"><div class="box">
+    <div class="b-words"><span class="t"><span class="heard">а если там тот же тест</span> <span class="tail">что вчера</span></span></div>
+    <div class="bar"><span class="plus">+</span><span class="bars"><i style="height:7px"></i><i style="height:13px"></i><i style="height:9px"></i></span><span class="word">Слышу</span><span class="help">— думает</span><span class="end"><span class="d"></span>Завершить</span></div></div>
+    <div class="box" style="margin-top:10px">
+    <div class="b-words"><svg class="ok" viewBox="0 0 14 14" style="margin:3px 0 0 -22px"><path d="M2.5 7.5l3 3 6-7"/></svg><span class="t">А если там тот же тест, что вчера падал?</span></div>
+    <div class="bar"><span class="plus">+</span><span class="d" style="background:var(--to)"></span><span class="word">Отвечаю</span><span class="help">— в тред после ответа</span><span class="end"><span class="d"></span>Завершить</span></div></div></div></td>
+  <td><div class="cell"><div class="box"><div class="bar">
+    <span class="plus">+</span><span class="d" style="background:var(--from)"></span><span class="word">Думает</span>
+    <span class="cap"><span class="bars"><i style="height:7px"></i><i style="height:13px"></i><i style="height:9px"></i></span><span class="t end-kept"><span><span class="heard">а если там тот же тест</span> <span class="tail">что вчера</span></span></span></span><span class="end"><span class="d"></span>Завершить</span></div></div>
+    <div class="box" style="margin-top:10px"><div class="bar">
+    <span class="plus">+</span><span class="d" style="background:var(--to)"></span><span class="word">Отвечаю</span>
+    <span class="cap okay"><svg class="ok" viewBox="0 0 14 14"><path d="M2.5 7.5l3 3 6-7"/></svg><span class="t">А если там тот же тест, что вчера падал?</span></span><span class="end"><span class="d"></span>Завершить</span></div></div></div></td></tr>
+</table>
+
+<div class="rules">
+  <section><h2>A · Текст вместо подсказки</h2><p>Самый тихий: ничего не двигается, меняются только слова строки («Слышу» → «Принято»). Минус: состояние агента («думает»/«отвечает») уходит из строки, пока вы говорите, — его видно по треду.</p><p>Две принятые фразы — показывается последняя и счётчик.</p></section>
+  <section><h2>B · Поле подрастает вверх</h2><p>Видно больше слов (до двух строк) и сразу несколько фраз: принятая с галочкой и живая под ней. Нижняя строка не теряет состояние агента. Минус: поле на миг становится выше — тред над ним сдвигается на строку.</p></section>
+  <section><h2>C · Капсула в строке</h2><p>Высота не меняется, и состояние агента («Думает», «Отвечаю») остаётся слева. Слова отделены от подсказки цветом: фиолетовая — слышу, зелёная с галочкой — принято, «+1» — ещё одна ждёт.</p></section>
+</div>
+</body>
+</html>

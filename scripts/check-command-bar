@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the command bar against a headless NovaOS: Super+Space opens it
+under the top bar's centre pill with the suggestions (the dock's apps, the
+kit's order), a query typed in the wrong layout still finds its app («nthv»
+is «терм»), the arrows move the selection, a query nothing answers leaves
+only the row that asks Nova, and Esc closes the bar; Enter on
+«Терминал» starts it, and the bar opened again lists its window as the
+current one; from another desktop the same row brings the window back and
+switches there; a click on a row runs it and a click outside closes the
+bar. A pointer at rest under the opening bar takes no selection; one that
+moves does. Its search worker runs only while the bar is open.
+
+«Спросить Nova» runs against `fake_agentd` (nova-brain-app's stand-in for
+`nova-agentd`) under a runtime directory of its own: once something is
+typed the last row asks Nova and Tab goes there; Enter shows her answer as
+it streams in, its thread ending with the turn; a question about Docker
+waits for a permission, the keyboard on «Отклонить»; → and Enter give it,
+and the turn goes on; Enter then opens the conversation in Помощник. Frames of the open bar and of Nova's
+answer are taken in the light and the dark theme.
+
+Its motion is caught in bursts of frames: opening, it grows out of the
+centre pill over its place instead of appearing there, and the dock goes
+away while it is open; closing, it goes back into the pill and the dock
+comes back; with «Движение» off it dissolves in place instead (Fade::DISSOLVE,
+docs/MOTION.md, PR 318): whole once the dissolve is over, gone once it is out.
+
+The keys go in through the headless test hook (`nova-ctl keyboard`), as a
+person's would, and `nova-ctl command-bar --json` tells what the bar shows.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app --bins --example fake_agentd
+    scripts/check-command-bar [OUT_DIR]
+
+Frames stay in OUT_DIR (a temporary directory by default). The binaries come
+from $CARGO_TARGET_DIR (else target/). Needs a GPU render node and foot.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_png import Png  # noqa: E402
+from headless_desk import slow_env, slow_motion  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.path.join(TARGET, "release", "nova-comp")
+CTL = os.path.join(TARGET, "release", "nova-ctl")
+FAKE_AGENTD = os.path.join(TARGET, "release", "examples", "fake_agentd")
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="cmdbar-")
+os.makedirs(OUT, exist_ok=True)
+# Motion caught midway: slowed where frames are slow (headless_desk.SLOW).
+SLOW = slow_motion()
+
+# evdev codes: Super, Space, Esc, Enter, ↑, ↓, and the letters of «nthv».
+SUPER, SPACE, ESC, ENTER, UP, DOWN, TAB, RIGHT = "125", "57", "1", "28", "103", "108", "15", "106"
+LETTERS = {"n": "49", "t": "20", "h": "35", "v": "47", "z": "44"}
+# The bar at 1600×1000 (nova-shell-ui `cmd`): 560 wide in the middle, 50 px
+# under the 8 + 34 px top bar; rows of 44 px under its 57 px head and 8 px pad.
+BAR_X, BAR_Y = (1600 - 560) // 2, 8 + 34 + 50
+
+
+def row(i):
+    return (BAR_X + 200, BAR_Y + 57 + 8 + i * 44 + 22)
+
+
+failures = []
+
+
+def check(ok, what):
+    print(("ok   " if ok else "FAIL ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Run:
+    """A headless NovaOS of its own (the desktop on the monitor is never touched)."""
+
+    def __init__(self, theme, name, agentd=False, motion=True):
+        # With `fake_agentd`, a runtime directory of their own, short enough
+        # for the sockets in it.
+        self.runtime = tempfile.mkdtemp(prefix="cb.", dir="/tmp") if agentd else RUNTIME
+        os.makedirs(os.path.join(self.runtime, "nova"), exist_ok=True)
+        conf = tempfile.mkdtemp(prefix="cmdbar-conf-")
+        os.makedirs(os.path.join(conf, "config", "nova"))
+        with open(os.path.join(conf, "config", "nova", "settings.json"), "w") as f:
+            json.dump({"theme": theme, "motion": motion}, f)
+        self.socket = "wayland-%s-%d" % (name, os.getpid())
+        env = dict(os.environ)
+        for var in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "DISPLAY"):
+            env.pop(var, None)
+        env.update(NOVA_WAYLAND_SOCKET=self.socket, XDG_CONFIG_HOME=os.path.join(conf, "config"), XDG_STATE_HOME=os.path.join(conf, "state"), XDG_RUNTIME_DIR=self.runtime)
+        env.pop("NOVA_AGENT_SOCKET", None)
+        env.update(slow_env(SLOW))
+        self.log = open(os.path.join(OUT, "%s.log" % name), "w")
+        self.agentd = None
+        if agentd:
+            sock = os.path.join(self.runtime, "nova", "agent.sock")
+            self.agentd = subprocess.Popen([FAKE_AGENTD, sock, "--piece-ms", "40"], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+            until = time.time() + 5
+            while not os.path.exists(sock) and time.time() < until:
+                time.sleep(0.05)
+        args = [COMP, "--backend", "headless", "--size", "1600x1000"] + (["--dark"] if theme == "dark" else [])
+        self.comp = subprocess.Popen(args, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket)
+        path = os.path.join(self.runtime, "nova", "comp-%s.sock" % self.socket)
+        until = time.time() + 10
+        while not os.path.exists(path):
+            if time.time() > until or self.comp.poll() is not None:
+                raise SystemExit("nova-comp did not start, see %s" % self.log.name)
+            time.sleep(0.05)
+        time.sleep(1.0 * SLOW)
+
+    def ctl(self, *argv):
+        p = subprocess.run([CTL, *argv], env=self.env, capture_output=True, timeout=30)
+        return p.returncode, (p.stdout + p.stderr).decode(errors="replace")
+
+    def bar(self):
+        code, out = self.ctl("command-bar", "--json")
+        if code != 0:
+            check(False, "nova-ctl command-bar: %s" % out.strip())
+            return {}
+        return json.loads(out)
+
+    def until(self, what, test, seconds=5):
+        """Waits for the bar to pass `test`: rows follow a query once its search answers."""
+        end = time.time() + seconds
+        while True:
+            b = self.bar()
+            if test(b) or time.time() > end:
+                check(test(b), what)
+                return b
+            time.sleep(0.1)
+
+    def keys(self, *codes):
+        self.ctl("keyboard", *[c for code in codes for c in ("+" + code, "-" + code)])
+
+    def super_space(self):
+        self.ctl("keyboard", "+" + SUPER, "+" + SPACE, "-" + SPACE, "-" + SUPER)
+
+    def click(self, at):
+        time.sleep(0.4 * SLOW)  # the click hits what the frame of the last change shows
+        self.ctl("pointer", str(at[0]), str(at[1]), "--click")
+
+    def json(self, *argv):
+        code, out = self.ctl(*argv, "--json")
+        return json.loads(out) if code == 0 else []
+
+    def threads(self):
+        """Names of nova-comp's threads."""
+        task = "/proc/%d/task" % self.comp.pid
+        names = []
+        for t in os.listdir(task):
+            try:
+                with open(os.path.join(task, t, "comm")) as f:
+                    names.append(f.read().strip())
+            except OSError:
+                pass
+        return names
+
+    def shot(self, name):
+        time.sleep(0.4 * SLOW)
+        code, out = self.ctl("screenshot", os.path.join(OUT, name))
+        check(code == 0, "%s captured (%s)" % (name, out.strip() or "ok"))
+
+    def frame(self, name):
+        """The next frame, as soon as it comes; its path."""
+        path = os.path.join(OUT, name + ".png")
+        self.ctl("screenshot", path)
+        return path
+
+    def finish(self):
+        self.comp.kill()
+        if self.agentd:
+            self.agentd.kill()
+            shutil.rmtree(self.runtime, ignore_errors=True)
+
+
+def titles(b):
+    return [r["title"] for r in b.get("rows", [])]
+
+
+def answer(b):
+    return b.get("answer") or {}
+
+
+# The icon of the open bar's fifth row (the glass itself is nearly clear
+# over the wallpaper), and the middle of the dock.
+IN_BAR = (BAR_X + 8 + 12 + 14, BAR_Y + 64 + 4 * 44 + 22)
+DOCK = (800, 1000 - 12 - 32)
+
+
+def changed(a, b, at):
+    """How different two frames are at `at`, summed over RGB."""
+    return sum(abs(x - y) for x, y in zip(a.rgba(*at)[:3], b.rgba(*at)[:3]))
+
+
+def motion(run):
+    """The bar grows out of the pill and goes back into it; the dock makes way."""
+    print("it grows out of the centre pill; the dock goes away")
+    bg = Png(run.frame("motion-bg"))
+    run.super_space()
+    burst = [Png(run.frame("motion-open-%d" % i)) for i in range(6)]
+    time.sleep(1.0 * SLOW)
+    rest = Png(run.frame("motion-open-rest"))
+    check(changed(rest, bg, IN_BAR) > 30, "at rest the bar covers its rows' place")
+    check(changed(burst[0], bg, IN_BAR) < changed(rest, bg, IN_BAR) / 2, "the first frame does not: it grows there from the pill")
+    check(changed(rest, bg, DOCK) > 30, "the dock went away")
+    print("it goes back into the pill; the dock comes back")
+    run.keys(ESC)
+    burst = [Png(run.frame("motion-close-%d" % i)) for i in range(6)]
+    time.sleep(1.0 * SLOW)
+    gone = Png(run.frame("motion-close-rest"))
+    check(changed(gone, bg, IN_BAR) < 12 and changed(gone, bg, DOCK) < 12, "gone, and the dock is back")
+    check(any(changed(f, bg, IN_BAR) > 12 for f in burst[:2]), "it is still on its way right after Esc")
+
+
+def still(run):
+    """«Движение» off: it dissolves in place, as Reduce motion does in macOS
+    (docs/MOTION.md), instead of growing out of the pill."""
+    print("with «Движение» off it dissolves in place")
+    bg = Png(run.frame("still-bg"))
+    run.super_space()
+    run.until("open", lambda b: b.get("open"))
+    # The dissolve is over when the screen is still: `nova-ctl settle` waits
+    # for that (its own limit says when it never settles), not a fixed pause.
+    run.ctl("settle")
+    whole = Png(run.frame("still-open"))
+    check(changed(whole, bg, IN_BAR) > 30, "once the dissolve is over it shows whole")
+    run.keys(ESC)
+    run.until("closed", lambda b: not b.get("open"))
+    run.ctl("settle")
+    check(changed(Png(run.frame("still-closed")), bg, IN_BAR) < 12, "and once it is out the bar is gone")
+
+
+def nova(run, theme):
+    """«Спросить Nova» against fake_agentd."""
+    print("the last row asks Nova; Tab goes there")
+    run.super_space()
+    run.until("open", lambda b: b.get("open"))
+    run.ctl("command-bar", "type", "сколько места на диске")
+    b = run.until("«Спросить Nova» is the last row", lambda b: titles(b)[-1:] == ["Спросить Nova «сколько места на диске»"])
+    run.keys(TAB)
+    b = run.bar()
+    check(b.get("selected") == len(b.get("rows", [])) - 1, "Tab selected it")
+    print("Enter asks; the answer streams in, the turn ends")
+    run.keys(ENTER)
+    run.until("asked: her answer instead of the rows", lambda b: answer(b).get("phase") in ("asking", "working", "done"))
+    b = run.until("the reply streamed in and the turn is over", lambda b: "Принято" in answer(b).get("text", "") and answer(b).get("phase") == "done")
+    check(answer(b).get("session") is not None, "a session in the service: %s" % answer(b).get("session"))
+    end = time.time() + 3
+    while "nova-ask" in run.threads() and time.time() < end:
+        time.sleep(0.1)
+    check("nova-ask" not in run.threads(), "its thread ended with the turn")
+    run.shot("7-answer-%s.png" % theme)
+    run.keys(ESC)
+    run.until("Esc closes it", lambda b: not b.get("open"))
+
+    print("a question with options: ↓ moves, Enter answers it, the turn goes on")
+    run.super_space()
+    run.until("open again", lambda b: b.get("open"))
+    run.ctl("command-bar", "type", "какой формат отчёта")
+    run.until("only Nova's row, selected", lambda b: titles(b) == ["Спросить Nova «какой формат отчёта»"] and b.get("selected") == 0)
+    run.keys(ENTER)
+    run.until("she asks with options", lambda b: answer(b).get("approval") == "В каком формате сделать отчёт? (PDF / Markdown / HTML)")
+    run.shot("8-question-%s.png" % theme)
+    run.keys(DOWN)
+    run.keys(ENTER)
+    b = run.until("answered: the turn went on to its end", lambda b: answer(b).get("phase") == "done" and answer(b).get("approval") is None)
+    check("Ответ: Markdown" in answer(b).get("text", ""), "her reply has the option chosen: %r" % answer(b).get("text", "")[:80])
+    run.keys(ESC)
+    run.until("Esc closes it", lambda b: not b.get("open"))
+
+    print("a permission waits; Enter gives it and the turn goes on")
+    run.super_space()
+    run.until("open again", lambda b: b.get("open"))
+    run.ctl("command-bar", "type", "поставь docker")
+    run.until("only Nova's row, selected", lambda b: titles(b) == ["Спросить Nova «поставь docker»"] and b.get("selected") == 0)
+    run.keys(ENTER)
+    run.until("she waits for a permission", lambda b: answer(b).get("approval") == "sudo apt install -y docker.io")
+    run.shot("9-approval-%s.png" % theme)
+    run.keys(RIGHT)
+    run.keys(ENTER)
+    run.until("given: the turn went on to its end", lambda b: answer(b).get("phase") == "done" and answer(b).get("approval") is None)
+    print("Enter opens the conversation in Помощник")
+    run.keys(ENTER)
+    run.until("the bar closed", lambda b: not b.get("open"))
+    # The window shows «Новый чат» until it has read the session.
+    brain = lambda: [w for w in run.json("windows") if w.get("app_id") == "nova-brain"]
+    end = time.time() + 10
+    # Помощник titles a chat by its first line with a capital letter (nova-brain title.rs).
+    while not any(w.get("title") == "Поставь docker" for w in brain()) and time.time() < end:
+        time.sleep(0.2 * SLOW)
+    brain = brain()
+    check(bool(brain) and brain[0].get("title") == "Поставь docker", "Помощник shows the conversation: %s" % [w.get("title") for w in brain])
+
+
+def active_desk(run):
+    return next((w["workspace"] for w in run.json("workspaces") if w.get("active")), None)
+
+
+def main():
+    for path in (COMP, CTL, FAKE_AGENTD):
+        if not os.path.exists(path):
+            raise SystemExit("%s is not built: cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app --bins --example fake_agentd" % path)
+    run = Run("light", "cmdbar")
+    try:
+        print("Super+Space opens it with the suggestions")
+        check("nova-search" not in run.threads(), "no search worker while it is closed")
+        run.super_space()
+        b = run.until("open, the dock's apps in the kit's order", lambda b: b.get("open") and titles(b)[:4] == ["Терминал", "Файлы", "Внешний вид", "Помощник"])
+        check(b.get("selected") == 0 and b.get("text") == "", "the first row selected, the field empty")
+        check("nova-search" in run.threads(), "its search worker runs while it is open")
+        run.shot("1-open-light.png")
+
+        print("a query in the wrong layout finds its app")
+        run.keys(*[LETTERS[c] for c in "nthv"])
+        b = run.until("«nthv» finds «Терминал» first", lambda b: b.get("text") == "nthv" and titles(b)[:1] == ["Терминал"])
+        run.shot("2-typed-light.png")
+        run.keys(DOWN, DOWN)
+        check(run.bar().get("selected") == 2, "↓↓ moves the selection")
+        run.keys(UP)
+        check(run.bar().get("selected") == 1, "↑ moves it back")
+        run.keys(*[LETTERS["z"]] * 4)
+        run.until("nothing found: only the row that asks Nova, selected", lambda b: titles(b) == ["Спросить Nova «nthvzzzz»"] and b.get("selected") == 0)
+        run.shot("3-only-nova-light.png")
+        run.keys(ESC)
+        run.until("Esc closes it", lambda b: not b.get("open"))
+        end = time.time() + 3
+        while "nova-search" in run.threads() and time.time() < end:
+            time.sleep(0.1)
+        check("nova-search" not in run.threads(), "its worker ended with it")
+
+        print("Enter starts the terminal; then its window is the current one")
+        run.super_space()
+        run.until("open again", lambda b: b.get("open"))
+        run.keys(ENTER)
+        run.until("Enter closed it", lambda b: not b.get("open"))
+        end = time.time() + 8
+        while not any(w.get("app_id") == "foot" for w in run.json("windows")) and time.time() < end:
+            time.sleep(0.2 * SLOW)
+        check(any(w.get("app_id") == "foot" for w in run.json("windows")), "the terminal started")
+        run.super_space()
+        b = run.until("its window first, as the current one", lambda b: b.get("rows", [{}])[0] == {"title": "Терминал", "tag": "Текущее окно"})
+        check("Терминал" not in titles(b)[1:4], "the app is not listed again beside its window")
+        run.shot("4-window-light.png")
+        run.keys(ESC)
+
+        print("from another desktop the row brings the window back")
+        run.ctl("workspace", "2")
+        run.super_space()
+        run.until("the window is on desktop 1", lambda b: b.get("rows", [{}])[0] == {"title": "Терминал", "tag": "Стол 1"})
+        run.keys(ENTER)
+        time.sleep(0.4 * SLOW)
+        check(active_desk(run) == 1, "Enter switched back to desktop 1: %s" % active_desk(run))
+
+        print("a pointer at rest takes no selection; one that moves does")
+        run.ctl("pointer", str(row(2)[0]), str(row(2)[1]))
+        run.super_space()
+        b = run.until("opened over the resting pointer", lambda b: b.get("open") and len(b.get("rows", [])) > 3)
+        time.sleep(0.5 * SLOW)
+        check(run.bar().get("selected") == 0, "the first row stays selected under a pointer at rest")
+        run.ctl("pointer", str(row(2)[0] + 30), str(row(2)[1]))
+        time.sleep(0.3 * SLOW)
+        check(run.bar().get("selected") == 2, "moved onto a row, it is selected: %s" % run.bar().get("selected"))
+        run.keys(ESC)
+        run.until("closed again", lambda b: not b.get("open"))
+
+        print("clicks: a row runs, outside closes")
+        run.super_space()
+        run.until("open for clicks", lambda b: b.get("open"))
+        run.ctl("command-bar", "type", "рабочий стол 3")
+        run.until("«рабочий стол 3» found", lambda b: titles(b)[:1] == ["Рабочий стол 3"])
+        run.click(row(0))
+        time.sleep(0.4 * SLOW)
+        check(active_desk(run) == 3 and not run.bar().get("open"), "a click on the row went to desktop 3: %s %s" % (active_desk(run), run.bar()))
+        run.super_space()
+        run.until("open once more", lambda b: b.get("open"))
+        run.click((40, 900))
+        run.until("a click outside closes it", lambda b: not b.get("open"))
+
+        # #963: NovaOS's own apps are found by name, as the dock's others are.
+        print("NovaOS's own apps are found by name")
+        for name in ("Мониторинг", "Редактор", "Настройки", "Программы", "Просмотр"):
+            run.super_space()
+            run.until("open for «%s»" % name, lambda b: b.get("open"))
+            run.ctl("command-bar", "type", name)
+            app = {"title": name, "tag": "Приложение"}
+            b = run.until("«%s» found" % name, lambda b: app in b.get("rows", [])[:3])
+            check(app in b.get("rows", [])[:3], "«%s» is an app among the first rows: %s" % (name, titles(b)))
+            run.keys(ESC)
+            run.until("closed after «%s»" % name, lambda b: not b.get("open"))
+    finally:
+        run.finish()
+
+    run = Run("light", "cmdbarnova", agentd=True)
+    try:
+        nova(run, "light")
+    finally:
+        run.finish()
+
+    run = Run("light", "cmdbarmotion")
+    try:
+        motion(run)
+    finally:
+        run.finish()
+
+    run = Run("light", "cmdbarstill", motion=False)
+    try:
+        still(run)
+    finally:
+        run.finish()
+
+    run = Run("dark", "cmdbardark", agentd=True)
+    try:
+        print("the dark theme")
+        run.super_space()
+        run.until("open in the dark", lambda b: b.get("open") and b.get("rows"))
+        run.shot("5-open-dark.png")
+        run.keys(*[LETTERS[c] for c in "nthv"])
+        run.until("typed in the dark", lambda b: titles(b)[:1] == ["Терминал"])
+        run.shot("6-typed-dark.png")
+        run.keys(ESC)
+        nova(run, "dark")
+    finally:
+        run.finish()
+    print("frames in %s" % OUT)
+    if failures:
+        print("%d failed" % len(failures))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

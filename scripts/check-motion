@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that every motion of the desktop ends (`docs/TEST-PLAN.md`,
+«Плавность», motion-system; CLAUDE.md rule 2): after a window opens,
+takes focus, closes, the desktop changes and the theme turns, NovaOS
+draws nothing and wakes for nothing once the motion is over. A spring that
+never settles or a clock left ticking costs power on every frame.
+
+`scripts/check-idle` covers the wallpaper, glass presses, the dock and
+dialogs; this one the motions the smoothness threads add or retime. A
+headless NovaOS with star dust and waves off, `NOVA_PROFILE=1`; after each
+step `nova-ctl settle`, then the compositor's context switches over QUIET
+seconds (`/proc/PID/task/*/status`, voluntary, per thread). With nothing on screen moving the
+loop wakes for nothing but the top bar's clock. Last, a window that answers
+its configures late (`dialog_client --slow`) takes focus: the settle waits
+for it to draw, as for any app slower than NovaOS's own frames.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example dialog_client
+    scripts/check-motion [OUT_DIR]
+"""
+
+import os
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, Checks, Desk, Stuck, metric, need  # noqa: E402
+
+CLIENT = os.environ.get("DIALOG_CLIENT") or os.path.join(RELEASE, "examples", "dialog_client")
+# How long a still desktop is watched after each motion.
+QUIET = 2.0
+# Wakeups allowed in QUIET (0-1 seen on main): the profile's period line
+# may land in it (the clock's minute is waited out, `clear_of_the_minute`), and each wake is a few context switches of the
+# main thread and its helpers. A motion that keeps ticking at even 15 fps
+# makes ~30 frames in 2 s, several context switches each.
+SLACK = 6
+# How late the slow window answers a configure: longer than a settle's
+# quiet (400 ms), shorter than its deadline (10 s).
+SLOW_MS = 1500
+
+
+def switches(pid):
+    """{thread id: voluntary context switches so far} of every thread of
+    `pid`: each is the thread going to sleep, so a wakeup is one however
+    the machine is loaded. Involuntary ones (the thread preempted while it
+    runs) count the runner's load: under stress-ng a single wake was
+    preempted into 7-9 switches and the check failed (#1244)."""
+    got = {}
+    for t in os.listdir("/proc/%d/task" % pid):
+        try:
+            with open("/proc/%d/task/%s/status" % (pid, t)) as f:
+                got[t] = sum(int(l.split()[1]) for l in f if l.startswith("voluntary_ctxt_switches"))
+        except FileNotFoundError:
+            pass  # the thread ended meanwhile
+    return got
+
+
+def woke(before, after):
+    """Context switches between two `switches`: of the threads alive at the
+    end (a helper thread that ended would make a plain sum go down), a new
+    thread counted whole."""
+    return sum(n - before.get(t, 0) for t, n in after.items())
+
+
+def clear_of_the_minute():
+    """The top bar's clock draws a frame on the minute: on llvmpipe that is
+    tens of context switches of its threads, more than SLACK. A watch that
+    would take the minute in waits it out first (its frame then settles
+    before the watch)."""
+    left = 60 - time.time() % 60
+    if left < QUIET + 1:
+        time.sleep(left + 0.5)
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-motion-")
+    need(CLIENT, "dialog_client")
+    c = Checks()
+    settings = {"theme": "light", "dust": False, "motion": False}
+    with Desk("motion", out, size=(1600, 1000), settings=settings, env={"NOVA_PROFILE": "1"}) as d:
+        pid = d.comp.pid
+
+        def still(name):
+            clear_of_the_minute()
+            # What the step set going is over before the watch: nothing
+            # drawn anew (settle, which also waits for an app's late answer
+            # to a configure, #647), and no process of the desk runs or
+            # waits for a CPU (Desk.idle). On a loaded runner a client
+            # starved past the settle's quiet committed inside the watch,
+            # and one llvmpipe frame there is hundreds of context switches
+            # of its threads (#1244: «after window-move … 23», «after
+            # slow-open … 1487»). A motion that never ends never lets idle
+            # come: that fails here, naming the busiest processes.
+            said = d.ctl("settle").stdout.strip()
+            # A motion left marked moving keeps the frame clock ticking with
+            # nothing to draw, and the settle never comes (#1244).
+            if not c.check(said.startswith("settled"), "after %s the screen settles: %s" % (name, said)):
+                return
+            try:
+                d.idle("the desk to rest after %s" % name)
+            except Stuck as e:
+                c.check(False, "after %s the desktop rests: %s" % (name, e))
+                return
+            d.settle()
+            clear_of_the_minute()
+            a = switches(pid)
+            time.sleep(QUIET)
+            n = woke(a, switches(pid))
+            metric("motion_after_%s_wakeups" % name.replace("-", "_"), n, "per%ds" % QUIET)
+            c.check(n <= SLACK, "after %s the desktop rests: %d wakeups in %.0f s (at most %d)" % (name, n, QUIET, SLACK))
+
+        still("start")
+        d.spawn([CLIENT, "--title", "one", "--size", "600x400", "--after", "999"])
+        one = d.wait_window(lambda w: w["title"] == "one")
+        still("window-open")
+        d.spawn([CLIENT, "--title", "two", "--size", "600x400", "--after", "999"])
+        two = d.wait_window(lambda w: w["title"] == "two")
+        if not (one and two):
+            raise SystemExit("the test windows did not show, see " + d.log_path)
+        d.ctl("move", one["id"], 100, 200, 600, 400)
+        d.ctl("move", two["id"], 800, 200, 600, 400)
+        still("window-move")
+        d.click(400, 400)
+        still("focus")
+        d.ctl("workspace", 2)
+        still("desk-away")
+        d.ctl("workspace", 1)
+        still("desk-back")
+        d.ctl("theme", "dark")
+        still("theme")
+        d.ctl("close", two["id"])
+        still("window-close")
+        # A slow app (on a busy machine, any): it draws its focus going (it
+        # took it on opening) well after NovaOS's own frames for the click. The settle waits for it (#647),
+        # or the desktop would seem to move again after it.
+        d.spawn([CLIENT, "--title", "slow", "--size", "600x400", "--after", "999", "--slow", str(SLOW_MS)])
+        slow = d.wait_window(lambda w: w["title"] == "slow")
+        if not slow:
+            raise SystemExit("the slow window did not show, see " + d.log_path)
+        d.ctl("move", slow["id"], 800, 200, 600, 400)
+        still("slow-open")
+        d.ctl("pointer", 400, 400, "--click")
+        waited = d.ctl("settle").stdout.split()
+        ms = int(waited[1]) if len(waited) > 1 and waited[1].isdigit() else 0
+        c.check(waited[:1] == ["settled"] and ms >= SLOW_MS, "the settle waits for a slow app to draw its focus going: %s (at least %d ms)" % (" ".join(waited), SLOW_MS))
+        still("slow-focus")
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

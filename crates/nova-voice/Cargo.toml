@@ -1,0 +1,20 @@
+[package]
+name = "nova-voice"
+description = "Vox for NovaOS: the protocol of the nova-voxd voice service (dictation and speech) and the client's end of it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# No async runtime, TLS or networking here: those live in nova-voxd.
+[dependencies]
+nova-paths.workspace = true
+nova-child = { path = "../nova-child" }
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+# Sound over the protocol (`audio`): samples travel as base64.
+base64 = "0.23"
+tracing.workspace = true
+
+[lints]
+workspace = true

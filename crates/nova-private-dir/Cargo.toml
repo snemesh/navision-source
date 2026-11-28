@@ -1,0 +1,16 @@
+[package]
+name = "nova-private-dir"
+description = "A private state directory reached without following symlinks, pinned by its descriptor, locked by one owner; whole-file writes bracketed by an unfinished-write marker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Lets a dependent crate's tests make a write fail at a chosen step (`PrivateDir::fail_at`). Never in a product build.
+faults = []
+
+[dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

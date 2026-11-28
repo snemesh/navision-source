@@ -1,0 +1,562 @@
+{
+ "about": "Golden frames of Settings (scripts/check-settings-frames). sha256 is of the unfiltered RGBA pixels, the mask (x0, y0, x1, y1: the clock's corner) zeroed.",
+ "size": [
+  1440,
+  900
+ ],
+ "look": {
+  "accent": "indigo",
+  "wallpaper": "dawn",
+  "dust": false,
+  "motion": false,
+  "dock": "always",
+  "bar": "full"
+ },
+ "clock_mask_logical": [
+  300,
+  130
+ ],
+ "frames": [
+  {
+   "frame": "00-appearance-light-s1",
+   "index": 0,
+   "section": "appearance",
+   "title": "Внешний вид",
+   "theme": "light",
+   "scale": 1,
+   "png": "00-appearance-light-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "91e83f269bf2c33b6b149b9c142a8ab615a5e6d9a324c0bf6381c0723060c0da"
+  },
+  {
+   "frame": "01-wallpaper-light-s1",
+   "index": 1,
+   "section": "wallpaper",
+   "title": "Обои",
+   "theme": "light",
+   "scale": 1,
+   "png": "01-wallpaper-light-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "3157eef480f31bea9ea1cc5c798718ace51ce9644fb38dcc5fcbd588cf16b44e"
+  },
+  {
+   "frame": "02-dock-light-s1",
+   "index": 2,
+   "section": "dock",
+   "title": "Стол и Док",
+   "theme": "light",
+   "scale": 1,
+   "png": "02-dock-light-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "c3df21c57964284c0266e78549a78ab01aa4940e907297d7ad733d73bca6d23a"
+  },
+  {
+   "frame": "03-mouse-light-s1",
+   "index": 3,
+   "section": "mouse",
+   "title": "Мышь и трекпад",
+   "theme": "light",
+   "scale": 1,
+   "png": "03-mouse-light-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "8b963d0b63b216352d14acc5e81931e900f6763494ef9f076d912938188aae30"
+  },
+  {
+   "frame": "04-wifi-light-s1",
+   "index": 4,
+   "section": "wifi",
+   "title": "Wi‑Fi",
+   "theme": "light",
+   "scale": 1,
+   "png": "04-wifi-light-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "a1b0fc74898a765cf4d90c72efbfdeefb545fbc63f18c8206a24167065dfd279"
+  },
+  {
+   "frame": "05-bluetooth-light-s1",
+   "index": 5,
+   "section": "bluetooth",
+   "title": "Bluetooth",
+   "theme": "light",
+   "scale": 1,
+   "png": "05-bluetooth-light-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "e2e78b1d32e8b60f8dc4813611a7c1db2587e464d7d414796fd4604856cf618a"
+  },
+  {
+   "frame": "06-keyboard-light-s1",
+   "index": 6,
+   "section": "keyboard",
+   "title": "Клавиатура",
+   "theme": "light",
+   "scale": 1,
+   "png": "06-keyboard-light-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "096bd9254602c20e3862723de54e10f6d10282ca6ecf8cb281435bb4348bd6aa"
+  },
+  {
+   "frame": "07-shortcuts-light-s1",
+   "index": 7,
+   "section": "shortcuts",
+   "title": "Сочетания",
+   "theme": "light",
+   "scale": 1,
+   "png": "07-shortcuts-light-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "ae767dd0e54b59d807cf5216d4aff9c073bfda0168363feba5f71cf88cac21c2"
+  },
+  {
+   "frame": "08-assistant-light-s1",
+   "index": 8,
+   "section": "assistant",
+   "title": "Помощник",
+   "theme": "light",
+   "scale": 1,
+   "png": "08-assistant-light-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "d44e7c7dd4443773276a124bec670698481a92a3c1db74cc0cb15e18bebeb522"
+  },
+  {
+   "frame": "09-voice-light-s1",
+   "index": 9,
+   "section": "voice",
+   "title": "Голосовой ввод",
+   "theme": "light",
+   "scale": 1,
+   "png": "09-voice-light-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "b56e427ec6bcd6d3e0b12293fe96722426ea98d578aab56586db324e65230bf3"
+  },
+  {
+   "frame": "10-speech-light-s1",
+   "index": 10,
+   "section": "speech",
+   "title": "Голос",
+   "theme": "light",
+   "scale": 1,
+   "png": "10-speech-light-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "d1248c7223ce1bbee8e0148d8b8f317c20d0591994fb9a602a9ee4f0b33d5ec4"
+  },
+  {
+   "frame": "11-screenshots-light-s1",
+   "index": 11,
+   "section": "screenshots",
+   "title": "Снимки экрана",
+   "theme": "light",
+   "scale": 1,
+   "png": "11-screenshots-light-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "dcee8c51baa8d36caa561c2d2ff87be2ce1fb8bd7bd2d386a55223d606ea512b"
+  },
+  {
+   "frame": "12-monitors-light-s1",
+   "index": 12,
+   "section": "monitors",
+   "title": "Мониторы",
+   "theme": "light",
+   "scale": 1,
+   "png": "12-monitors-light-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "fc3e6a3fd5383c64230bbcdcbc3b938b0a60420dbef82ae02a56e4b976ea7d18"
+  },
+  {
+   "frame": "13-terminal-light-s1",
+   "index": 13,
+   "section": "terminal",
+   "title": "Терминал",
+   "theme": "light",
+   "scale": 1,
+   "png": "13-terminal-light-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "4237930ce813b8955b1493cc51f940bb634bd6e3200e219ea1a026fa6e0dab85"
+  },
+  {
+   "frame": "00-appearance-dark-s1",
+   "index": 0,
+   "section": "appearance",
+   "title": "Внешний вид",
+   "theme": "dark",
+   "scale": 1,
+   "png": "00-appearance-dark-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "ec45f0ced2c7754380c6c6bf078a6ea017c0a89478f8a7770d498f6813ab0737"
+  },
+  {
+   "frame": "01-wallpaper-dark-s1",
+   "index": 1,
+   "section": "wallpaper",
+   "title": "Обои",
+   "theme": "dark",
+   "scale": 1,
+   "png": "01-wallpaper-dark-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "b0fadbf78628530ade6760edb2a2cdd6bcdd135617add5cd8d99144c745895a8"
+  },
+  {
+   "frame": "02-dock-dark-s1",
+   "index": 2,
+   "section": "dock",
+   "title": "Стол и Док",
+   "theme": "dark",
+   "scale": 1,
+   "png": "02-dock-dark-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "002fdd3ae30fe7d43a08b71466ccdfb243f60fab480328d9d1b3d0a6d1264cb0"
+  },
+  {
+   "frame": "03-mouse-dark-s1",
+   "index": 3,
+   "section": "mouse",
+   "title": "Мышь и трекпад",
+   "theme": "dark",
+   "scale": 1,
+   "png": "03-mouse-dark-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "552ce85aa2bc5b3e0781390270fcb55b9e3c49c5fdb7e57556a19f639e7eb059"
+  },
+  {
+   "frame": "04-wifi-dark-s1",
+   "index": 4,
+   "section": "wifi",
+   "title": "Wi‑Fi",
+   "theme": "dark",
+   "scale": 1,
+   "png": "04-wifi-dark-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "6551bd30261783aebee8715c350360f7acfee30d3c697704295acfb32bf3d22e"
+  },
+  {
+   "frame": "05-bluetooth-dark-s1",
+   "index": 5,
+   "section": "bluetooth",
+   "title": "Bluetooth",
+   "theme": "dark",
+   "scale": 1,
+   "png": "05-bluetooth-dark-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "2cbb6390efd77ff72ff461d056af4fcd1e0fefaf74b440b18539ab9b0887da4a"
+  },
+  {
+   "frame": "06-keyboard-dark-s1",
+   "index": 6,
+   "section": "keyboard",
+   "title": "Клавиатура",
+   "theme": "dark",
+   "scale": 1,
+   "png": "06-keyboard-dark-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "5dee9906d32167706824d873c686a4ec554ecb852f0edf351aa5c343257a6dac"
+  },
+  {
+   "frame": "07-shortcuts-dark-s1",
+   "index": 7,
+   "section": "shortcuts",
+   "title": "Сочетания",
+   "theme": "dark",
+   "scale": 1,
+   "png": "07-shortcuts-dark-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "fde13e3a499fd949a13f04ee609ba4fa2db628a2f8c31c773985ef4f9e332e5c"
+  },
+  {
+   "frame": "08-assistant-dark-s1",
+   "index": 8,
+   "section": "assistant",
+   "title": "Помощник",
+   "theme": "dark",
+   "scale": 1,
+   "png": "08-assistant-dark-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "79a3715aa9670acf8fb1f80f1f937e4c229e1a791009af308f75521ee8fdefcc"
+  },
+  {
+   "frame": "09-voice-dark-s1",
+   "index": 9,
+   "section": "voice",
+   "title": "Голосовой ввод",
+   "theme": "dark",
+   "scale": 1,
+   "png": "09-voice-dark-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "e228f9f09c1098e93c52cb6c18bde829f19b2d2617b2c08b4c215ed2a7e698c2"
+  },
+  {
+   "frame": "10-speech-dark-s1",
+   "index": 10,
+   "section": "speech",
+   "title": "Голос",
+   "theme": "dark",
+   "scale": 1,
+   "png": "10-speech-dark-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "860262885a937683f83b1be8070aece065fef7f75a1202cf0ff320fb78170a6c"
+  },
+  {
+   "frame": "11-screenshots-dark-s1",
+   "index": 11,
+   "section": "screenshots",
+   "title": "Снимки экрана",
+   "theme": "dark",
+   "scale": 1,
+   "png": "11-screenshots-dark-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "d4b4cb50d3a473d104e518d8fe176901f16e7029f7487fef959ff2a733fd3a62"
+  },
+  {
+   "frame": "12-monitors-dark-s1",
+   "index": 12,
+   "section": "monitors",
+   "title": "Мониторы",
+   "theme": "dark",
+   "scale": 1,
+   "png": "12-monitors-dark-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "6e66c6426259510ce70603e4a4d9b34ef4a05f53b6501892d2f6e0ee9dbb08ee"
+  },
+  {
+   "frame": "13-terminal-dark-s1",
+   "index": 13,
+   "section": "terminal",
+   "title": "Терминал",
+   "theme": "dark",
+   "scale": 1,
+   "png": "13-terminal-dark-s1.png",
+   "width": 1440,
+   "height": 900,
+   "mask": [
+    1140,
+    0,
+    1440,
+    130
+   ],
+   "sha256": "65dcc34c2641fe35e7165f291f57c6596a2bbeef3b246fb1edc3355508cada29"
+  },
+  {
+   "frame": "00-appearance-light-s2",
+   "index": 0,
+   "section": "appearance",
+   "title": "Внешний вид",
+   "theme": "light",
+   "scale": 2,
+   "png": "00-appearance-light-s2.png",
+   "width": 2880,
+   "height": 1800,
+   "mask": [
+    2280,
+    0,
+    2880,
+    260
+   ],
+   "sha256": "7f1619bba07e7af50b18e8f7dbaf86d2bb5bafa176f43152f8320ab53f69f3bb"
+  },
+  {
+   "frame": "07-shortcuts-dark-s2",
+   "index": 7,
+   "section": "shortcuts",
+   "title": "Сочетания",
+   "theme": "dark",
+   "scale": 2,
+   "png": "07-shortcuts-dark-s2.png",
+   "width": 2880,
+   "height": 1800,
+   "mask": [
+    2280,
+    0,
+    2880,
+    260
+   ],
+   "sha256": "1a525e750d532d12d2db5a108ed549987be2884626c16a31f444af2a4428d2f3"
+  }
+ ],
+ "png_dir": "/srv/scratch/claude-tmp/baseline/settings-frames"
+}

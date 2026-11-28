@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""How a window follows its corner as it is dragged (`docs/TEST-PLAN.md`,
+«Отклик», resize): the agent's hands drag the bottom right corner out and
+back at a person's pace for DRAG seconds, for three windows in turn:
+
+- the response probe (`examples/response_probe.rs`): it answers each
+  configure at once, so what is late is NovaOS's. Measured: configures a
+  second, configure → commit → screen (wp_presentation). In a second
+  pass, window screenshots with NovaOS's frame (`nova-ctl screenshot
+  --window ID --frame`) taken all through the drag: the probe is one
+  magenta, so a shot tells its buffer from the frame round it, and a shot
+  whose frame is not its buffer's size by the room the frame takes at rest
+  caught the two apart — frame new, buffer old (or the other way);
+- «Файлы» (nova-app, EGL) and foot (shm, libwayland), read through
+  `WAYLAND_DEBUG` (`scripts/wl_debug.py`): configures a second, configure →
+  commit, the share of configures superseded before the app drew them, and
+  the app's commits a second.
+
+With resp-resize's count in the compositor's statistics (`frame stats` …
+`resize configures N (held H, dropped D), answered A avg X max Y ms, stale
+commits S, frames off content M of T`), each drag starts on a fresh
+statistics period and the line after it is read: `comp_*` per window,
+`resize_comp_frames_off` over all (any window, not only the probe).
+
+Holds: the drag resized each window, and each window answered the
+configures. The numbers go out as METRIC lines; `scripts/check-response`
+judges them against the baseline and the plan's targets.
+
+`--live` measures on this session's NovaOS (nothing restarted; the windows
+open on the user's desktop and close again; the installed apps).
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-files-app --bins --example response_probe
+    scripts/check-resize-response [--live] [--only probe,files,foot] [OUT_DIR]
+"""
+
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, Checks, Desk, Png, metric, need, wait_for  # noqa: E402
+import response_probe as rp  # noqa: E402
+import wl_debug  # noqa: E402
+
+PROBE = os.environ.get("RESPONSE_PROBE") or os.path.join(RELEASE, "examples", "response_probe")
+# How long the corner is dragged: out and back a few times, ~2 s of the
+# hand moving as the plan asks; a drag at a person's pace takes ~0.4-0.8 s.
+DRAG = 2.0
+# Where the window rests and how far the corner goes each way, logical px.
+REST = (240, 160, 700, 440)
+REACH = (320, 200)
+# The corner is grabbed just past the frame, in NovaOS's resize band
+# (`scripts/check-resize`: 3 px out from the bottom right).
+BAND = 3
+# A shot's frame and buffer differ from their rest by more than this, px:
+# frame and buffer apart (rounding at a fractional scale gives 1).
+APART_PX = 2
+# resp-resize's part of a statistics line.
+RESIZE_STATS = re.compile(r"resize configures (\d+) \(held (\d+), dropped (\d+)\), answered (\d+) avg ([\d.]+) max ([\d.]+) ms, "
+                          r"stale commits (\d+), frames off content (\d+) of (\d+)")
+RESIZE_KEYS = ("configures", "held", "dropped", "answered", "answered_avg_ms", "answered_max_ms", "stale", "frames_off", "frames")
+# A statistics line covers a period (`profile.rs` PERIOD, 5 s): a fresh one
+# is waited for at most two. A drag (~2.5 s) fits in one period. On a
+# machine so loaded that no line comes, the count is left out and said so.
+PERIOD_WAIT = 10.0
+
+
+def profile_last(d):
+    return (d.ctl_json("profile") or {}).get("last") or ""
+
+
+def period_start(d):
+    """Wait for a statistics period to begin; its first line's text."""
+    prev = profile_last(d)
+    wait_for(lambda: profile_last(d) != prev, PERIOD_WAIT)
+    return profile_last(d)
+
+
+def period_counts(d, before):
+    """resp-resize's counts of the period that began at `before`, or {}."""
+    line = wait_for(lambda: (lambda now: now if now != before else None)(profile_last(d)), PERIOD_WAIT) or ""
+    m = RESIZE_STATS.search(line)
+    if not m:
+        print("        no resize counts in the statistics%s" % ("" if line else " (no line in %.0f s)" % PERIOD_WAIT))
+        return {}
+    return {"comp_" + k: float(v) for k, v in zip(RESIZE_KEYS, m.groups())}
+
+
+# Magenta of the probe: red and blue high, green low (its shades alternate).
+def magenta(px):
+    return px[0] > 200 and px[1] < 70 and px[2] > 200
+
+
+def run_extent(png, y=None, x=None):
+    """Length of the magenta run through the middle row (or column)."""
+    rows, bpp, stride = png.rows(), png.bpp, png.stride
+    if y is not None:
+        hits = [i for i in range(png.w) if magenta(rows[y * stride + i * bpp:y * stride + i * bpp + 3])]
+    else:
+        hits = [j for j in range(png.h) if magenta(rows[j * stride + x * bpp:j * stride + x * bpp + 3])]
+    return (hits[-1] - hits[0] + 1) if hits else 0
+
+
+def buffer_in_shot(png):
+    """(frame-ish shot size, magenta buffer size) of a window shot."""
+    return (png.w, png.h), (run_extent(png, y=png.h // 2 + 10), run_extent(png, x=png.w // 2))
+
+
+def drag_back_and_forth(d, wid, stop):
+    """Drags the corner out and in until DRAG seconds passed; returns the
+    frames it left the window at, or an error."""
+    frames, sign = [], 1
+    until = time.monotonic() + DRAG
+    while time.monotonic() < until and not stop.is_set():
+        w = d.window(lambda w: w["id"] == wid)
+        if not w:
+            return frames, "the window is gone"
+        f = w["frame"]
+        x, y = f["x"] + f["w"] + BAND, f["y"] + f["h"] + BAND
+        g = {"kind": "drag", "from": {"x": x, "y": y}, "to": {"x": x + sign * REACH[0], "y": y + sign * REACH[1]}}
+        r = d.ctl("gesture", json.dumps(g), "--pace", "human")
+        if r.returncode != 0:
+            return frames, (r.stderr or r.stdout).strip()
+        frames.append(d.window(lambda w: w["id"] == wid)["frame"])
+        sign = -sign
+    return frames, None
+
+
+def place(d, wid):
+    d.ctl("move", wid, *REST)
+    d.settle()
+
+
+def measure_probe(d, out, c, shots):
+    """The probe's numbers; with `shots`, the frame/buffer pass instead."""
+    tag = "probe-shots" if shots else "probe"
+    probe = d.spawn([PROBE, "--size", "%dx%d" % REST[2:], "--title", tag], log=tag + ".txt")
+    win = d.wait_window(lambda w: w.get("app_id") == "nova-response-probe", alive=lambda: d.alive() and probe.poll() is None)
+    if not win:
+        c.check(False, "%s: the probe showed a window" % tag)
+        return {}
+    place(d, win["id"])
+    res = {}
+    stop = threading.Event()
+    got = {}
+    t = threading.Thread(target=lambda: got.update(zip(("frames", "err"), drag_back_and_forth(d, win["id"], stop))))
+    if shots:
+        rest_png = d.shot("%s-rest" % tag, "--window", win["id"], "--frame")
+        rest = buffer_in_shot(rest_png) if rest_png else None
+        t.start()
+        samples = []
+        n = 0
+        while t.is_alive():
+            png = d.shot("%s-%03d" % (tag, n), "--window", win["id"], "--frame")
+            n += 1
+            if png and rest:
+                (fw, fh), (bw, bh) = buffer_in_shot(png)
+                apart = max(abs((fw - bw) - (rest[0][0] - rest[1][0])), abs((fh - bh) - (rest[0][1] - rest[1][1])))
+                samples.append(apart)
+        t.join()
+        apart = [a for a in samples if a > APART_PX]
+        res = {"shots": len(samples), "apart": len(apart), "apart_percent": round(100.0 * len(apart) / len(samples), 1) if samples else None,
+               "apart_max_px": max(samples) if samples else None, "rest": rest}
+        c.check(bool(samples), "%s: %d shots in the drag" % (tag, len(samples)))
+        # Keep the shots that caught frame and buffer apart, drop the rest.
+        for i in range(n):
+            p = os.path.join(d.out, "%s-%03d.png" % (tag, i))
+            if os.path.exists(p) and not (i < len(samples) and samples[i] > APART_PX):
+                os.remove(p)
+    else:
+        before = period_start(d)
+        t.start()
+        t.join()
+        comp = period_counts(d, before)
+    probe.terminate()
+    wait_for(lambda: probe.poll() is not None)
+    c.check(not got.get("err"), "%s: the hands dragged the corner (%s)" % (tag, got.get("err") or "%d drags" % len(got.get("frames", []))))
+    c.check(any(f["w"] != REST[2] for f in got.get("frames", [])), "%s: the drag resized the window: %s" % (tag, [(f["w"], f["h"]) for f in got.get("frames", [])]))
+    if not shots:
+        res = rp.resize_summary(rp.read(os.path.join(out, tag + ".txt")))
+        res.update(comp)
+        print("        " + rp.line(tag, res))
+        c.check(res.get("configures", 0) > 2 and res.get("configure_screen_n"), "%s: configures answered on screen" % tag)
+    return res
+
+
+def measure_app(d, out, c, name, argv, app_id):
+    tap = wl_debug.Tap(argv, d.env, d.procs)
+    win = d.wait_window(lambda w: w.get("app_id") == app_id, alive=lambda: d.alive() and tap.alive())
+    if not win:
+        c.check(False, "%s: a window showed" % name)
+        tap.stop()
+        return {}
+    place(d, win["id"])
+    before = period_start(d)
+    start = time.monotonic_ns()
+    frames, err = drag_back_and_forth(d, win["id"], threading.Event())
+    end = time.monotonic_ns()
+    d.settle()  # the last configure's commit is on screen
+    comp = period_counts(d, before)
+    recs = tap.snapshot()
+    tap.stop()
+    with open(os.path.join(out, name + "-wl.json"), "w") as f:
+        json.dump(recs, f)
+    c.check(not err, "%s: the hands dragged the corner (%s)" % (name, err or "%d drags" % len(frames)))
+    confs = wl_debug.configures(recs, start, end)
+    done = [x for x in confs if x[4] is not None]
+    lat = [(x[4] - x[0]) / 1e6 for x in done]
+    surfaces = wl_debug.toplevel_surfaces(recs)
+    cm = [t for t, _ in wl_debug.commits(recs, surfaces) if start <= t < end]
+    secs = (end - start) / 1e9
+    res = {"configures": len(confs), "configures_per_s": round(len(confs) / secs, 1), "superseded": sum(1 for x in confs if x[5]),
+           "unanswered": sum(1 for x in confs if x[4] is None and not x[5]), "commits_per_s": round(len(cm) / secs, 1)}
+    res.update(rp.stats(lat, "configure_commit"))
+    res.update(comp)
+    print("        " + rp.line(name, res) + "; commits %.1f/s" % res["commits_per_s"])
+    c.check(len(done) > 2, "%s: the app answered configures (%d of %d)" % (name, len(done), len(confs)))
+    return res
+
+
+def measure_all(d, out, c, bins, want, res):
+    if want("probe"):
+        res["probe"] = measure_probe(d, out, c, shots=False)
+        res["probe"].update(measure_probe(d, out, c, shots=True))
+    files = os.path.join(bins, "nova-files")
+    if want("files") and os.path.exists(files):
+        res["files"] = measure_app(d, out, c, "files", [files, "/usr/share"], "nova-files")
+    if want("foot") and shutil.which("foot"):
+        res["foot"] = measure_app(d, out, c, "foot", ["foot", "--app-id", "foot", "sh", "-c", "seq 1 200; exec sleep 1d"], "foot")
+
+
+def main():
+    args = sys.argv[1:]
+    live = "--live" in args
+    args = [a for a in args if a != "--live"]
+    only = None
+    if "--only" in args:
+        i = args.index("--only")
+        only = set(args[i + 1].split(","))
+        del args[i:i + 2]
+    out = args[0] if args else tempfile.mkdtemp(prefix="check-resize-response-")
+    os.makedirs(out, exist_ok=True)
+    need(PROBE, "response_probe")
+    c = Checks()
+    if live:
+        from live_desk import INSTALLED, LiveDesk
+        bins, desk = INSTALLED, LiveDesk(out)
+    else:
+        bins, desk = RELEASE, Desk("resizeresp", out, size=(1600, 1000))
+    want = lambda n: only is None or n in only  # noqa: E731
+    res = {"live": live, "load": os.getloadavg()}
+    with desk as d:
+        was_on = (d.ctl_json("profile") or {}).get("on", False)
+        d.ctl("profile", "on")
+        try:
+            measure_all(d, out, c, bins, want, res)
+        finally:
+            if not was_on:
+                d.ctl("profile", "off")
+    off = [res[n]["comp_frames_off"] for n in ("probe", "files", "foot") if "comp_frames_off" in (res.get(n) or {})]
+    if off:
+        res["comp_frames_off"] = sum(off)
+        metric("resize_comp_frames_off", res["comp_frames_off"], "frames")
+    with open(os.path.join(out, "resize.json"), "w") as f:
+        json.dump(res, f, indent=1)
+    for name in ("probe", "files", "foot"):
+        for k, v in sorted((res.get(name) or {}).items()):
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                metric("resize_%s_%s" % (name, k), v, "ms" if k.endswith("_ms") else "")
+    p = res.get("probe") or {}
+    if p.get("shots"):
+        print("        probe: frame and buffer apart in %d of %d shots (%.1f%%), at most %s px" % (p["apart"], p["shots"], p["apart_percent"], p["apart_max_px"]))
+    print("        load average %.1f on %d cpus" % (os.getloadavg()[0], os.cpu_count()))
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

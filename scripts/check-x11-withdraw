@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that an X11 window its app hid comes back when the app shows it
+again, against a headless NovaOS: `x11-probe --withdraw 1` hides its
+window after a second and waits, as Wine does, for the window manager to
+set its `WM_STATE` to WithdrawnState before showing it again.
+
+NovaOS (Smithay's XWM, `vendor/smithay/NOVAOS-PATCH.md`) left WM_STATE at
+NormalState after the unmap; Wine then never mapped the window again —
+Battle.net's sign-in window, hidden for a popup, stayed gone with only its
+tray icon left (2026-10-31).
+
+    cargo build --release -p nova-comp -p nova-ctl --bins
+    cargo build --release -p nova-comp --example x11-probe
+    scripts/check-x11-withdraw [OUT_DIR]
+
+Skips without Xwayland or the probe. Needs a GPU render node (or
+NOVA_SOFTWARE_RENDER=1).
+"""
+
+import os
+import re
+import shutil
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, ROOT, TARGET, Checks, Desk, skip, wait_for  # noqa: E402
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(TARGET, "check-x11-withdraw")
+PROBE = os.path.join(RELEASE, "examples", "x11-probe")
+# The probe waits up to 5 s for WM_STATE; the rest is a start under load.
+WAIT = 15
+
+
+def probe_said(path, what):
+    return any(what in line for line in open(path, errors="replace")) if os.path.exists(path) else False
+
+
+def main():
+    if not os.path.exists(PROBE):
+        skip("x11-probe is not built")
+    if shutil.which("Xwayland") is None:
+        skip("Xwayland is not installed")
+    os.makedirs(OUT, exist_ok=True)
+    checks = Checks()
+    log = os.path.join(OUT, "x11-probe.log")
+    with Desk("xw%d" % os.getpid(), OUT) as d:
+        # NovaOS's own X display, as it gives it to the apps it starts.
+        shown = wait_for(lambda: re.search(r'X11 apps can connect.*display="?(:\d+)', re.sub(r"\x1b\[[0-9;]*m", "", open(d.log_path, errors="replace").read())), WAIT, d.alive)
+        if not shown:
+            skip("NovaOS gave no X display")
+        d.spawn([PROBE, "--withdraw", "1", "--title", "Withdraw Probe"], env=d.x11_env(shown.group(1)), log="x11-probe.log")
+        probe = lambda w: w.get("title") == "Withdraw Probe"
+        checks.check(d.wait_window(probe) is not None, "its window comes")
+        wait_for(lambda: probe_said(log, "mapped again"), WAIT, d.alive)
+        said = [l.strip() for l in open(log, errors="replace") if "WM_STATE" in l]
+        print("  " + (said[0] if said else "the probe said nothing of WM_STATE"))
+        checks.check(any("WM_STATE withdrawn" in l for l in said), "the window manager says the hidden window is withdrawn (WM_STATE)")
+        m = re.search(r"withdrawn after (\d+) ms", " ".join(said))
+        checks.check(m is not None and int(m.group(1)) < 1000, "it says so at once (%s ms)" % (m.group(1) if m else "-"))
+        checks.check(d.wait_window(probe) is not None, "the window comes back when the app shows it again")
+    checks.finish(OUT)
+
+
+if __name__ == "__main__":
+    os.chdir(ROOT)
+    main()

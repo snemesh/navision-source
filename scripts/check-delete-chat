@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check «Удалить навсегда» on a real nova-agentd (`crates/nova-agentd/src/hub/erase.rs`,
+`docs/brain-ui/sessions.md`): a service of this checkout on a socket, state and
+home of its own (never the user's), a repository in that home's ~/projects with
+two archived chats written before the service starts, and, through its socket:
+
+- deleting an archived chat whose worktree holds nothing erases its
+  description, journal and files, the Claude Code session the Помощник started
+  for it (and the folder beside it), its worktree and its branch; it leaves the
+  archive and cannot be brought back or deleted twice;
+- deleting one whose worktree has a commit found nowhere else erases the chat
+  but keeps the worktree and the branch, and says why; its Claude Code session,
+  started in a terminal, stays the user's;
+- deleting an open chat closes it first; it is in neither the list nor the archive;
+- an erased id is not given again, after a restart of the service too.
+
+    cargo build -p nova-agentd
+    scripts/check-delete-chat [--bin DIR] [OUT_DIR]
+
+Needs python3 and git only: no GPU, no display, no subscription. Exit 0 passed, 1 failed.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_script(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(SCRIPTS, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+acp = load_script("check-brain-acp")
+reclaim = load_script("check-reclaim")
+Fail, Link, STEP = acp.Fail, acp.Link, acp.STEP
+git, worktree, commit = reclaim.git, reclaim.worktree, reclaim.commit
+
+
+def archived_chat(agents_dir, id, title, cwd, session):
+    """A chat closed before the service started: its description, journal and a file given to it."""
+    info = {"id": id, "provider": "claude", "cwd": cwd, "state": "idle", "title": title, "agent_session": session, "created": id, "updated": id}
+    with open(os.path.join(agents_dir, "%d.json" % id), "w") as f:
+        json.dump({"info": info, "closed": True}, f, ensure_ascii=False)
+    with open(os.path.join(agents_dir, "%d.jsonl" % id), "w") as f:
+        f.write(json.dumps({"seq": 1, "ts": 0, "item": {"type": "user", "text": "привет"}}, ensure_ascii=False) + "\n")
+    os.makedirs(os.path.join(agents_dir, str(id), "files"))
+    with open(os.path.join(agents_dir, str(id), "files", "a.txt"), "w") as f:
+        f.write("файл\n")
+
+
+def cli_session(home, cwd, session, entrypoint):
+    """Claude Code's record of a session (`~/.claude/projects/<folder>/<id>.jsonl`)."""
+    folder = os.path.join(home, ".claude", "projects", cwd.replace("/", "-"))
+    os.makedirs(os.path.join(folder, session, "subagents"), exist_ok=True)
+    line = {"type": "user", "message": {"role": "user", "content": "Сделай сайт"}, "cwd": cwd, "entrypoint": entrypoint, "timestamp": "2026-11-10T10:00:00Z"}
+    path = os.path.join(folder, session + ".jsonl")
+    with open(path, "w") as f:
+        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    return path
+
+
+def start(bin_dir, sock, agents_dir, env, log):
+    service = subprocess.Popen([os.path.join(bin_dir, "nova-agentd"), "--socket", sock, "--state", agents_dir], env=env, stdout=log, stderr=subprocess.STDOUT)
+    deadline = time.monotonic() + STEP
+    while not os.path.exists(sock) and time.monotonic() < deadline and service.poll() is None:
+        time.sleep(0.05)
+    if not os.path.exists(sock):
+        raise Fail("nova-agentd did not start: see agentd.log")
+    return service
+
+
+def stop(service):
+    service.send_signal(signal.SIGTERM)
+    try:
+        service.wait(STEP)
+    except subprocess.TimeoutExpired:
+        service.kill()
+        service.wait()
+
+
+def main():
+    args = sys.argv[1:]
+    checks, failed = [], []
+
+    def check(name, ok, detail=""):
+        checks.append((name, ok, detail))
+        print(("ok    " if ok else "FAIL  ") + name + ("" if ok else ": " + detail), flush=True)
+        if not ok:
+            failed.append(name)
+
+    try:
+        bin_dir = acp.bins(args)
+    except Fail as e:
+        print(e)
+        return 1
+    out = args[0] if args else tempfile.mkdtemp(prefix="check-delete-chat-")
+    os.makedirs(out, exist_ok=True)
+    run = tempfile.mkdtemp(prefix="ndel-", dir="/tmp")
+    os.chmod(run, 0o700)
+    home = os.path.realpath(tempfile.mkdtemp(prefix="check-delete-chat-home-"))
+    config, state = os.path.join(home, "config"), os.path.join(home, "state")
+    repo = os.path.join(home, "projects", "proj")
+    agents_dir = os.path.join(state, "agents")
+    for d in (os.path.join(config, "nova"), agents_dir, repo):
+        os.makedirs(d)
+    sock = os.path.join(run, "agent.sock")
+    env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=config, XDG_STATE_HOME=state, NOVA_AGENT_SOCKET=sock)
+    for own in ("NOVA_SANDBOX_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+        env.pop(own, None)
+    service_log = open(os.path.join(out, "agentd.log"), "w")
+    service = None
+    try:
+        git(repo, "init", "-q", "-b", "main")
+        commit(repo, "a.txt")
+        empty = worktree(repo, "s1")
+        kept = worktree(repo, "s2")
+        commit(kept, "b.txt")
+        archived_chat(agents_dir, 9, "Пустая задача", empty, "abc-sdk")
+        archived_chat(agents_dir, 10, "Задача с работой", kept, "def-term")
+        sdk = cli_session(home, empty, "abc-sdk", "sdk-cli")
+        term = cli_session(home, kept, "def-term", "cli")
+
+        service = start(bin_dir, sock, agents_dir, env, service_log)
+        link = Link(sock)
+        archive = link.ask({"op": "archive"})
+        check("both are in the archive", sorted(s["id"] for s in archive.get("sessions", [])) == [9, 10], str(archive)[:300])
+
+        gone = link.ask({"op": "delete", "id": 9})
+        with open(os.path.join(out, "deleted-9.json"), "w") as f:
+            json.dump(gone, f, ensure_ascii=False, indent=1)
+        report = gone.get("report", {})
+        check("an archived chat is deleted", gone.get("kind") == "deleted" and report.get("title") == "Пустая задача", str(gone)[:300])
+        check("its description, journal and files are gone", not any(os.path.exists(os.path.join(agents_dir, n)) for n in ("9.json", "9.jsonl", "9")))
+        check("its empty worktree and branch are gone", not os.path.exists(empty) and not git(repo, "branch", "--list", "nova/s1"))
+        check("the session the assistant started is gone with its folder", not os.path.exists(sdk) and not os.path.exists(sdk[:-len(".jsonl")]))
+        check("the answer lists what went and keeps nothing", not report.get("kept") and empty in report.get("removed", []) and sdk in report.get("removed", []), str(report)[:400])
+        check("the freed bytes are counted", report.get("freed", 0) > 0, str(report.get("freed")))
+        archive = link.ask({"op": "archive"})
+        check("it left the archive", [s["id"] for s in archive.get("sessions", [])] == [10], str(archive)[:300])
+        check("it cannot be brought back", link.ask({"op": "reopen", "id": 9}).get("kind") == "error")
+        check("nor deleted twice", link.ask({"op": "delete", "id": 9}).get("kind") == "error")
+
+        report = link.ask({"op": "delete", "id": 10}).get("report", {})
+        with open(os.path.join(out, "deleted-10.json"), "w") as f:
+            json.dump(report, f, ensure_ascii=False, indent=1)
+        spared = {(s["kind"], s["path"]): s["why"] for s in report.get("kept", [])}
+        check("a worktree with work found nowhere else stays, said why", "только здесь" in spared.get(("worktree", kept), ""), str(report)[:400])
+        check("its worktree and branch are on the disk", os.path.exists(os.path.join(kept, "b.txt")) and git(repo, "branch", "--list", "nova/s2"))
+        check("the chat itself is gone", not os.path.exists(os.path.join(agents_dir, "10.json")))
+        check("a session started in a terminal stays the user's", os.path.exists(term))
+
+        made = link.ask({"op": "create", "provider": "claude", "cwd": repo, "model": None, "autonomy": "ask"})
+        open_id = made.get("id")
+        check("an open chat is made", made.get("kind") == "created", str(made))
+        check("an open chat is deleted", link.ask({"op": "delete", "id": open_id}).get("kind") == "deleted")
+        listed = link.ask({"op": "list"})
+        check("it is not in the list", all(s["id"] != open_id for s in listed.get("sessions", [])), str(listed)[:300])
+        check("nor in the archive", link.ask({"op": "archive"}).get("sessions") == [])
+
+        stop(service)
+        service = start(bin_dir, sock, agents_dir, env, service_log)
+        link = Link(sock)
+        made = link.ask({"op": "create", "provider": "claude", "cwd": repo, "model": None, "autonomy": "ask"})
+        check("an erased id is not given again after a restart", isinstance(open_id, int) and made.get("id", 0) > open_id, "%s after %s" % (made, open_id))
+    except (Fail, KeyError, subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError) as e:
+        check("ran to the end", False, repr(e))
+    finally:
+        if service:
+            stop(service)
+        shutil.rmtree(run, ignore_errors=True)
+        shutil.rmtree(home, ignore_errors=True)
+    with open(os.path.join(out, "report.md"), "w") as f:
+        f.write("# check-delete-chat\n\n" + "\n".join("- %s %s%s" % ("✓" if ok else "✗", n, "" if ok else ": " + d) for n, ok, d in checks) + "\n")
+    print("%d checks, %d failed; %s/report.md" % (len(checks), len(failed), out))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,11 @@
+[package]
+name = "nova-envguard"
+description = "The dynamic loader's injection variables (LD_PRELOAD, LD_AUDIT) out of NovaOS's trusted processes: they start again without them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

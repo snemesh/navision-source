@@ -1,0 +1,106 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# The release build the headless scenarios run (headless.yml), once per
+# source tree on the machine. Its programs, examples and GTK module are
+# kept under a key — the git tree of HEAD, the build command, the image it
+# was built in (scripts/ci-image) and the release profile's settings — and
+# a job whose key is kept takes them instead of building. So the three
+# parts of a pull request (lane, checks-a, checks-b) build it once, a
+# re-run builds nothing, and neither does a push to main whose tree a pull
+# request's run already built (until 2026-11-10 each part built it, 2.5–3.5
+# minutes each, beside the others on the same CPUs).
+#
+#   scripts/ci-release BUILD_CMD...     after scripts/ci-mtimes, as the build step
+#   scripts/ci-release --fresh BUILD_CMD...  build, then keep it (the nightly run)
+#
+# Kept in NOVA_CI_RELEASE_CACHE (~/.cache/nova-ci/release): on our CI machine
+# all runners are one user, so one place serves them all; on GitHub's
+# machine nothing is kept and it always builds.
+set -eu
+cd "$(dirname "$0")/.."
+CACHE="${NOVA_CI_RELEASE_CACHE:-$HOME/.cache/nova-ci/release}"
+# Builds kept, newest first: ~650 MB each, so ~8 GB of the VM's 400 GB disk,
+# a few hours of pull requests, and the rest goes.
+KEEP=12
+# What a build put in target/release from the cache: a later build there
+# removes it first, for cargo does not replace a program it did not build
+# (it keeps what lies at the path when its own build is fresh).
+TAKEN=target/release/.ci-release-taken
+
+fresh=
+[ "${1:-}" = --fresh ] && { fresh=1; shift; }
+[ $# -gt 0 ] || { sed -n '4,19p' "$0" >&2; exit 2; }
+
+recipe=$(printf '%s\n' "$*" "built at /work/NovaOS" "$(scripts/ci-image --name)" "${RUST_TOOLCHAIN:-}" \
+    "$(env | grep '^CARGO_PROFILE_RELEASE_' | sort)" | sha256sum | cut -c1-16)
+key="$(git rev-parse 'HEAD^{tree}')-$recipe"
+entry="$CACHE/$key"
+mkdir -p "$CACHE"
+
+# The files a build leaves for the scenarios, relative to target/release:
+# its programs and the GTK module, and the examples.
+outputs() {
+    (cd "$1" && find . -maxdepth 1 -type f \( -perm -u+x -o -name '*.so' \) ! -name '*.d' -printf '%P\n' &&
+        { [ ! -d examples ] || find examples -maxdepth 1 -type f -perm -u+x -printf '%p\n'; })
+}
+
+take() {
+    mkdir -p target/release
+    : >"$TAKEN.new"
+    for f in $(cat "$entry/files"); do
+        mkdir -p "target/release/$(dirname "$f")"
+        rm -f "target/release/$f"
+        cp "$entry/$f" "target/release/$f" || return 1
+        echo "$f" >>"$TAKEN.new"
+    done
+    cat "$TAKEN.new" >>"$TAKEN" && rm -f "$TAKEN.new"
+    touch "$entry"
+}
+
+# One builder a key: the other parts of the pull request wait for its build
+# and take it. No time limit: the lock goes with the job that holds it, and
+# its own timeout bounds the wait.
+exec 9>"$CACHE/.lock-$key"
+if ! flock -n 9; then
+    echo "ci-release: another job is building tree $key, waiting for it"
+    flock 9
+fi
+
+if [ -z "$fresh" ] && [ -s "$entry/files" ]; then
+    if take; then
+        echo "ci-release: tree $key was built already, taken ($(wc -l <"$entry/files") files), no build"
+        exit 0
+    fi
+    echo "ci-release: taking $key failed half way, building"
+fi
+
+# What an earlier job took goes, so cargo puts its own build there.
+if [ -s "$TAKEN" ]; then
+    (cd target/release && sort -u "../../$TAKEN" | xargs -r rm -f)
+fi
+rm -f "$TAKEN" "$TAKEN.new"
+
+start=$(date +%s)
+"$@"
+echo "ci-release: built in $(( $(date +%s) - start )) s, keeping it as $key"
+
+tmp="$CACHE/.new-$key-$$"
+rm -rf "$tmp"
+mkdir -p "$tmp"
+outputs target/release >"$tmp/files"
+for f in $(cat "$tmp/files"); do
+    mkdir -p "$tmp/$(dirname "$f")"
+    cp "target/release/$f" "$tmp/$f"
+done
+rm -rf "$entry"
+mv "$tmp" "$entry"
+rm -f "$CACHE/.lock-$key"
+
+# Bounded: the oldest used builds go, and what a killed job left half made (a day
+# old: no build runs that long, the job's timeout is an hour).
+find "$CACHE" -maxdepth 1 -name '.*-*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+# shellcheck disable=SC2012 # names are ours: hex and a dash
+ls -1t "$CACHE" | tail -n +$((KEEP + 1)) | while IFS= read -r old; do
+    rm -rf "${CACHE:?}/$old"
+done

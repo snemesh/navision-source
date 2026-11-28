@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that scripts/ci-mtimes never lets a kept target/ pass a stale build
+for a fresh one (#899), in a git repository of its own and a "build" that
+does what cargo does: an artifact is rebuilt when its source is newer.
+
+- the case of #899: a dev build of every crate at A; a release build of all
+  at B, which changed a crate (ocr); a dev build of another crate (mcp) at C
+  needs ocr — it must be B's ocr, not A's;
+- a pull request's tree P builds a changed crate; main's next commit, which
+  does not have that change, must not get P's artifact;
+- a build that fails half way still counts: what it left is of its tree;
+- only what changed since the last build is rebuilt: a crate a pull
+  request's tree changed once is not rebuilt in every job after;
+- a content seen before (A, then B, then A again) is new again; a file
+  removed or renamed in a directory a build script watches makes it new;
+  a file a crate includes from elsewhere (include_str!) counts as its own;
+- a job stopped after ci-mtimes, before its build, changes nothing;
+- a tracked file changed on disk, not committed, is new;
+- the old script and this one taking turns on a runner never pass a stale
+  build for a fresh one: each switch builds from nothing;
+- a record of another kind (an old one-commit stamp, ci-mtimes v2's tree
+  list, an unreadable one) removes target/: a build from nothing.
+
+    scripts/check-ci-mtimes [--old] [path/to/ci-mtimes]
+
+--old: the workflows before #899 — ci.yml builds without ci-mtimes and
+headless.yml calls `ci-mtimes done` after its build (it fails there).
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ARGS = [a for a in sys.argv[1:] if a != "--old"]
+OLD = "--old" in sys.argv[1:]
+SCRIPT = os.path.abspath(ARGS[0] if ARGS else os.path.join(HERE, "ci-mtimes"))
+failures = []
+
+
+OLD_V2 = r"""#!/bin/sh
+# scripts/ci-mtimes as it was before its record (eea26d0e2), from set -eu on:
+# jobs of branches without the record run it on the same runner.
+set -eu
+cd "$(dirname "$0")/.."
+STAMP=target/ci-built-from
+HEADER="# ci-mtimes trees v2"
+# Days of jobs on one runner; target/ starts again sooner when it goes
+# (the nightly --fresh, ci-own-machine's size cap).
+MAX_TREES=60
+
+[ "${1:-}" = done ] && exit 0
+
+fresh() {
+    echo "ci-mtimes: $1: target/ removed, building from nothing"
+    rm -rf target
+}
+
+head=$(git rev-parse HEAD)
+changed=""
+if [ -d target ]; then
+    if [ ! -s "$STAMP" ] || [ "$(head -n 1 "$STAMP")" != "$HEADER" ]; then
+        fresh "no list of the trees target/ was built from"
+    elif [ "$(grep -vc '^#' "$STAMP" || true)" -ge "$MAX_TREES" ]; then
+        fresh "target/ was built from $MAX_TREES trees or more"
+    else
+        for tree in $(grep -v '^#' "$STAMP" | sort -u); do
+            if ! git cat-file -e "$tree^{commit}" 2>/dev/null && ! git fetch -q --depth=1 origin "$tree" 2>/dev/null; then
+                fresh "cannot fetch $tree, a tree target/ was built from"
+                changed=""
+                break
+            fi
+            changed="$changed
+$(git diff --name-only "$tree" HEAD)"
+        done
+    fi
+fi
+find . -path ./target -prune -o -path ./.git -prune -o -exec touch -h -d @946684800 {} +
+printf '%s\n' "$changed" | sort -u | while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if [ -e "$f" ]; then touch "$f"; fi
+    if [ -d "$(dirname "$f")" ]; then touch "$(dirname "$f")"; fi
+done
+# Before the build: what it leaves, finished or not, is of this tree.
+mkdir -p target
+if [ ! -s "$STAMP" ]; then
+    echo "$HEADER" > "$STAMP"
+fi
+grep -qx "$head" "$STAMP" || echo "$head" >> "$STAMP"
+echo "ci-mtimes: $(grep -vc '^#' "$STAMP") trees in target/, $(printf '%s\n' "$changed" | sort -u | grep -c . || true) files new"
+"""
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+class Repo:
+    def __init__(self):
+        self.dir = tempfile.mkdtemp(prefix="check-ci-mtimes-")
+        os.makedirs(os.path.join(self.dir, "scripts"))
+        shutil.copy(SCRIPT, os.path.join(self.dir, "scripts", "ci-mtimes"))
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "ci@example.com")
+        self.git("config", "user.name", "ci")
+        # target/ is the build's, never the checkout's.
+        with open(os.path.join(self.dir, ".gitignore"), "w") as f:
+            f.write("/target\n")
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.dir, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, files, branch=None):
+        if branch:
+            self.git("checkout", "-q", "-B", branch)
+        time.sleep(0.02)
+        for name, text in files.items():
+            path = os.path.join(self.dir, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "c")
+        return self.git("rev-parse", "HEAD")
+
+    def checkout(self, rev):
+        time.sleep(0.02)
+        self.git("checkout", "-q", rev)
+
+    def mtimes(self, *args):
+        r = subprocess.run([os.path.join(self.dir, "scripts", "ci-mtimes"), *args], cwd=self.dir, capture_output=True, text=True)
+        return r.stdout + r.stderr
+
+    def old_mtimes(self):
+        """A job of a branch that still has the old ci-mtimes."""
+        path = os.path.join(self.dir, "scripts", "ci-mtimes-v2")
+        with open(path, "w") as f:
+            f.write(OLD_V2)
+        os.chmod(path, 0o755)
+        r = subprocess.run(["sh", path], cwd=self.dir, capture_output=True, text=True)
+        os.remove(path)
+        return r.stdout + r.stderr
+
+    def remove(self, *names):
+        for name in names:
+            os.remove(os.path.join(self.dir, name))
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "rm")
+
+    def ci(self, crates, fail_after=None):
+        """A job of ci.yml: a dev build of some crates."""
+        if not OLD:
+            self.mtimes()
+        self.build("debug", crates, fail_after)
+
+    def headless(self):
+        """A job of headless.yml: a release build of every crate."""
+        self.mtimes()
+        self.build("release", ["ocr", "mcp"])
+        self.mtimes("done")
+
+    # A crate's sources other than crates/<crate>.rs: a file it includes
+    # (include_str!) or a directory its build script watches
+    # (rerun-if-changed=dir: the directory and everything in it).
+    SOURCES = {"icons": ["crates/icons.rs", "assets/icons"], "words": ["crates/words.rs", "docs/words.txt"]}
+
+    def sources(self, crate):
+        """The files and directories cargo checks, as they are on disk now."""
+        out = []
+        for rel in self.SOURCES.get(crate, ["crates/%s.rs" % crate]):
+            path = os.path.join(self.dir, rel)
+            out.append(path)
+            if os.path.isdir(path):
+                for top, dirs, files in os.walk(path):
+                    out += [os.path.join(top, n) for n in sorted(dirs) + sorted(files)]
+        return out
+
+    def build(self, profile, crates, fail_after=None):
+        """Cargo's rule: rebuild when a source is gone or newer than the artifact."""
+        time.sleep(0.02)
+        self.rebuilt = []
+        for n, crate in enumerate(crates):
+            if fail_after is not None and n >= fail_after:
+                return
+            srcs = self.sources(crate)
+            art = os.path.join(self.dir, "target", profile, crate)
+            dep = art + ".d"  # cargo's dep-info: what the artifact was built from
+            if os.path.exists(dep):
+                with open(dep) as f:
+                    srcs += f.read().splitlines()
+            stale = not os.path.exists(art) or any(not os.path.lexists(s) or os.stat(s).st_mtime_ns > os.stat(art).st_mtime_ns for s in srcs)
+            if stale:
+                os.makedirs(os.path.dirname(art), exist_ok=True)
+                now = self.sources(crate)
+                with open(art, "w") as f:
+                    f.write(" | ".join(open(s).read() for s in now if os.path.isfile(s)))
+                with open(dep, "w") as f:
+                    f.write("\n".join(now))
+                self.rebuilt.append(crate)
+
+    def artifact(self, profile, crate):
+        with open(os.path.join(self.dir, "target", profile, crate)) as f:
+            return f.read()
+
+    def has(self, path):
+        return os.path.exists(os.path.join(self.dir, "target", path))
+
+
+def issue_899():
+    r = Repo()
+    r.commit({"crates/ocr.rs": "ocr A", "crates/mcp.rs": "mcp A"})
+    r.ci(["ocr", "mcp"])
+    r.commit({"crates/ocr.rs": "ocr B: read_png_bytes"})
+    r.headless()
+    r.commit({"crates/other.rs": "C"})
+    r.headless()
+    r.commit({"crates/mcp.rs": "mcp D: calls read_png_bytes"})
+    r.ci(["mcp", "ocr"])
+    check(r.artifact("debug", "ocr") == "ocr B: read_png_bytes", "#899: the dev build at D has B's ocr, not A's (%r)" % r.artifact("debug", "ocr"))
+    check(r.artifact("debug", "mcp") == "mcp D: calls read_png_bytes", "and D's mcp")
+    shutil.rmtree(r.dir)
+
+
+def pull_request_tree():
+    r = Repo()
+    r.commit({"crates/ocr.rs": "ocr 1", "crates/mcp.rs": "mcp 1"})
+    r.ci(["ocr", "mcp"])
+    r.commit({"crates/ocr.rs": "ocr of the pull request"}, branch="pr")
+    r.ci(["ocr"])
+    r.checkout("main")
+    r.headless()
+    r.commit({"crates/mcp.rs": "mcp 2"})
+    r.ci(["mcp", "ocr"])
+    check(r.artifact("debug", "ocr") == "ocr 1", "main after a pull request's build has main's ocr (%r)" % r.artifact("debug", "ocr"))
+    shutil.rmtree(r.dir)
+
+
+def failed_build():
+    r = Repo()
+    r.commit({"crates/ocr.rs": "ocr 1", "crates/mcp.rs": "mcp 1"})
+    r.ci(["ocr", "mcp"])
+    r.commit({"crates/ocr.rs": "ocr 2", "crates/mcp.rs": "mcp 2 broken"}, branch="pr")
+    r.ci(["ocr", "mcp"], fail_after=1)  # ocr built, mcp failed
+    r.checkout("main")
+    r.headless()
+    r.ci(["ocr", "mcp"])
+    check(r.artifact("debug", "ocr") == "ocr 1", "a build that failed half way left its tree on the list (%r)" % r.artifact("debug", "ocr"))
+    shutil.rmtree(r.dir)
+
+
+def only_what_changed():
+    r = Repo()
+    r.commit({"crates/ocr.rs": "ocr 1", "crates/mcp.rs": "mcp 1"})
+    r.ci(["ocr", "mcp"])
+    r.commit({"crates/ocr.rs": "ocr of the pull request"}, branch="pr")
+    r.ci(["ocr", "mcp"])
+    r.checkout("main")
+    r.headless()
+    r.commit({"crates/mcp.rs": "mcp 2"})
+    r.ci(["ocr", "mcp"])
+    check(sorted(r.rebuilt) == ["mcp", "ocr"], "back on main, the pull request's ocr is rebuilt (%s)" % r.rebuilt)
+    r.commit({"crates/mcp.rs": "mcp 3"})
+    r.ci(["ocr", "mcp"])
+    check(r.rebuilt == ["mcp"], "the next commit of main rebuilds only what it changed, not what a pull request changed once (%s)" % r.rebuilt)
+    r.headless()
+    check(r.rebuilt == ["mcp"], "and so does the release build (%s)" % r.rebuilt)
+    r.ci(["ocr", "mcp"])
+    check(r.rebuilt == [], "the same tree again rebuilds nothing (%s)" % r.rebuilt)
+    shutil.rmtree(r.dir)
+
+
+def back_and_forth():
+    r = Repo()
+    a = r.commit({"crates/ocr.rs": "ocr A", "crates/mcp.rs": "mcp"})
+    r.ci(["ocr", "mcp"])
+    r.commit({"crates/ocr.rs": "ocr B"}, branch="b")
+    r.ci(["ocr", "mcp"])
+    r.checkout(a)
+    r.ci(["ocr", "mcp"])
+    check(r.artifact("debug", "ocr") == "ocr A" and r.rebuilt == ["ocr"], "A, B, then A again: A's ocr is built again (%r)" % r.artifact("debug", "ocr"))
+    r.checkout("b")
+    r.ci(["ocr", "mcp"])
+    check(r.artifact("debug", "ocr") == "ocr B", "and B's after it (%r)" % r.artifact("debug", "ocr"))
+    shutil.rmtree(r.dir)
+
+
+def directories_and_includes():
+    r = Repo()
+    r.commit({"crates/icons.rs": "icons", "assets/icons/a.svg": "a", "assets/icons/b.svg": "b",
+              "crates/words.rs": "words", "docs/words.txt": "hello"})
+    r.ci(["icons", "words"])
+    r.remove("assets/icons/b.svg")
+    r.ci(["icons", "words"])
+    check(r.artifact("debug", "icons") == "icons | a", "a file removed from a watched directory rebuilds the crate (%r)" % r.artifact("debug", "icons"))
+    r.git("mv", "assets/icons/a.svg", "assets/icons/c.svg")
+    r.git("commit", "-q", "-m", "mv")
+    r.ci(["icons", "words"])
+    check(r.rebuilt == ["icons"], "a file renamed in it does too, and nothing else (%s)" % r.rebuilt)
+    r.commit({"docs/words.txt": "hello again"})
+    r.ci(["icons", "words"])
+    check(r.artifact("debug", "words") == "words | hello again", "a file included from elsewhere rebuilds its crate (%r)" % r.artifact("debug", "words"))
+    shutil.rmtree(r.dir)
+
+
+def stopped_job():
+    r = Repo()
+    r.commit({"crates/ocr.rs": "ocr 1", "crates/mcp.rs": "mcp 1"})
+    r.ci(["ocr", "mcp"])
+    r.commit({"crates/ocr.rs": "ocr 2"}, branch="pr")
+    r.mtimes()  # the job is cancelled here, before its build
+    r.checkout("main")
+    r.mtimes()  # and so is the next one
+    r.commit({"crates/ocr.rs": "ocr 3"})
+    r.ci(["ocr", "mcp"])
+    check(r.artifact("debug", "ocr") == "ocr 3" and r.rebuilt == ["ocr"], "jobs stopped before their builds change nothing (%r, %s)" % (r.artifact("debug", "ocr"), r.rebuilt))
+    r.checkout("pr")
+    r.ci(["ocr", "mcp"])
+    check(r.artifact("debug", "ocr") == "ocr 2", "a tree a stopped job saw is built when it comes again (%r)" % r.artifact("debug", "ocr"))
+    shutil.rmtree(r.dir)
+
+
+def dirty_checkout():
+    r = Repo()
+    r.commit({"crates/ocr.rs": "ocr 1", "crates/mcp.rs": "mcp 1"})
+    r.ci(["ocr", "mcp"])
+    with open(os.path.join(r.dir, "crates", "ocr.rs"), "w") as f:
+        f.write("ocr edited, not committed")
+    r.ci(["ocr", "mcp"])
+    check(r.rebuilt == ["ocr"], "a tracked file changed on disk is new (%s)" % r.rebuilt)
+    r.git("checkout", "--", "crates/ocr.rs")
+    r.ci(["ocr", "mcp"])
+    check(r.artifact("debug", "ocr") == "ocr 1", "and new again once it is HEAD's again (%r)" % r.artifact("debug", "ocr"))
+    shutil.rmtree(r.dir)
+
+
+def old_and_new_take_turns():
+    """Branches without the record still run the old script on the same runner."""
+    r = Repo()
+    a = r.commit({"crates/ocr.rs": "ocr A", "crates/mcp.rs": "mcp A"})
+    r.ci(["ocr", "mcp"])
+    b = r.commit({"crates/ocr.rs": "ocr B"}, branch="b")
+    said = r.old_mtimes()
+    r.build("debug", ["ocr", "mcp"])
+    check("building from nothing" in said and r.artifact("debug", "ocr") == "ocr B", "the old script after the new one builds from nothing: %s" % said.strip())
+    r.checkout(a)
+    r.ci(["ocr", "mcp"])
+    check(r.artifact("debug", "ocr") == "ocr A" and sorted(r.rebuilt) == ["mcp", "ocr"], "the new one after the old one too (%r, %s)" % (r.artifact("debug", "ocr"), r.rebuilt))
+    r.checkout(b)
+    r.old_mtimes()
+    r.build("debug", ["ocr"])  # the old job builds only ocr
+    r.checkout(a)
+    r.old_mtimes()  # and the next old job is cancelled before its build
+    r.checkout(b)
+    r.ci(["ocr", "mcp"])
+    check(r.artifact("debug", "ocr") == "ocr B", "turns with stopped jobs never pass a stale build (%r)" % r.artifact("debug", "ocr"))
+    # A record beside the old list: whatever left both, the old script may
+    # have built since the record.
+    with open(os.path.join(r.dir, "target", "ci-built-from"), "w") as f:
+        f.write("# ci-mtimes trees v2\n%s\n" % a)
+    said = r.mtimes()
+    check("building from nothing" in said, "a record beside the old list removes target/: %s" % said.strip())
+    shutil.rmtree(r.dir)
+
+
+def starts_again():
+    r = Repo()
+    r.commit({"crates/ocr.rs": "ocr 1"})
+    for why, name, text in [("an old one-commit stamp", "ci-built-from", r.git("rev-parse", "HEAD") + "\n"),
+                            ("the tree list of ci-mtimes v2", "ci-built-from", "# ci-mtimes trees v2\n" + r.git("rev-parse", "HEAD") + "\n"),
+                            ("an unreadable record", "ci-mtimes.json", "{not json"),
+                            ("a record of another kind", "ci-mtimes.json", '{"version": 2, "paths": {}}')]:
+        shutil.rmtree(os.path.join(r.dir, "target"), ignore_errors=True)
+        os.makedirs(os.path.join(r.dir, "target", "debug"))
+        with open(os.path.join(r.dir, "target", name), "w") as f:
+            f.write(text)
+        said = r.mtimes()
+        check(not r.has("debug") and "building from nothing" in said, "%s removes target/: %s" % (why, said.strip()))
+    os.makedirs(os.path.join(r.dir, "target", "debug"))
+    shutil.rmtree(os.path.join(r.dir, "target"))
+    os.makedirs(os.path.join(r.dir, "target", "debug"))
+    said = r.mtimes()
+    check(not r.has("debug") and "building from nothing" in said, "a target/ with no record goes: %s" % said.strip())
+    check("paths new" in r.mtimes(), "it says what it did")
+    shutil.rmtree(r.dir)
+
+
+issue_899()
+pull_request_tree()
+failed_build()
+if not OLD:
+    only_what_changed()
+    back_and_forth()
+    directories_and_includes()
+    stopped_job()
+    dirty_checkout()
+    old_and_new_take_turns()
+    starts_again()
+if failures:
+    print("%d failed" % len(failures))
+    sys.exit(1)
+print("all passed")

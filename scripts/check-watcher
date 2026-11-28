@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that «Файлы» (nova-files) follows a shown folder changed by other
+programs, by kernel events and never by polling, against a headless NovaOS
+of its own. What Files shows is read from its accessibility tree (nova-mcp
+ui_tree: the rows on screen, by name), not from pixels.
+
+- files made and deleted from outside show and go;
+- an atomic save (write `w-b.txt.tmp`, rename it over `w-b.txt`) leaves one
+  `w-b.txt`, no duplicate and no stray temporary;
+- `rm -rf F && mkdir F` of the shown folder, then a file made in the new
+  one: Files shows the new folder's entry, not the old ones;
+- `git checkout` of another branch in a tiny repo shown in Files: the rows
+  match the branch's files, and again after checking out back;
+- idle: while nothing changes, nova-files spends ≤ 2 clock ticks of CPU
+  (utime + stime, /proc/PID/stat) in 10 s — the proof there is no polling;
+- the shown folder removed for good (what an unmount looks like to a
+  window; a real unmount needs root, so it is not done here): Files stays
+  alive, the old rows go, and idling then wakes it no more than with the
+  folder there (Files before nova-watch looked for the gone folder twice
+  a second: red on main before PR 282, sn/fs-watcher; green after it).
+
+`METRIC watcher_*_ms` lines time how long each change took to show, and
+`watcher_idle_*` the idle CPU ticks and context switches.
+
+Runs in a session bus of its own (dbus-run-session), as check-own-a11y.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-files-app -p nova-mcp --bins
+    scripts/check-watcher [OUT_DIR]
+
+Binaries from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP, NOVA_CTL,
+NOVA_FILES and NOVA_MCP name them. Needs a GPU render node, git,
+dbus-run-session and at-spi2-core.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import (RELEASE, UI_WAIT, Checks, Desk, Mcp, a11y_items, metric, need,  # noqa: E402
+                           own_session_bus, proc_cpu_ticks, proc_wakeups, skip, wait_for)
+
+FILES = os.environ.get("NOVA_FILES") or os.path.join(RELEASE, "nova-files")
+MCP = os.environ.get("NOVA_MCP") or os.path.join(RELEASE, "nova-mcp")
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-watcher-")
+# How long an outside change may take to show: the watcher gathers events
+# for 300 ms, then the folder is read on a worker — well under a second
+# on a quiet machine, seconds under load 90. "Within a few seconds" is the
+# promise to a person; ten keeps a loaded run from failing on noise.
+FOLLOW_WAIT = 10.0
+# The idle window: long enough that a poll of even once in a few seconds
+# shows, short enough for a check.
+IDLE_SECONDS = 10
+# CPU of an idle Files in IDLE_SECONDS: nothing should run at all; two
+# ticks (20 ms at 100 Hz) allow a stray page fault or the kernel's accounting.
+IDLE_TICKS_MAX = 2
+# Context switches the gone folder may add over idling with it there: a
+# poll twice a second (main) adds ~20 in 10 s; kernel noise a few.
+GONE_WAKEUPS_EXTRA = 5
+PREFIX = "w-"
+
+c = Checks()
+
+
+def touch(path, data="x"):
+    with open(path, "w") as f:
+        f.write(data)
+
+
+def git(repo, *args):
+    subprocess.run(["git", "-C", repo, "-c", "user.name=check", "-c", "user.email=check@nova.invalid", *args],
+                   check=True, capture_output=True)
+
+
+class Shown:
+    def __init__(self, d, mcp, wid):
+        self.d, self.mcp, self.wid = d, mcp, wid
+
+    def rows(self):
+        """Names of the check's entries on screen, sorted."""
+        tree = self.mcp.call("ui_tree", window_id=self.wid)
+        return None if tree is None else sorted(n for n, _ in a11y_items(tree) if n.startswith(PREFIX))
+
+    def expect(self, want, what, limit=FOLLOW_WAIT):
+        """Wait until the rows are `want` (a list, or a test of them)."""
+        test = want if callable(want) else (lambda r: r == sorted(want))
+        t0 = time.time()
+        # A tuple: an empty list of rows is an answer too.
+        got = wait_for(lambda: (lambda r: (r,) if r is not None and test(r) else None)(self.rows()), limit, self.d.alive)
+        ms = int((time.time() - t0) * 1000)
+        c.check(got is not None, "%s (%d ms): %s" % (what, ms, got[0] if got else self.rows()))
+        return ms
+
+
+def idle(d, pid, label):
+    """CPU ticks and context switches of `pid` over IDLE_SECONDS of quiet."""
+    d.settle()
+    t, w = proc_cpu_ticks(pid), proc_wakeups(pid)
+    time.sleep(IDLE_SECONDS)  # the measuring window itself, not a wait for something
+    ticks, wakes = proc_cpu_ticks(pid) - t, proc_wakeups(pid) - w
+    metric("watcher_idle_%s_ticks" % label, ticks, "ticks")
+    metric("watcher_idle_%s_wakeups" % label, wakes, "switches")
+    return ticks, wakes
+
+
+def main():
+    own_session_bus()
+    need(FILES, "nova-files")
+    need(MCP, "nova-mcp")
+    if not shutil.which("git"):
+        skip("git is missing")
+    base = tempfile.mkdtemp(prefix="check-watcher-")
+    folder, repo = os.path.join(base, "watched"), os.path.join(base, "repo")
+    os.makedirs(folder)
+    for n in ("w-a.txt", "w-b.txt"):
+        touch(os.path.join(folder, n))
+    os.makedirs(repo)
+    git(repo, "init", "-q", "-b", "main")
+    touch(os.path.join(repo, "w-one.txt"), "1")
+    touch(os.path.join(repo, "w-two.txt"), "2")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "main")
+    git(repo, "checkout", "-qb", "other")
+    os.remove(os.path.join(repo, "w-two.txt"))
+    touch(os.path.join(repo, "w-one.txt"), "1 changed")
+    touch(os.path.join(repo, "w-three.txt"), "3")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "other")
+    git(repo, "checkout", "-q", "main")
+    try:
+        with Desk("watch", OUT) as d:
+            p = d.spawn([FILES, "--view", "list", "--folder", folder], log="nova-files.log")
+            w = d.wait_window(lambda w: w.get("app_id") == "nova-files", alive=lambda: d.alive() and p.poll() is None)
+            if not c.check(w is not None, "the Files window opens"):
+                c.finish(OUT)
+            mcp = Mcp(d, MCP)
+            s = Shown(d, mcp, w["id"])
+            s.expect(["w-a.txt", "w-b.txt"], "Files shows the folder", UI_WAIT)
+
+            print("made and deleted outside")
+            touch(os.path.join(folder, "w-c.txt"))
+            metric("watcher_create_ms", s.expect(["w-a.txt", "w-b.txt", "w-c.txt"], "a file made outside shows"), "ms")
+            os.remove(os.path.join(folder, "w-a.txt"))
+            metric("watcher_delete_ms", s.expect(["w-b.txt", "w-c.txt"], "a file deleted outside goes"), "ms")
+
+            print("atomic save")
+            tmp = os.path.join(folder, "w-b.txt.tmp")
+            touch(tmp, "new content, longer than before")
+            os.rename(tmp, os.path.join(folder, "w-b.txt"))
+            metric("watcher_atomic_ms", s.expect(["w-b.txt", "w-c.txt"], "a save by rename leaves one w-b.txt, no temporary"), "ms")
+            d.shot("1-atomic")
+
+            print("rm -rf and mkdir of the shown folder")
+            shutil.rmtree(folder)
+            os.makedirs(folder)
+            touch(os.path.join(folder, "w-new.txt"))
+            metric("watcher_recreated_ms", s.expect(["w-new.txt"], "Files follows the new folder, not the old rows"), "ms")
+            d.shot("2-recreated")
+
+            print("git checkout")
+            d.spawn([FILES, "--folder", repo])
+            got = d.wait_window(lambda x: x.get("app_id") == "nova-files" and x.get("title") == "repo")
+            c.check(got is not None, "a second launch shows the repo in the same window")
+            s.expect(["w-one.txt", "w-two.txt"], "the repo on main", UI_WAIT)
+            git(repo, "checkout", "-q", "other")
+            metric("watcher_git_checkout_ms", s.expect(["w-one.txt", "w-three.txt"], "after git checkout other the rows match the branch"), "ms")
+            git(repo, "checkout", "-q", "main")
+            s.expect(["w-one.txt", "w-two.txt"], "and again after checking out main")
+            d.shot("3-git")
+            mcp.close()
+
+            print("idle: nothing polls")
+            ticks, wakes = idle(d, p.pid, "shown")
+            c.check(ticks <= IDLE_TICKS_MAX, "Files idle %d s with the folder shown: %d ticks of CPU (≤ %d), %d context switches" % (IDLE_SECONDS, ticks, IDLE_TICKS_MAX, wakes))
+
+            print("the shown folder removed for good (an unmount needs root: not done)")
+            shutil.rmtree(repo)
+            mcp = Mcp(d, MCP)
+            s = Shown(d, mcp, w["id"])
+            s.expect(lambda r: not any(n in r for n in ("w-one.txt", "w-two.txt")), "the gone folder's rows go")
+            d.shot("4-gone")
+            mcp.close()
+            c.check(p.poll() is None, "Files is still alive")
+            gticks, gwakes = idle(d, p.pid, "gone")
+            c.check(gticks <= IDLE_TICKS_MAX, "idle with the folder gone: %d ticks of CPU (≤ %d)" % (gticks, IDLE_TICKS_MAX))
+            c.check(gwakes <= wakes + GONE_WAKEUPS_EXTRA, "nothing looks for the gone folder: %d context switches vs %d with it there" % (gwakes, wakes))
+    finally:
+        shutil.rmtree(base, True)
+    c.finish(OUT)
+
+
+if __name__ == "__main__":
+    main()

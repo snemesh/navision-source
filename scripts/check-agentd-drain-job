@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that a background job of an idle CLI holds a restart of nova-agentd
+(`crates/nova-agentd/src/hub/drain.rs`, `Slot::job_end_unanswered`) until
+the CLI has answered its end with a turn of its own — the case
+`check-agentd-drain` does not run (task 544, 2026-11-17): between turns
+Claude Code runs a command in the background, with no shell under it that
+/proc would show, and its end starts a turn the service does not start and
+no gate holds back.
+
+On a private nova-agentd with a fake `claude` (a script first on PATH, the
+service and fake of `check-agentd-limit`) whose first answer leaves a job
+running (`task_started`, then `result`), and which is told through a FIFO
+in its folder when to end the job (`task_notification`) and when to answer
+that end (its own turn: `init`, words, `result`):
+
+  a. the job running, the chat idle: `when-idle --now` refuses (exit 3),
+     and `when-idle CMD` waits without running CMD;
+  b. the job's end told, not answered yet: still held, CMD not run;
+  c. the CLI's own turn over: `when-idle` runs CMD.
+
+At every step `nova-ctl agent busy` says the number `when-idle --now`
+refuses with (#1824: it said 0 while the service held), and asking it
+holds nothing: a message to the chat right after starts its turn.
+
+Nothing touches the user's own service: its own nova-agentd (`--socket`,
+`--state`) in its own runtime folder, home and config, NOVA_AGENT_CAGE=0,
+no session bus. Seconds long.
+
+    cargo build --release -p nova-agentd -p nova-ctl
+    NOVA_AGENTD=DIR/nova-agentd NOVA_CTL=DIR/nova-ctl scripts/check-agentd-drain-job [OUT_DIR]
+
+Exit 0 passed, 1 failed.
+"""
+
+import importlib.machinery
+import importlib.util
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPTS)
+from headless_desk import CTL, Checks, need, wait_for  # noqa: E402
+
+
+def load_script(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(SCRIPTS, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+limit = load_script("check-agentd-limit")
+OUT = limit.OUT
+# Events of the hub come in milliseconds; seconds on a loaded machine.
+EVENT_WAIT = 20.0
+# How long `when-idle` is given to wrongly run its command while held: the
+# hub decides on the event itself, so a wrong «free» comes at once.
+HELD_LOOK = 3.0
+
+limit.FAKE = r"""#!/usr/bin/env python3
+# A stand-in for Claude Code in stream-json: its first answer leaves a
+# background job running; the `ctl` FIFO of its folder says `end` (the job
+# ends) and `answer` (its own turn on that end). Any other call says little.
+import json, os, sys, threading
+if "--input-format" not in sys.argv:
+    print('{"loggedIn":false,"authMethod":"none"}')
+    sys.exit(0)
+lock = threading.Lock()
+sid = "s-" + os.path.basename(os.getcwd())
+def out(*msgs):
+    with lock:
+        for msg in msgs:
+            sys.stdout.write(json.dumps(msg) + "\n")
+        sys.stdout.flush()
+def init():
+    return {"type": "system", "subtype": "init", "session_id": sid, "model": "m", "cwd": os.getcwd()}
+def words(text):
+    return {"type": "assistant", "session_id": sid, "message": {"content": [{"type": "text", "text": text}]}}
+def result(text):
+    return {"type": "result", "subtype": "success", "is_error": False, "result": text, "session_id": sid}
+def ctl():
+    with open(os.path.join(os.getcwd(), "ctl")) as f:
+        for line in f:
+            if line.strip() == "end":
+                out({"type": "system", "subtype": "task_notification", "task_id": "j1", "tool_use_id": "t1",
+                     "status": "completed", "output_file": "", "summary": "сборка", "session_id": sid})
+            elif line.strip() == "answer":
+                out(init(), words("сборка прошла"), result("сборка прошла"))
+threading.Thread(target=ctl, daemon=True).start()
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        continue
+    if msg.get("type") != "user":
+        continue
+    out(init(), words("ставлю сборку в фон"),
+        {"type": "system", "subtype": "task_started", "task_id": "j1", "tool_use_id": "t1", "description": "сборка",
+         "is_backgrounded": True, "task_type": "local_bash", "session_id": sid},
+        result("сборка идёт в фоне"))
+"""
+
+
+def main():
+    need(limit.AGENTD, "nova-agentd")
+    need(CTL, "nova-ctl")
+    c = Checks()
+    s = limit.Service()
+    waiter = None
+    try:
+        a = s.start()
+        ctl_env = dict(s.env)
+
+        def ctl(*args):
+            return subprocess.run([CTL, "agent", *args], env=ctl_env, capture_output=True, text=True)
+
+        def held():
+            """The service's own word, as apply-release asks it: `when-idle
+            --now` refuses (exit 3) while anything holds it, saying how many."""
+            r = ctl("when-idle", "--now", "true")
+            return r.returncode == 3, "exit %d %s" % (r.returncode, (r.stdout + r.stderr).strip())
+
+        def busy():
+            """`busy`'s number, the service's own count (#1824)."""
+            r = ctl("busy")
+            return r.stdout.strip() if r.returncode == 0 else "exit %d %s" % (r.returncode, r.stderr.strip())
+
+        def agree(step):
+            """`busy` says what `when-idle --now` refuses with."""
+            r = ctl("when-idle", "--now", "true")
+            refused = r.stdout.strip() if r.returncode == 3 else "0"
+            said = busy()
+            c.check(said == refused, "%s: busy says %s, when-idle --now %s" % (step, said, refused))
+
+        sid, folder = s.chat(a, "job")
+        c.check(sid is not None, "the service makes the chat")
+        fifo = os.path.join(folder, "ctl")
+        os.mkfifo(fifo)
+        a.ask({"op": "say", "id": sid, "text": "собери в фоне"})
+        idle = wait_for(lambda: limit.info(a, sid).get("state") == "idle", EVENT_WAIT, s.alive)
+        c.check(idle, "the turn ends, the chat is idle: %s" % limit.info(a, sid))
+        # Held open for the fake's reader: each write goes at once.
+        pipe = open(fifo, "w")
+
+        print("a. the job runs, the CLI idle, no shell under it")
+        ok, said = held()
+        c.check(ok, "when-idle --now refuses: %s" % said)
+        agree("a")
+        flag = os.path.join(s.home, "restarted")
+        waiter = subprocess.Popen([CTL, "agent", "when-idle", "touch", flag], env=ctl_env,
+                                  stdout=open(os.path.join(OUT, "when-idle.log"), "w"), stderr=subprocess.STDOUT)
+        time.sleep(HELD_LOOK)
+        c.check(not os.path.exists(flag) and waiter.poll() is None, "when-idle waits, its command not run")
+
+        print("b. the job's end told, not answered by the CLI yet")
+        pipe.write("end\n")
+        pipe.flush()
+        w = limit.Client(s.sock)
+        w.ask({"op": "attach", "id": sid, "after": 0})
+        ended = wait_for(lambda: (w.ask({"op": "list"}), any(
+            e.get("entry", {}).get("item", {}).get("event", {}).get("type") == "job"
+            and e["entry"]["item"]["event"].get("data", {}).get("state") not in (None, "running") for e in w.entries))[1], EVENT_WAIT, s.alive)
+        c.check(ended, "the job's end is in the journal")
+        time.sleep(HELD_LOOK)
+        ok, said = held()
+        c.check(ok, "still held, when-idle --now refuses: %s" % said)
+        agree("b")
+        c.check(not os.path.exists(flag) and waiter.poll() is None, "when-idle still waits")
+
+        print("c. the CLI's own turn on that end is over")
+        pipe.write("answer\n")
+        pipe.flush()
+        ran = wait_for(lambda: os.path.exists(flag), EVENT_WAIT, s.alive)
+        c.check(ran, "when-idle runs its command")
+        c.check(wait_for(lambda: waiter.poll() is not None, EVENT_WAIT) and waiter.returncode == 0,
+                "when-idle ends well: %s" % waiter.returncode)
+        c.check(busy() == "0", "c: busy says 0 once free: %s" % busy())
+
+        print("d. busy only looks: a message after it starts its turn")
+        # Were `busy` a drain, the service would hold this turn for a restart:
+        # the fake's answer leaves a new job, which only a turn that ran makes.
+        a.ask({"op": "say", "id": sid, "text": "ещё раз"})
+        c.check(wait_for(lambda: limit.info(a, sid).get("state") == "idle" and busy() == "1", EVENT_WAIT, s.alive),
+                "the turn ran, its new job holds: busy %s, %s" % (busy(), limit.info(a, sid).get("state")))
+        agree("d")
+        c.check(s.alive(), "the service lives")
+        pipe.close()
+    finally:
+        if waiter and waiter.poll() is None:
+            waiter.kill()
+        s.clean()
+    c.finish(OUT)
+
+
+if __name__ == "__main__":
+    main()

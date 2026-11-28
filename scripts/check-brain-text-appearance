@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check text appearance in an isolated native Помощник and renderer.
+
+Build: cargo build --release --workspace --bins
+       cargo build --release -p nova-brain-app --example fake_agentd
+       cargo build --release -p nova-app --example text_appearance_probe
+Run:   scripts/check-brain-text-appearance [--baseline | --probe-only] OUT_DIR
+
+Baseline records history/stream/idle on the unchanged window, before effects.
+The main run exercises off/fade/fog, GL blur and resetting it, and saves frames.
+No real agents, user service, desktop or settings are used.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+import runpy
+import sys
+import time
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPTS)
+from brain_desk import Brain, parse_tree  # noqa: E402
+from headless_desk import Checks, Desk, Mcp, RELEASE, own_session_bus, wait_for  # noqa: E402
+
+helpers = runpy.run_path(os.path.join(SCRIPTS, "check-agentd-promises"))
+Link, Watch = helpers["Link"], helpers["Watch"]
+Conn = runpy.run_path(os.path.join(SCRIPTS, "check-settings-socket"))["Conn"]
+checks = Checks()
+# A measurement window covers a 1 Hz accidental timer. It does not limit
+# the duration of an agent's work: the fake turn has already finished.
+IDLE_SECONDS = 2.0
+
+
+def idle_commits(brain):
+    before = len(brain.wire.commits)
+    time.sleep(IDLE_SECONDS)
+    return len(brain.wire.commits) - before
+
+
+def settled_client(brain, since=0):
+    # Attach also starts account/model discovery and can resize the window.
+    # Measure idle only after those initial replies settle. A recurring timer
+    # cannot pass this gate: it never provides a whole quiet window.
+    quiet = wait_for(lambda: brain.wire.commits and time.monotonic() - max(since, brain.wire.commits[-1]) >= IDLE_SECONDS,
+                     alive=lambda: brain.p.poll() is None)
+    checks.check(bool(quiet), "the client settles before measuring idle")
+
+
+def turn_finished_at(watch):
+    watch.until("the fake turn finishes", lambda e: e.get("type") == "turn_finished")
+    return time.monotonic()
+
+
+def scene(effect, theme, out):
+    folder = os.path.join(out, effect + "-" + theme)
+    settings = {"theme": theme, "dust": False, "motion": True,
+                "assistant_look": {"text_appearance": {"effect": effect, "duration_ms": 650}}}
+    with Desk("text%d" % os.getpid(), folder, settings=settings, by_frames=True, env={"NOVA_TEST_SETTINGS": ""}) as desk:
+        desk.env["HOME"] = desk.home
+        desk.env["NOVA_TEST_SETTINGS"] = os.path.join(desk.config, "nova", "settings.json")
+        brain = Brain(desk, piece_ms=90)
+        link = Link(brain.sock)
+        made = link.ask({"op": "create", "provider": "codex", "cwd": desk.home, "autonomy": "ask"})
+        sid = made.get("id")
+        checks.check(bool(sid), "a test chat is made in the stand-in")
+        if not sid:
+            return {}
+        brain.open(["--session", str(sid)], wire=True)
+        brain.place(30, 40, 1400, 850)
+        settled_client(brain)
+        watch = Watch(brain.sock, sid)
+        link.ask({"op": "say", "id": sid, "text": "Проверка появления текста"})
+        watch.until("the first streamed answer", lambda e: e.get("type") == "text")
+        arrived = time.monotonic()
+        # Timestamp the event while the PNG is being captured and decoded. On
+        # llvmpipe the capture itself can outlast the whole animation.
+        with ThreadPoolExecutor(max_workers=1) as reader:
+            finished = reader.submit(turn_finished_at, watch)
+            checks.check(wait_for(lambda: brain.wire.commits[-1] >= arrived, alive=lambda: brain.p.poll() is None) is not None,
+                         "the native client draws after the text arrives")
+            time.sleep(0.650 * 0.40)
+            desk.frame("stream")
+            start = finished.result()
+        # The native app advances its effect once per rendered frame. Wait for
+        # those frames even when the software renderer is busy with other jobs.
+        settled_client(brain, since=start)
+        tail_commits = brain.wire.commits_between(start, time.monotonic())
+        desk.settle()
+        desk.frame("finished")
+        count = idle_commits(brain)
+        checks.check(count == 0, "%s/%s: no app commits after the text settles (%s)" % (effect, theme, count))
+        answer = watch.text()
+        checks.check(bool(answer.strip()), "%s/%s: the stream delivered real text" % (effect, theme))
+        # Reload the completed chat: old answers appear at once, with no replay.
+        brain.p.terminate()
+        brain.p.wait()
+        brain.open(["--session", str(sid)], wire=True)
+        brain.place(30, 40, 1400, 850)
+        settled_client(brain)
+        desk.frame("history")
+        history = idle_commits(brain)
+        checks.check(history == 0, "%s/%s: completed history stays at rest (%s)" % (effect, theme, history))
+        brain.close()
+        link.f.close()
+        link.s.close()
+        watch.link.f.close()
+        watch.link.s.close()
+        return {"tail_commits": tail_commits, "idle_commits": count, "history_commits": history, "answer": answer}
+
+
+def probe(theme, out):
+    executable = os.path.join(RELEASE, "examples", "text_appearance_probe")
+    folder = os.path.join(out, "probe-" + theme)
+    with Desk("fog%d" % os.getpid(), folder, settings={"theme": theme, "motion": False, "dust": False}, env={"NOVA_TEST_SETTINGS": ""}) as desk:
+        desk.env["HOME"] = desk.home
+        desk.env["NOVA_TEST_SETTINGS"] = os.path.join(desk.config, "nova", "settings.json")
+        process = desk.spawn([executable, "--blur", "9"], log="probe.log")
+        # Drawn, not only listed: a window is listed before its first buffer,
+        # which a loaded runner commits seconds later. A "blurred" frame taken
+        # then has no probe in it, and every pixel of the rows differs (#2136).
+        win = desk.drawn(lambda w: w.get("app_id") == "text-appearance-probe", "the blur probe draws", waiting_on=[process])
+        checks.check(bool(win), "blur probe opens")
+        if not win:
+            return
+        desk.settle()
+        blurred = desk.frame("blurred")
+        frame = win.get("surface", {})
+        desk.click(frame.get("x", 0) + 20, frame.get("y", 0) + 300)
+        clear = desk.frame("clear")
+        # Toggling blur changes no text, metrics or positions. Its pixels
+        # must nevertheless change: catches missing uniforms or damage.
+        if blurred is not None and clear is not None:
+            blurred.rows()
+            clear.rows()
+            x0, y0 = int(frame.get("x", 0)), int(frame.get("y", 0))
+            changed = sum(blurred.rgba(x, y) != clear.rgba(x, y)
+                          for y in range(y0 + 120, y0 + 235) for x in range(x0 + 45, x0 + 900))
+            checks.check(changed > 0, "%s: changing only blur changes text pixels (%d)" % (theme, changed))
+            stable = all(blurred.rgba(x, y) == clear.rgba(x, y)
+                         for a, z in [(40, 90), (255, 310)]
+                         for y in range(y0 + a, y0 + z) for x in range(x0 + 45, x0 + 900))
+            checks.check(stable, "%s: neighbouring sharp rows stay pixel-identical" % theme)
+
+
+def settings_controls(theme, out):
+    with Desk("text-settings", os.path.join(out, "settings-" + theme),
+              settings={"theme": theme, "motion": False}, env={"NOVA_TEST_SETTINGS": ""}) as desk:
+        desk.env["HOME"] = desk.home
+        desk.env["NOVA_TEST_SETTINGS"] = os.path.join(desk.config, "nova", "settings.json")
+        actor = Conn(os.path.join(desk.runtime, "nova", "comp-%s.sock" % desk.socket))
+        watcher = Conn(os.path.join(desk.runtime, "nova", "comp-%s.sock" % desk.socket))
+        reply = watcher.ask({"op": "settings_model", "section": "assistant_look", "watch": True})
+        model = (reply or {}).get("model", {}).get("model", {})
+        checks.check(model.get("text_appearance") == {"effect": "fog", "duration_ms": 650}, "default is Fog / 650 ms")
+        path = os.path.join(desk.config, "nova", "settings.json")
+
+        def saved():
+            with open(path) as stream:
+                return json.load(stream).get("assistant_look", {}).get("text_appearance", {"effect": "fog", "duration_ms": 650})
+
+        for action, expected in [
+            ({"TextEffect": 0}, {"effect": "off", "duration_ms": 650}),
+            ({"TextDuration": 777}, {"effect": "off", "duration_ms": 777}),
+            ({"TextEffect": 1}, {"effect": "fade", "duration_ms": 777}),
+            ({"TextEffect": 2}, {"effect": "fog", "duration_ms": 777}),
+            ({"TextDuration": 99999}, {"effect": "fog", "duration_ms": 1500}),
+        ]:
+            reply = actor.ask({"op": "settings_action", "action": {"AssistantLook": action}})
+            checks.check((reply or {}).get("kind") == "ok", "appearance action accepted: %s" % action)
+            # Font discovery can also push this page's model. Wait for this
+            # action's value instead of confusing that independent update
+            # with the effect control's acknowledgement.
+            pushed = None
+
+            def changed():
+                nonlocal pushed
+                event = watcher.read()
+                pushed = (event or {}).get("event", {}).get("model", {}).get("model", {}).get("text_appearance")
+                return pushed == expected
+
+            checks.check(wait_for(changed) is not None, "settings watcher receives %s: %s" % (expected, pushed))
+            checks.check(wait_for(lambda: saved() == expected) is not None, "settings file retains %s" % expected)
+        watcher.close()
+        app = desk.spawn([os.path.join(RELEASE, "nova-settings"), "--assistant", "assistant_look"], log="settings.log")
+        win = desk.drawn(lambda w: w.get("app_id") == "nova-assistant-settings", "appearance settings draw", waiting_on=[app])
+        checks.check(bool(win), "%s: System Brain appearance settings open" % theme)
+        if win:
+            surface = win.get("surface") or win["frame"]
+            desk.gesture({"kind": "scroll", "at": {"x": surface["x"] + surface["w"] * 0.75,
+                          "y": surface["y"] + surface["h"] * 0.60}, "dy": 4})
+            desk.settle()
+        mcp = Mcp(desk, os.path.join(RELEASE, "nova-mcp"))
+
+        def press_setting(name):
+            def find():
+                tree = mcp.call("ui_tree", window_id=win["id"])
+                with open(os.path.join(desk.out, "settings-tree.txt"), "w") as stream:
+                    stream.write(tree)
+                node = next((n for n in parse_tree(tree) if n.name == name), None)
+                # A clipped sliver at the bottom overlaps the compositor's
+                # resize edge. Scroll until the radio is usable, as a person
+                # would, instead of clicking that window border.
+                if node is not None and node.h < 20:
+                    node = None
+                if node is None:
+                    desk.gesture({"kind": "scroll", "at": {"x": surface["x"] + surface["w"] * 0.75,
+                                  "y": surface["y"] + surface["h"] * 0.60}, "dy": 3})
+                    desk.settle()
+                return node
+            node = wait_for(find)
+            if node:
+                desk.click(*node.centre)
+            return bool(node)
+
+        checks.check(press_setting("Появление текста: Без эффекта"), "click the native Off control")
+        checks.check(wait_for(lambda: saved().get("effect") == "off") is not None, "native click saves Off")
+        checks.check(press_setting("Длительность: 650 мс"), "click the native duration control")
+        checks.check(wait_for(lambda: saved().get("duration_ms") == 650) is not None, "native click saves 650 ms")
+        desk.settle()
+        desk.frame("appearance-settings")
+        mcp.close()
+        actor.close()
+
+
+def main():
+    args = sys.argv[1:]
+    baseline = "--baseline" in args
+    probe_only = "--probe-only" in args
+    args = [a for a in args if a not in ("--baseline", "--probe-only")]
+    if len(args) != 1:
+        raise SystemExit("usage: check-brain-text-appearance [--baseline | --probe-only] OUT_DIR")
+    out = os.path.abspath(args[0])
+    os.makedirs(out, exist_ok=True)
+    if probe_only:
+        for theme in ["light", "dark"]:
+            probe(theme, out)
+        checks.finish(out)
+    results = {}
+    for theme in ["light", "dark"]:
+        if not baseline:
+            settings_controls(theme, out)
+        answers = []
+        for effect in (["off"] if baseline else ["off", "fade", "fog"]):
+            data = scene(effect, theme, out)
+            results[effect + "-" + theme] = data
+            answers.append(data.get("answer"))
+        checks.check(all(a == answers[0] for a in answers), "%s: every effect preserves the answer" % theme)
+        if not baseline:
+            off = results["off-" + theme]["tail_commits"]
+            for effect in ["fade", "fog"]:
+                tail = results[effect + "-" + theme]["tail_commits"]
+                checks.check(tail > off + 2, "%s/%s: appearance continues after the stream (%d commits; Off %d)" %
+                             (effect, theme, tail, off))
+            probe(theme, out)
+    with open(os.path.join(out, "results.json"), "w") as f:
+        json.dump(results, f, ensure_ascii=False, indent=2)
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    own_session_bus()
+    main()

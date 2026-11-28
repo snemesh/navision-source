@@ -1,0 +1,27 @@
+[package]
+name = "nova-keyring"
+description = "NovaOS and gnome-keyring: the system prompter's protocol and secret exchange, and a Secret Service client that tells a locked keyring from a missing key"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# The secret exchange of gcr ([sx-aes-1]): DH over the IKE 1536-bit group,
+# HKDF-SHA256, AES-128-CBC. RustCrypto's crates, as oo7 uses them.
+aes = "0.8"
+base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc"] }
+getrandom = { version = "0.2", features = ["std"] }
+hkdf = "0.12"
+num-bigint = "0.4"
+# A panic on any thread ends the program (`main`).
+nova-panic.workspace = true
+nova-paths.workspace = true
+serde.workspace = true
+sha2 = "0.10"
+tracing.workspace = true
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+zeroize = "1"
+
+[lints]
+workspace = true

@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""A UDP relay that delays every datagram by RTT/2 each way, for measuring
+Remote Navision over a slow path with no rights to `tc netem`:
+
+    client -> 127.0.0.1:LPORT -> (RTT/2) -> HOST:RPORT
+    client <- 127.0.0.1:LPORT <- (RTT/2) <- HOST:RPORT
+
+    scripts/udp-delay LPORT HOST RPORT RTT_MS
+
+The client is whoever sent to LPORT last (QUIC keeps one address). Runs
+until SIGTERM or SIGINT; then prints `udp-delay: up N down M dropped D`
+(dropped: a socket's buffer was full) to stderr.
+"""
+
+import heapq
+import select
+import signal
+import socket
+import sys
+import time
+
+BUFFER = 8 << 20
+# Datagrams read from one socket before the queue is looked at again.
+BURST = 256
+
+
+def main():
+    if len(sys.argv) != 5:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    lport, host, rport, rtt = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), float(sys.argv[4])
+    delay = rtt / 2000.0
+    down = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    down.bind(("127.0.0.1", lport))
+    up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    up.connect((host, rport))
+    for s in (down, up):
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, BUFFER)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, BUFFER)
+        s.setblocking(False)
+    stop = []
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.append(True))
+    peer = None
+    queue = []
+    seq = 0
+    counts = {"up": 0, "down": 0, "dropped": 0}
+
+    def send(dst, data):
+        try:
+            if dst is None:
+                up.send(data)
+            else:
+                down.sendto(data, dst)
+        except (BlockingIOError, ConnectionRefusedError) as err:
+            counts["dropped"] += 1
+            if counts["dropped"] == 1:
+                print("udp-delay: a datagram dropped (%s); counting the rest" % err, file=sys.stderr)
+
+    while not stop:
+        now = time.monotonic()
+        while queue and queue[0][0] <= now:
+            _, _, dst, data = heapq.heappop(queue)
+            send(dst, data)
+        timeout = max(0.0, queue[0][0] - now) if queue else 0.5
+        try:
+            ready, _, _ = select.select([down, up], [], [], timeout)
+        except InterruptedError:
+            continue
+        now = time.monotonic()
+        for s in ready:
+            for _ in range(BURST):
+                try:
+                    if s is down:
+                        data, peer = down.recvfrom(65535)
+                        dst = None
+                        counts["up"] += 1
+                    else:
+                        data = up.recv(65535)
+                        dst = peer
+                        counts["down"] += 1
+                except BlockingIOError:
+                    break
+                except ConnectionRefusedError as err:
+                    print("udp-delay: %s:%d refused (%s)" % (host, rport, err), file=sys.stderr)
+                    break
+                if dst is None and s is up:
+                    # From the server before any client: nobody to give it to.
+                    counts["dropped"] += 1
+                    continue
+                seq += 1
+                heapq.heappush(queue, (now + delay, seq, dst, data))
+    print("udp-delay: up %(up)d down %(down)d dropped %(dropped)d" % counts, file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

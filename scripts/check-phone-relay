@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""C1 matrix of the confined phone relay on the real nova-phoned binary (docs/phone/b2-relay.md).
+
+Rootless bwrap cage, synthetic fixtures only; no GPU, network beyond 127.0.0.1,
+user services or state. Skips when bwrap is not installed.
+"""
+import os
+from pathlib import Path
+import sys
+
+script = Path(__file__).resolve().parent / "phone_relay_fixture" / "check.py"
+os.execv(sys.executable, [sys.executable, "-B", str(script), *sys.argv[1:]])

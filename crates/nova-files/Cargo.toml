@@ -1,0 +1,26 @@
+[package]
+name = "nova-files"
+description = "NovaOS file manager model: folders, selection, history, file operations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nova-paths.workspace = true
+nova-words.workspace = true
+nova-edit.workspace = true
+nova-watch.workspace = true
+nova-image.workspace = true
+nova-office.workspace = true
+nova-pdf.workspace = true
+nova-launch.workspace = true
+libc = "0.2"
+flate2 = "1"
+tracing.workspace = true
+md-5 = "0.10"
+nova-child = { path = "../nova-child" }
+
+[dev-dependencies]
+
+[lints]
+workspace = true

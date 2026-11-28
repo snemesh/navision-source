@@ -1,0 +1,40 @@
+# The done rule (CLAUDE.md, «Как проверять изменение»): a pull request that
+# changes what the user sees or touches brings a test or says in its
+# description how it was seen working (scripts/check-done). Runs again when
+# the description is edited; takes seconds.
+name: Done
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: done-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  done:
+    name: seen working
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","novaos-ci"]') }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The merge commit and the base it was made on.
+          fetch-depth: 2
+          clean: ${{ runner.environment == 'github-hosted' }}
+      - name: On our own machine the last job's leftovers go, its build stays
+        if: runner.environment != 'github-hosted'
+        run: scripts/ci-own-machine
+      - name: A visible change brings a test or says how it was seen working
+        env:
+          # Through the environment, not the script's text: a description
+          # is the author's text.
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          scripts/check-done --test
+          printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.md"
+          scripts/check-done HEAD^1 "$RUNNER_TEMP/body.md"

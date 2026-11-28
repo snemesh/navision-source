@@ -1,0 +1,13 @@
+[package]
+name = "nova-pdf"
+description = "PDF pages to pixels for NovaOS: a document behind the Document trait (adapter: hayro, pure Rust), any part of a page at any size, encrypted files opened with or without a password"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hayro = "=0.8.0"
+tracing.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,216 @@
+{
+ "checks": {
+  "check-scroll": {
+   "status": "pass",
+   "secs": 5.7,
+   "why": "",
+   "first_failure": null,
+   "load": 5.94091796875,
+   "metrics": {
+    "scroll_notch_px": "15",
+    "scroll_notch_commits": "10",
+    "scroll_notch_between_frames": "4",
+    "scroll_notch_ms": "143"
+   }
+  },
+  "check-desk-slide": {
+   "status": "pass",
+   "secs": 5.7,
+   "why": "",
+   "first_failure": null,
+   "load": 5.544921875,
+   "metrics": {
+    "desk_slide_frames_caught_away": "2",
+    "desk_slide_frames_caught_back": "9"
+   }
+  },
+  "check-frame-latency": {
+   "status": "pass",
+   "secs": 22.3,
+   "why": "",
+   "first_failure": null,
+   "load": 4.1240234375,
+   "metrics": {
+    "probe_idle_fps": "60.0",
+    "probe_idle_missed_percent": "0.0",
+    "probe_idle_held_percent": "0.0",
+    "probe_idle_latency_p50_periods": "0.99",
+    "probe_idle_latency_p95_periods": "1.0",
+    "probe_window_opens_fps": "60.0",
+    "probe_window_opens_missed_percent": "0.0",
+    "probe_window_opens_held_percent": "0.0",
+    "probe_window_opens_latency_p50_periods": "0.99",
+    "probe_window_opens_latency_p95_periods": "1.0",
+    "probe_window_moves_fps": "60.0",
+    "probe_window_moves_missed_percent": "0.0",
+    "probe_window_moves_held_percent": "0.0",
+    "probe_window_moves_latency_p50_periods": "0.99",
+    "probe_window_moves_latency_p95_periods": "1.02",
+    "probe_theme_reveal_fps": "60.0",
+    "probe_theme_reveal_missed_percent": "0.0",
+    "probe_theme_reveal_held_percent": "0.0",
+    "probe_theme_reveal_latency_p50_periods": "0.99",
+    "probe_theme_reveal_latency_p95_periods": "1.0"
+   }
+  },
+  "check-motion": {
+   "status": "flaky",
+   "secs": 41.8,
+   "why": "all passed",
+   "first_failure": "FAIL  after desk-back the desktop rests: 11 wakeups in 2 s (at most 6)",
+   "load": 2.38525390625,
+   "metrics": {
+    "motion_after_start_wakeups": "0",
+    "motion_after_window_open_wakeups": "1",
+    "motion_after_window_move_wakeups": "0",
+    "motion_after_focus_wakeups": "1",
+    "motion_after_desk_away_wakeups": "0",
+    "motion_after_desk_back_wakeups": "2",
+    "motion_after_theme_wakeups": "0",
+    "motion_after_window_close_wakeups": "1"
+   }
+  },
+  "check-idle": {
+   "status": "pass",
+   "secs": 21.4,
+   "why": "",
+   "first_failure": null,
+   "load": 1.84326171875,
+   "metrics": {}
+  },
+  "check-window-motion": {
+   "status": "pass",
+   "secs": 10.2,
+   "why": "",
+   "first_failure": null,
+   "load": 1.6328125,
+   "metrics": {}
+  },
+  "check-segments": {
+   "status": "pass",
+   "secs": 19.5,
+   "why": "",
+   "first_failure": null,
+   "load": 1.9541015625,
+   "metrics": {}
+  },
+  "check-theme-reveal": {
+   "status": "pass",
+   "secs": 13.6,
+   "why": "",
+   "first_failure": null,
+   "load": 1.85,
+   "metrics": {}
+  },
+  "check-outputs": {
+   "status": "pass",
+   "secs": 40.5,
+   "why": "",
+   "first_failure": null,
+   "load": 1.64013671875,
+   "metrics": {}
+  },
+  "check-pointer": {
+   "status": "pass",
+   "secs": 11.0,
+   "why": "",
+   "first_failure": null,
+   "load": 1.7626953125,
+   "metrics": {}
+  },
+  "check-resize": {
+   "status": "pass",
+   "secs": 15.0,
+   "why": "",
+   "first_failure": null,
+   "load": 1.37158203125,
+   "metrics": {}
+  },
+  "check-agent-input": {
+   "status": "pass",
+   "secs": 7.6,
+   "why": "",
+   "first_failure": null,
+   "load": 1.341796875,
+   "metrics": {}
+  },
+  "check-files-large": {
+   "status": "pass",
+   "secs": 11.5,
+   "why": "",
+   "first_failure": null,
+   "load": 1.59228515625,
+   "metrics": {
+    "files_first_frame_100k_ms": "324",
+    "files_loaded_100k_ms": "521",
+    "files_rss_loaded_100k_kb": "152948",
+    "files_sort_date_100k_ms": "17",
+    "files_sort_name_100k_ms": "20",
+    "files_filter_100k_ms": "12",
+    "files_scroll_end_100k_flicks": "5",
+    "files_scroll_end_100k_ms": "550",
+    "files_settle_100k_ms": "400",
+    "files_rss_end_100k_kb": "159172"
+   }
+  },
+  "check-tiling-layouts": {
+   "status": "pass",
+   "secs": 67.5,
+   "why": "",
+   "first_failure": null,
+   "load": 1.06689453125,
+   "metrics": {}
+  }
+ },
+ "bench_status": {
+  "2560x1440@1": "pass",
+  "2560x1440@1.5": "pass",
+  "1920x1080@2": "pass"
+ },
+ "meta": {
+  "bench,checks": {
+   "date": "2026-10-27 00:05",
+   "load": [
+    15.4775390625,
+    15.02685546875,
+    9.9560546875
+   ]
+  },
+  "checks": {
+   "date": "2026-10-27 00:22",
+   "load": [
+    8.44140625,
+    15.7822265625,
+    15.6142578125
+   ]
+  },
+  "all": {
+   "date": "2026-10-29 23:53",
+   "load": [
+    0.77001953125,
+    0.7421875,
+    1.81591796875
+   ]
+  }
+ },
+ "build": {
+  "status": "pass",
+  "secs": 183.2
+ },
+ "test": {
+  "status": "pass",
+  "secs": 44.5,
+  "passed": 1688,
+  "failed": 0,
+  "ignored": 12,
+  "crates": [
+   "nova-anim",
+   "nova-app",
+   "nova-comp",
+   "nova-shell-ui",
+   "nova-core",
+   "nova-files-app",
+   "nova-files"
+  ]
+ }
+}

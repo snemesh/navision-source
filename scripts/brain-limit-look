@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""The limit chip's menu in the Помощник on a headless NovaOS with
+`fake_agentd`: every window of the subscription's limits, «Обновить»
+reading them anew, and a read that fails said in words.
+
+fake_agentd's demo account starts with one window heard from a chat (the
+week, 37%); opening the menu asks the service for every window
+(`Request::RefreshLimits`), which fake_agentd answers after a short wait
+with two (after 2 s), as Claude answers since November 2026: the week and
+Fable's week (no five hours). The check: the menu opens on the chip's press,
+says «Обновляю…» while the read goes, then shows the two windows, the week
+first, no «5 часов», and «Обновлено только что»; «Обновить» reads
+again. With `NOVA_FAKE_LIMITS=fail` the read fails and the menu says
+«Не удалось обновить: …».
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/brain-limit-look [--themes light,dark] OUT_DIR
+
+Exits 1 when a step does not show what it should. Needs a GPU render node
+(or NOVA_SOFTWARE_RENDER=1), dbus-run-session and gdbus.
+"""
+
+import os
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import Desk, own_session_bus, wait_for  # noqa: E402
+
+DESK = (1500, 1000)
+WINDOW = (30, 40, 1440, 920)
+
+
+def node(nodes, pred):
+    return next((n for n in nodes if pred(n)), None)
+
+
+def said(b, text):
+    """Whether the window's tree has `text` anywhere (a name or a value)."""
+    return node(b.nodes(), lambda n: text in n.name or text in n.value) is not None
+
+
+def scene(theme, out, fail):
+    from brain_desk import Brain
+    home = tempfile.mkdtemp(prefix="brain-limit-")
+    env = {"HOME": home, "NOVA_LANG": "ru"}
+    if fail:
+        env["NOVA_FAKE_LIMITS"] = "fail"
+    tag = "%s%s" % (theme, "-fail" if fail else "")
+    ok = True
+    with Desk("bl%d%s%s" % (os.getpid(), theme[0], "f" if fail else ""), out, size=DESK, settings={"theme": theme, "dust": False}, env=env) as d:
+        b = Brain(d)
+        if not b.open(["--new"]):
+            raise SystemExit("the window did not open")
+        b.place(*WINDOW)
+        win = b.window()["id"]
+
+        def shot(name):
+            d.settle()
+            return d.shot("%s-%s" % (name, tag), "--window", win, "--frame")
+
+        # The limits come with the window's first list of the chats.
+        wait_for(lambda: node(b.nodes(), lambda n: n.name == "Лимит подписки") is not None, 10)
+        chip = node(b.nodes(), lambda n: n.name == "Лимит подписки")
+        if chip is None:
+            shot("l0-no-chip")
+            print("  %s: no limit chip: %s" % (tag, [(x.name, x.role, x.value) for x in b.nodes()][-25:]))
+            return False
+        # The window read them once by itself when the list came (they were
+        # only heard from a chat): that read ends first.
+        time.sleep(2.5)
+        d.click(*chip.centre)
+        # fake_agentd answers after 2 s: the menu waits meanwhile.
+        if not wait_for(lambda: said(b, "Обновляю…"), 3):
+            print("  %s: no «Обновляю…» while the read goes" % tag)
+            ok = False
+        d.shot("l1-reading-%s" % tag, "--window", win, "--frame")
+        if fail:
+            if not wait_for(lambda: said(b, "Не удалось обновить: Claude не сообщил лимиты"), 5):
+                print("  %s: the failed read is not said" % tag)
+                ok = False
+            shot("l2-failed")
+            return ok
+        if not wait_for(lambda: said(b, "Обновлено только что"), 5):
+            print("  %s: no «Обновлено только что» after the read" % tag)
+            ok = False
+        for window in ("Неделя", "Неделя · Fable", "Обнулится"):
+            if not said(b, window):
+                print("  %s: no «%s» in the menu" % (tag, window))
+                ok = False
+        if said(b, "5 часов"):
+            print("  %s: the menu waits for five hours Claude has no more" % tag)
+            ok = False
+        shot("l2-read")
+        again = node(b.nodes(), lambda n: n.name == "Обновить")
+        if again is None:
+            print("  %s: no «Обновить»" % tag)
+            return False
+        d.click(*again.centre)
+        if not wait_for(lambda: said(b, "Обновляю…"), 3):
+            print("  %s: «Обновить» did not read again" % tag)
+            ok = False
+        if not wait_for(lambda: said(b, "Обновлено только что"), 5):
+            print("  %s: the second read did not come" % tag)
+            ok = False
+        shot("l3-again")
+        # Esc closes the menu and leaves the chip.
+        d.keys("Escape")
+        if not wait_for(lambda: not said(b, "Обновлено только что"), 3) or node(b.nodes(), lambda n: n.name == "Лимит подписки") is None:
+            print("  %s: Esc did not close the menu, or took the chip" % tag)
+            ok = False
+        shot("l4-closed")
+    return ok
+
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = args[0] if args else tempfile.mkdtemp(prefix="brain-limit-look-")
+    own_session_bus()
+    ok = all([scene(t, out, False) for t in themes] + [scene(themes[0], out, True)])
+    print(out)
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,17 @@
+[package]
+name = "nova-agent-shell"
+description = "The shell's side of the System Brain service in NovaOS, free of Wayland: whether it answers, its restart, which news becomes a banner, a restart of NovaOS waiting for agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# No Wayland, Smithay or event loop here: the compositor puts these on
+# `NovaState` (nova-comp/src/agent/service/, pending_restart/).
+[dependencies]
+nova-agent = { path = "../nova-agent" }
+nova-panic.workspace = true
+nova-shell-ui.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

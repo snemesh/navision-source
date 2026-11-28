@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Frames of the Помощник's cloud sessions (Claude Code on the web), on a
+headless NovaOS with `fake_agentd`: the sidebar's «Облако» with three
+sessions started here (one still starting), a session's page — its card,
+«Открыть на claude.ai», «Забрать сюда», what was said from here — a new
+chat's folder menu with «Облако claude.ai», the composer's cloud chip
+once it is chosen, and the page of the session still starting. Each in
+the light and the dark theme. The sessions are the script's: it writes
+the list the Помощник keeps (`~/.local/state/nova/brain-cloud.json`).
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/brain-cloud-look [--themes light,dark] OUT_DIR
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1), dbus-run-session
+and gdbus.
+"""
+
+import json
+import os
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import Desk, own_session_bus, wait_for  # noqa: E402
+
+DESK = (1700, 1000)
+WINDOW = (30, 40, 1640, 940)
+FIRST = "Почини вход через GitHub на сайте"
+STARTING = "Разбери, почему падает CI на macOS"
+
+
+def sessions(home):
+    now = int(time.time() * 1000)
+    minute = 60_000
+    projects = os.path.join(home, "projects")
+
+    def said(text, ago, sent="sent"):
+        return {"text": text, "at": now - ago * minute, "sent": sent}
+    return [
+        {"key": now - minute, "title": STARTING, "folder": os.path.join(projects, "NovaOS"), "started": now - minute,
+         "said": [said(STARTING + ": тесты check-ci зелёные на Linux, красные на Mac", 1, "sending")]},
+        {"key": now - 25 * minute, "session": "session_demo0002", "title": FIRST, "folder": os.path.join(projects, "site"),
+         "started": now - 25 * minute, "said": [
+             said(FIRST + ". После входа страница остаётся пустой, в консоли 401 от /api/session.", 25),
+             said("И добавь тест на выход: после него cookie должна пропадать.", 12),
+             said("Не трогай README, его правит Николай.", 3, {"failed": "session is archived"})]},
+        {"key": now - 190 * minute, "session": "session_demo0005", "title": "Обнови зависимости и прогони тесты",
+         "folder": os.path.join(projects, "NovaOS"), "started": now - 190 * minute,
+         "said": [said("Обнови зависимости и прогони тесты", 190)]},
+    ]
+
+
+def node(nodes, pred):
+    return next((n for n in nodes if pred(n)), None)
+
+
+def scene(theme, out):
+    from brain_desk import Brain
+    home = tempfile.mkdtemp(prefix="brain-cloud-")
+    for p in ("NovaOS", "site"):
+        os.makedirs(os.path.join(home, "projects", p))
+    state = os.path.join(home, ".local", "state", "nova")
+    os.makedirs(state)
+    with open(os.path.join(state, "brain-cloud.json"), "w") as f:
+        json.dump(sessions(home), f, ensure_ascii=False)
+    # The desk's own state folder would be another: this one has the list.
+    env = {"HOME": home, "NOVA_LANG": "ru", "XDG_STATE_HOME": os.path.join(home, ".local", "state")}
+    with Desk("bc%d%s" % (os.getpid(), theme[0]), out, size=DESK, settings={"theme": theme, "dust": False}, env=env) as d:
+        b = Brain(d)
+        if not b.open(["--cwd", os.path.join(home, "projects", "NovaOS")]):
+            raise SystemExit("the window did not open")
+        b.place(*WINDOW)
+        win = b.window()["id"]
+
+        def shot(name):
+            d.settle()
+            d.shot("%s-%s" % (name, theme), "--window", win, "--frame")
+
+        def press(pred, what):
+            n = node(b.nodes(), pred)
+            if n is None:
+                print("  no %s: %s" % (what, [(x.name, x.role) for x in b.nodes()][-60:]))
+                return False
+            d.click(*n.centre)
+            return True
+
+        # 1. A session's page, opened from «Облако» in the sidebar.
+        if not press(lambda n: n.name == FIRST and "list item" in n.role, "the cloud row"):
+            return
+        wait_for(lambda: any(n.name == "Открыть на claude.ai" for n in b.nodes()), 10)
+        d.ctl("pointer", 1400, 900)
+        shot("c1-page")
+        print("  %s: %s" % (theme, [(n.name, n.description) for n in b.nodes() if "list item" in n.role and n.name in (FIRST, STARTING)]))
+        # 2. A new chat's folder menu: «Облако claude.ai» beside this computer.
+        press(lambda n: n.name.startswith("Новая сессия") and "button" in n.role, "«Новая сессия»")
+        time.sleep(0.5)
+        if not press(lambda n: "button" in n.role and n.name.startswith(("Папка чата", "~/projects")), "the folder chip"):
+            return
+        wait_for(lambda: any(n.name == "Облако claude.ai" for n in b.nodes()), 10)
+        shot("c2-menu")
+        # 3. Chosen: the composer's one chip says the cloud.
+        press(lambda n: n.name == "Облако claude.ai", "«Облако claude.ai»")
+        d.ctl("pointer", 1400, 900)
+        time.sleep(0.5)
+        shot("c3-chip")
+        # 4. The session still starting.
+        press(lambda n: n.name == STARTING and "list item" in n.role, "the starting row")
+        wait_for(lambda: any(n.name == "Забрать сюда" for n in b.nodes()), 10)
+        d.ctl("pointer", 1400, 900)
+        shot("c4-starting")
+
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = args[0] if args else tempfile.mkdtemp(prefix="brain-cloud-look-")
+    own_session_bus()
+    for t in themes:
+        scene(t, out)
+    print(out)
+
+
+if __name__ == "__main__":
+    main()

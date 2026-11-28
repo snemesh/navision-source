@@ -1,0 +1,43 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Other desktops for scripts/bench-compare, without root and without
+# installing them (docs/BENCHMARK.md): Ubuntu's packages of each and of
+# the dependencies this machine lacks are downloaded and unpacked into
+# PREFIX. Nothing outside PREFIX changes; remove the folder to undo.
+#
+#     scripts/bench-desktops PREFIX [PACKAGE…]
+#     BENCH_PREFIX=PREFIX scripts/bench-compare OUT.json
+#
+# Default packages: weston sway mutter gnome-shell kwin-wayland plasma-workspace
+# plasma-desktop (the latter holds the org.kde.plasma.desktop shell).
+set -eu
+
+[ $# -ge 1 ] || { sed -n '4,12p' "$0"; exit 2; }
+prefix=$(realpath -m "$1")
+shift
+[ $# -gt 0 ] || set -- weston sway mutter gnome-shell kwin-wayland plasma-workspace plasma-desktop
+mkdir -p "$prefix/debs"
+cd "$prefix/debs"
+
+# Every package the wanted ones pull in (no recommends), minus what is
+# installed already; virtual names (<…>) are left to apt.
+need=$(apt-cache depends --recurse --no-recommends --no-suggests --no-conflicts --no-breaks --no-replaces --no-enhances "$@" \
+    | grep -E '^[a-z0-9]' | sort -u)
+missing=""
+for p in $need; do
+    "$(dirname "$0")/deb-installed" "$p" || missing="$missing $p"
+done
+echo "bench-desktops: $(echo $missing | wc -w) packages to unpack into $prefix"
+# shellcheck disable=SC2086 # one word per package
+apt-get download $missing >/dev/null
+for deb in ./*.deb; do
+    dpkg-deb -x "$deb" "$prefix"
+done
+schemas="$prefix/usr/share/glib-2.0/schemas"
+if [ -d "$schemas" ]; then
+    # The machine's own schemas too: an unpacked shell reads both.
+    cp -n /usr/share/glib-2.0/schemas/*.xml "$schemas/" 2>/dev/null || true
+    glib-compile-schemas "$schemas"
+fi
+echo "bench-desktops: done; BENCH_PREFIX=$prefix scripts/bench-compare OUT.json"

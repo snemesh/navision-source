@@ -1,0 +1,10 @@
+{
+ "gb": 2.0,
+ "cp_s": 15.37,
+ "cp_mb_s": 139.7,
+ "files_s": 12.39,
+ "files_mb_s": 173.4,
+ "ratio_vs_cp": 0.81,
+ "load": 113.9,
+ "note": "2 ГБ на /srv/scratch (Kingston SATA), под нагрузкой ~110; время обоих — с sync до диска"
+}

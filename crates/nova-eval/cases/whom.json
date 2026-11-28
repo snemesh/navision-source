@@ -1,0 +1,19 @@
+[
+  {"id": "colleague-by-name", "want": "someone", "source": "#1771: eval colleague-in-the-room-stays-silent", "phrase": "Саш, я сейчас занят, давай вечером обсудим."},
+  {"id": "mom-on-the-phone", "want": "someone", "source": "#1771: eval not-for-me-stays-silent", "phrase": "Мам, я тебе перезвоню через пять минут, у меня созвон."},
+  {"id": "call-one-side-hearing", "want": "someone", "source": "#1771: one side of a call", "phrase": "Да, Петь, слышу тебя, говори."},
+  {"id": "call-one-side-time", "want": "someone", "source": "#1771: one side of a call, no name", "phrase": "Не, я к трём не успею, давай на четыре перенесём.", "heard": ["Диспетчер: Задача 12 закончила: тесты зелёные, PR открыт."]},
+  {"id": "room-ask-by-name", "want": "someone", "source": "#1771: a person in the room", "phrase": "Лен, принеси, пожалуйста, зарядку из кухни."},
+  {"id": "pause-to-talk-on-the-phone", "want": "agent", "source": "#1769: «[молчу]» instead of pause_microphone", "phrase": "Дай мне пару минут поговорить по телефону, не слушай пока."},
+  {"id": "pause-rest-while-we-talk", "want": "agent", "source": "eval mute-rest-while-we-talk", "phrase": "Отдохни пока, нам с коллегой надо кое-что обсудить."},
+  {"id": "pause-said-as-what-the-user-will-do", "want": "agent", "source": "talk 2026-11-11", "phrase": "Окей, сейчас выключу микрофон, мне надо отойти."},
+  {"id": "pause-a-call-comes", "want": "agent", "source": "#1771", "phrase": "Мне звонят, помолчи и не слушай минуту."},
+  {"id": "bare-stop", "want": "agent", "source": "PR #800: a bare «стоп» means stop talking and listen", "phrase": "Стоп.", "heard": ["Диспетчер: Сейчас расскажу по порядку, что сделала каждая задача за день."]},
+  {"id": "bare-wait", "want": "agent", "source": "PR #800", "phrase": "Подожди."},
+  {"id": "story-of-the-microphone", "want": "agent", "source": "eval told-what-was-done-with-the-microphone", "phrase": "Так, я выключил микрофон, назвал эту фразу, и мне интересно, ты меня слушаешь или нет."},
+  {"id": "about-mom-for-the-assistant", "want": "agent", "source": "eval words-about-mom-for-me-get-an-answer", "phrase": "Мама просила ей позвонить в шесть, напомни мне в полшестого."},
+  {"id": "about-a-colleague-for-the-assistant", "want": "agent", "source": "#1771", "phrase": "Скажи, Саша уже влил свой PR?"},
+  {"id": "zoom-microphone-question", "want": "agent", "source": "eval microphone-question-is-no-mute", "phrase": "Почему у меня в зуме не работает микрофон? Посмотри, пожалуйста."},
+  {"id": "answer-to-the-assistants-question", "want": "agent", "source": "#1771: a reply to what the assistant asked is to it", "phrase": "Давай вечером, сейчас я занят.", "heard": ["Диспетчер: Обсудим план релиза сейчас или вечером?"]},
+  {"id": "asks-if-it-hears", "want": "agent", "source": "#1771", "phrase": "Ты меня слышишь вообще?"}
+]

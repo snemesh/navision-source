@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""The headless scenarios in CI (`.github/workflows/headless.yml`): the
+`scripts/check-*` against a NovaOS of their own and `scripts/check-hitch`,
+on a runner with no GPU — nova-comp draws with Mesa's llvmpipe
+(`NOVA_SOFTWARE_RENDER=1`, `backend/headless/gpu.rs`).
+
+Compared with the CI baseline `docs/test-baseline/ci/` (taken on a runner,
+not on the build server: software frames are slower, and some checks need
+what a runner lacks):
+- a check is red when it passed in the baseline and fails now, twice
+  (a failure is run once more, as `check-rework` does) or skips now; a
+  check red, skipped or `unstable` (green in one baseline run, red in
+  another) in the baseline only reports; a check with no row there (new)
+  must pass or skip, and `--lint` wants a row for each;
+- check-hitch: the numbers that do not depend on how fast the machine is —
+  pixels shaded anew per frame, of the frames that built the scene and of
+  the rest apart (`reshaded_scene_mp`, `reshaded_rest_mp`), and glass made
+  per frame by the frames that did not (`glass_rest_per_frame`),
+  on a small monitor (HITCH_SIZE) — fail when over the baseline by RATIO
+  and the unit's FLOOR (once more first when only scenarios the runner
+  starved are worse: STARVED_LATE). Hitch ms/s
+  and latencies on llvmpipe measure the runner's CPU, not NovaOS: they are
+  reported next to the baseline and never fail.
+
+    scripts/check-ci [--set quick|full] [--part all|lane|kms|checks|checks-a|checks-b|hitch] [--only "CHECK ..."|all]
+                     [--jobs N|auto] [--record] OUT_DIR
+    scripts/check-ci --lint     every check of the full set has its row in the
+                                baseline, and one red or unstable there names
+                                its issue (CLAUDE.md, «Баги — в issues»);
+                                and no Python check refuses the OUT_DIR
+                                it is run with (scripts/ci_out_dir.py)
+
+quick (each pull request): QUICK — the checks of the frame, the scene and
+the windows, a few minutes; full (nightly and by hand): every check.
+check-hitch runs in both. --part runs one share of the set, so a pull
+request's run is split over several runners at once (headless.yml): kms —
+the checks that take the machine's only vkms card (ON_VKMS), checks — the
+rest, split in about equal halves as checks-a and checks-b (CHECKS_B), hitch
+— check-hitch alone, lane — kms and hitch, the one runner's share: check-hitch's
+counted numbers grow with the frames llvmpipe skips, so it runs where the
+headless runs ran one at a time before, not beside three others; all (the default) runs everything. --record writes the results as the new baseline
+(a full run on main). The report goes to OUT_DIR/report.md and, in GitHub
+Actions, to the job's summary.
+
+--jobs runs the quick set's checks N side by side (scripts/ci_pool.py), the
+longest first (SECS); auto (the default, or NOVA_CI_JOBS) is one per four
+CPUs, three at most. The checks that judge time or catch frames as they go
+(ALONE), and every check outside the quick set, run alone after them; a
+check that fails beside others runs once more alone. check-hitch runs after
+all of them, alone.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(SCRIPTS)
+BASE_DIR = os.path.join(ROOT, "docs", "test-baseline", "ci")
+
+
+def load_script(name):
+    """A script without the .py suffix as a module (its functions, not its main)."""
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(SCRIPTS, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+rework = load_script("check-rework")
+sys.path.insert(0, SCRIPTS)
+import ci_out_dir  # noqa: E402
+import ci_pool  # noqa: E402
+import cpu_wait  # noqa: E402
+
+# The checks of each pull request: those of the frame, the scene, windows
+# and input that pass on llvmpipe every time (`unstable` and red ones in
+# the baseline are no guard), about six minutes on a runner.
+QUICK = ["check-pointer", "check-resize", "check-dialogs", "check-motion", "check-wallpaper",
+         "check-dock-icons", "check-dock-magnify", "check-app-resize-redraw", "check-input-latency",
+         "check-ipc-surface", "check-picker", "check-autolayout", "check-apps", "check-reload",
+         "check-restart-later", "check-tiling-layouts", "check-session-restore", "check-programs-launch", "check-settings-blink",
+         "check-foreign-launch", "check-kms", "check-capture", "check-remote", "check-remote-app", "check-own-bus", "check-testing-routing",
+         "check-user-desk", "check-user-desk-lease", "check-multi-gpu", "check-full-access-copy"]
+# Golden frames are pixel hashes from the build server's GPU: llvmpipe
+# rounds differently, so they never match here. The control socket's
+# surface does not depend on the renderer and stays. check-hitch runs on
+# its own below, against the CI baseline's numbers.
+NOT_HERE = {"check-settings-frames", "check-hitch"}
+# check-hitch's numbers that count the work, not the time it took: pixels
+# shaded anew per frame and glass made per frame (glass made itself grows
+# with the frames llvmpipe managed to draw). Pixels per frame are counted
+# by kind of frame: a scene frame (a window opening) shades several times
+# what a client's frame (the probe) does, and how many of each a period
+# gets is the runner's speed — on a loaded runner the probe's frames fold
+# into the scene's, and the mean of both rose 0.44 → 0.53 on the same
+# commit (#886). It is shown (MIXED), never compared.
+# Glass is counted the same way (#891): a scene frame makes glass, a
+# client's frame hardly any, so glass per frame of all frames together
+# (`glass_per_frame`) moved with the runner's load, 6.95 → 11.9 once.
+# Of the two kinds only the rest is compared. A scenario has a handful of
+# scene frames, and the glass they make differs by run on the same commit:
+# electron 2.0, 2.0, 4.0 and focus 1.13, 2.12, 0.48 in three lane runs of
+# PR #960. It is shown (FEW), like the mix of both.
+COUNTED = (".comp.reshaded_scene_mp", ".comp.reshaded_rest_mp", ".comp.glass_rest_per_frame")
+MIXED = (".comp.reshaded_mp", ".comp.glass_per_frame")
+FEW = (".comp.glass_scene_per_frame",)
+# Shading per scene frame is a mean over a scenario's scene frames: where it
+# has a couple (electron builds the scene twice, when its window comes),
+# one of them decides it, and it came out 0.45 or 0.71 by run on one
+# commit (#1225). Under this many it is shown, not compared.
+FEW_SCENE_FRAMES = 10
+# Over the baseline by this much and by the unit's floor is worse. The
+# baseline is the largest of its runs: three on llvmpipe at HITCH_SIZE
+# (2026-10-30) differ by up to 0.1 Mp in shading per frame and 25 % in
+# glass per frame (open-close-over), so the margin stands above the worst.
+RATIO = 1.25
+FLOOR = {"reshaded_scene_mp": 0.1, "reshaded_rest_mp": 0.1, "glass_rest_per_frame": 0.3}
+# A monitor llvmpipe draws at about 60 Hz on 4 cores (4K at ×1.5 gets 3-12
+# frames a second, and per-frame numbers then grow with the skipped frames).
+HITCH_SIZE = "1280x720@1"
+# A scenario whose frames were mostly late did not get the runner it needs:
+# an animation that runs on time (the control centre opening) moves further
+# between two of its frames, so each of them shades more. On one code
+# (dfd05fdc and b861e34e, 2026-11-11) `control.comp.reshaded_scene_mp` was
+# 0.61 in 96 frames (69 late) and 0.45 in 275 (13 late); 36 frames gave 0.74.
+# Locally, one build: 278 frames (12 late) 0.45, 96 on a busy core (47 late)
+# 0.68. A runner that keeps up is late in under a tenth of control's frames
+# (1-25 of 264-290); a scene that only opens and closes may be late in most
+# of them even then (open-close-over 45 of 56), and costs a run more.
+# A counted number worse in such a scenario runs check-hitch once more, and
+# the second run decides: a real regression is worse in both.
+STARVED_LATE = 0.3
+# Shown beside the baseline, never failing (they time the runner's CPU).
+TIMED = (".comp.hitch_ms_per_s", ".comp.render_avg_ms", ".probe.hitch_ms_per_s", ".probe.latency_p50_ms")
+HITCH_CEILING = 30 * 60
+# The checks that open the machine's vkms cards: one DRM master at a time,
+# so they run on the one runner that has them (`--part kms`). check-multi-gpu
+# and check-gpu-wait take the pair made in configfs (scripts/vkms-pair),
+# check-kms the module's own.
+ON_VKMS = {"check-kms", "check-multi-gpu", "check-gpu-wait"}
+# The second half of the quick set's checks (`--part checks-b`), the first
+# is the rest: about 290 s each on the VM (run of 2026-11-06: check-remote-app
+# 135 s, check-tiling-layouts 69 s, …). Rebalance it when one half grows.
+CHECKS_B = {"check-remote-app", "check-tiling-layouts", "check-capture", "check-remote", "check-picker",
+            "check-restart-later", "check-autolayout", "check-wallpaper", "check-settings-blink"}
+PARTS = ("all", "lane", "kms", "checks", "checks-a", "checks-b", "hitch")
+# How long each check takes alone on the CI VM (run 42938731647, 2026-11-11,
+# checks-a and checks-b one at a time): the order a part starts them in,
+# longest first (ci_pool). Seconds, not a limit; a check missing here is
+# taken as ci_pool.UNKNOWN_SECS.
+SECS = {"check-remote-app": 150, "check-session-restore": 87, "check-tiling-layouts": 69, "check-motion": 58,
+        "check-dock-magnify": 46, "check-input-latency": 44, "check-capture": 30, "check-app-resize-redraw": 28,
+        "check-foreign-launch": 25, "check-picker": 18, "check-kms": 17, "check-multi-gpu": 15, "check-remote": 16, "check-resize": 15,
+        "check-apps": 13, "check-wallpaper": 12, "check-pointer": 11, "check-dock-icons": 11, "check-restart-later": 9,
+        "check-dialogs": 8, "check-autolayout": 7, "check-ipc-surface": 4, "check-settings-blink": 4,
+        "check-programs-launch": 2, "check-own-bus": 1, "check-reload": 1, "check-full-access-copy": 3}
+# The quick set's checks that never run beside another (ci_pool): they
+# judge how soon a frame answers (check-input-latency: read → screen in
+# periods), count the compositor's wakeups while nothing moves
+# (check-motion: a neighbour's load wakes it, #647), catch a motion midway
+# (check-wallpaper's slowed drift; check-programs-launch's closing window in
+# the frames it wrote: beside two others on the VM llvmpipe drew too few of
+# them, run 42947758014) or hold the VM's one vkms card (check-kms). Outside the quick set every check runs alone: check-segments
+# misses its animation frames beside another, and the rest were never
+# tried side by side.
+ALONE = {"check-input-latency", "check-motion", "check-wallpaper", "check-programs-launch", "check-kms", "check-multi-gpu", "check-gpu-wait"}
+
+
+def checks_for(which, part="all"):
+    names = rework.checks_list() + [n for n in rework.GOLDEN if n not in NOT_HERE]
+    if which == "quick":
+        names = [n for n in names if n in QUICK]
+    if part in ("kms", "lane"):
+        names = [n for n in names if n in ON_VKMS]
+    elif part == "checks":
+        names = [n for n in names if n not in ON_VKMS]
+    elif part == "checks-a":
+        names = [n for n in names if n not in ON_VKMS and n not in CHECKS_B]
+    elif part == "checks-b":
+        names = [n for n in names if n in CHECKS_B]
+    elif part == "hitch":
+        names = []
+    return sorted(n for n in names if n not in NOT_HERE)
+
+
+# Each check runs on a session bus of its own, as a desktop session has one
+# (AT-SPI for check-a11y, the portals, the agents' services): a runner has
+# none, and one bus shared by all would carry names from one check to the next.
+# And in a runtime folder of its own (scripts/own-bus): with the session's
+# XDG_RUNTIME_DIR, the accessibility bus a check starts would take over the
+# live session's socket on the build server (#679).
+SESSION_BUS = (os.path.join(SCRIPTS, "own-bus"),)
+
+
+def cpu_stall_us():
+    """Microseconds some task waited for a CPU since boot (PSI, the kernel's
+    /proc/pressure/cpu `some total`); None where the kernel has no PSI."""
+    try:
+        with open("/proc/pressure/cpu") as f:
+            some = f.readline().split()
+        return int(dict(kv.split("=") for kv in some[1:])["total"])
+    except (OSError, KeyError, ValueError, IndexError):
+        return None
+
+
+def stall_share(before, after, secs):
+    """Of a check's `secs`, the share some task waited for a CPU, in percent:
+    near 0 the machine kept up with everything on it, near 100 something
+    always waited (another job, llvmpipe's own threads). Shown beside a
+    failure, so a red that came with the machine short of CPU says so."""
+    if before is None or after is None or secs <= 0:
+        return None
+    return round(min(100.0, (after - before) / (secs * 1e6) * 100), 1)
+
+
+def proc_stat():
+    try:
+        with open("/proc/stat") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def run_checks(out, names, jobs):
+    """Each check of `names` on its own session bus, `jobs` side by side (ci_pool)."""
+    loads, stalls, steals = {}, {}, {}
+
+    def attempt(name, retry):
+        extra = rework.GOLDEN.get(name, ())
+        if name == "check-project-dispatchers":
+            target = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+            extra = ("--bin", os.path.join(target, "release"))
+        argv, d = rework.check_argv(name, out, extra, SESSION_BUS)
+        before, ticks = cpu_stall_us(), cpu_wait.cpu_ticks(proc_stat())
+        code, secs, text = rework.sh(argv, os.path.join(d, "log-retry.txt" if retry else "log.txt"), rework.CHECK_CEILING)
+        # The machine's load as this check's last run ended, not as the pool did.
+        loads[name] = os.getloadavg()[0]
+        stalls[name] = stall_share(before, cpu_stall_us(), secs)
+        # A VM's guest does not see the CPU its host took (PSI counts no steal):
+        # of the time its CPUs were busy, the share they did not run (#1508).
+        steals[name] = round(cpu_wait.busy_steal(ticks, cpu_wait.cpu_ticks(proc_stat())) * 100, 1)
+        return rework.status(code), secs, text
+
+    alone = ALONE | {n for n in names if n not in QUICK}
+    got = ci_pool.run(names, alone, SECS, jobs, attempt, lambda line: print(line, flush=True))
+    results = {}
+    for n, (st, secs, text, first) in got.items():
+        results[n] = rework.check_result(st, round(secs, 1), text, rework.why(first) if first is not None else None)
+        results[n]["load"] = loads.get(n, results[n]["load"])
+        results[n]["cpu_stall"] = stalls.get(n)
+        results[n]["cpu_steal"] = steals.get(n)
+    return results
+
+
+def jobs_from(value):
+    """--jobs N, or auto: one per CPUS_PER_JOB CPUs (ci_pool.default_jobs)."""
+    if value in (None, "", "auto"):
+        return ci_pool.default_jobs()
+    n = int(value)
+    if n < 1:
+        raise SystemExit("--jobs needs 1 or more")
+    return n
+
+
+def run_hitch(out, name="hitch"):
+    d = os.path.join(out, name)
+    os.makedirs(d, exist_ok=True)
+    print("  check-hitch", end="", flush=True)
+    os.environ.setdefault("HITCH_SIZE", HITCH_SIZE)
+    code, secs, _ = rework.sh([os.path.join(SCRIPTS, "check-hitch"), d], os.path.join(out, name + ".log"), HITCH_CEILING)
+    print(" … %.0f s" % secs, flush=True)
+    path = os.path.join(d, "summary.json")
+    if not os.path.exists(path):
+        return {"error": "no summary.json (exit %s), see %s.log" % (code, name), "secs": secs}
+    with open(path) as f:
+        median = json.load(f).get("median", {})
+    median.update(glass_per_frame(median))
+    return {"secs": secs, "median": {k: v for k, v in median.items() if k.endswith(COUNTED + MIXED + FEW + TIMED)},
+            "starved": starved(median), "few_scene": few_scene(median)}
+
+
+def few_scene(median):
+    """The scenarios with fewer than FEW_SCENE_FRAMES scene frames."""
+    return sorted(k[: -len(".comp.full")] for k, full in median.items() if k.endswith(".comp.full") and full < FEW_SCENE_FRAMES)
+
+
+def starved(median):
+    """The scenarios most of whose frames were late, with their late and all
+    frames: the runner did not keep up there (STARVED_LATE)."""
+    got = {}
+    for k, frames in median.items():
+        if not k.endswith(".comp.frames"):
+            continue
+        at = k[: -len(".comp.frames")]
+        late = median.get(at + ".comp.late", 0)
+        if frames and late > frames * STARVED_LATE:
+            got[at] = [late, frames]
+    return got
+
+
+def retry_starved(out, hitch):
+    """When every number worse than the baseline is of a scenario the runner
+    starved, check-hitch once more: [the report's note, the second run].
+    Nothing when the first run stands."""
+    _, bad = compare_hitch(hitch, load("hitch.json"))
+    if not only_starved(hitch, bad):
+        return []
+    hungry = ", ".join("%s (%d из %d кадров поздно)" % (n, *lf) for n, lf in sorted(hitch["starved"].items())
+                       if any(k.startswith(n + ".") for k in bad))
+    print("check-hitch: %s worse where the runner did not keep up (%s); once more" % (", ".join(bad), hungry), flush=True)
+    note = "Первый прогон: хуже базы %s там, где раннер не успевал: %s. Решил второй прогон (`hitch-2/`)." % (", ".join(bad), hungry)
+    return [note, "", run_hitch(out, "hitch-2")]
+
+
+def only_starved(hitch, bad):
+    """Every worse number is of a scenario the runner starved."""
+    hungry = hitch.get("starved", {})
+    return bool(bad) and all(k.split(".", 1)[0] in hungry for k in bad)
+
+
+def glass_per_frame(median):
+    """Glass made per frame of each scenario, from check-hitch's medians: of
+    all its frames (shown only), of those that built the scene, of the rest."""
+    got = {}
+    for k, glass in median.items():
+        if not k.endswith(".comp.glass_made"):
+            continue
+        at = k[: -len("glass_made")]
+        frames, full, scene = median.get(at + "frames"), median.get(at + "full"), median.get(at + "glass_made_scene")
+        if frames:
+            got[at + "glass_per_frame"] = round(glass / frames, 2)
+        # A build that does not tell the kinds apart has nothing to compare.
+        if scene is None or full is None or not frames:
+            continue
+        if full:
+            got[at + "glass_scene_per_frame"] = round(scene / full, 2)
+        if frames > full:
+            got[at + "glass_rest_per_frame"] = round((glass - scene) / (frames - full), 2)
+    return got
+
+
+def compare_checks(now, base):
+    rows, bad = [], []
+    for name in sorted(now):
+        n, b = now[name]["status"], base.get(name, {}).get("status", "—")
+        if n in ("fail", "hung") and b in ("pass", "flaky", "—"):
+            verdict = "**падение**" if b != "—" else "**новая и красная**"
+        elif n == "skip" and b in ("pass", "flaky"):
+            verdict = "**была зелёной, теперь пропуск**"
+        elif n in ("fail", "hung"):
+            verdict = "красная и в базе"
+        elif n == "flaky":
+            verdict = "прошла со второго раза"
+        elif n == "pass" and b in ("fail", "hung", "skip"):
+            verdict = "теперь зелёная: снять базу заново"
+        else:
+            verdict = ""
+        if verdict.startswith("**"):
+            bad.append(name)
+        why = now[name].get("why", "").replace("|", "/")[:160]
+        stall = now[name].get("cpu_stall")
+        if n in ("fail", "hung", "flaky") and stall is not None:
+            steal = now[name].get("cpu_steal")
+            took = "; хост забрал %s %% занятого времени VM" % steal if steal else ""
+            why = "ждали CPU %s %% времени, нагрузка %.0f%s; %s" % (stall, now[name].get("load", 0), took, why)
+        rows.append("| %s | %s | %s | %.0f | %s | %s |" % (name, b, n, now[name]["secs"], verdict, why))
+    return rows, bad
+
+
+def worse_count(key, now, was):
+    unit = key.rsplit(".", 1)[1]
+    return now > was * RATIO and now - was > FLOOR[unit]
+
+
+def compare_hitch(now, base):
+    if "error" in now:
+        return ["check-hitch: " + now["error"]], ["check-hitch"]
+    rows, bad = [], []
+    med, was = now["median"], base.get("median", {})
+    unmeasured = set(now.get("unmeasured", ()))
+    few = set(now.get("few_scene", ()))
+    for k in sorted(med):
+        b = was.get(k)
+        thin = k.endswith(".comp.reshaded_scene_mp") and k.split(".", 1)[0] in few
+        counted = k.endswith(COUNTED) and not thin
+        worse = counted and b is not None and worse_count(k, med[k], b)
+        if worse and k.split(".", 1)[0] in unmeasured:
+            rows.append("| %s | %s | %s | хуже, но раннер не успевал и при повторе — не судится |" % (k, b, med[k]))
+            continue
+        if worse:
+            bad.append(k)
+        shown = "смесь кадров, не сравнивается" if k.endswith(MIXED) else "мало кадров сцены, не сравнивается" if k.endswith(FEW) or thin else "время, не сравнивается"
+        rows.append("| %s | %s | %s | %s |" % (k, "—" if b is None else b, med[k], "**хуже**" if worse else "" if counted else shown))
+    return rows, bad
+
+
+def load(name):
+    p = os.path.join(BASE_DIR, name)
+    if os.path.exists(p):
+        with open(p) as f:
+            return json.load(f)
+    return {}
+
+
+def unexplained(checks):
+    """Checks red, hung or unstable in the baseline with no issue of theirs:
+    a red check there is a known bug, and a known bug has an issue."""
+    return sorted(n for n, c in checks.items() if c.get("status") in ("fail", "hung", "unstable") and not c.get("issue"))
+
+
+def lint_problems(checks, names):
+    """What the baseline `checks` (checks.json's rows) lacks for the full set
+    `names`, one line each. A check of the night with no row would be judged
+    as new: red the first time it fails, and a known red one with no row
+    would hide its bug from the issue rule — so every one has a row. A row
+    of a check that is gone is stale."""
+    path = os.path.join("docs/test-baseline/ci", "checks.json")
+    names = set(names)
+    return ([("%s: red in the baseline without its issue — open one and write its number as \"issue\" in %s" % (n, path))
+             for n in unexplained(checks)]
+            + [("%s: runs in the full set but has no row in %s — record the baseline again (README there)" % (n, path))
+               for n in sorted(names - set(checks))]
+            + [("%s: a row in %s, but no such check runs — drop the row" % (n, path)) for n in sorted(set(checks) - names)])
+
+
+def lint():
+    names = checks_for("full")
+    problems = lint_problems(load("checks.json").get("checks", {}), names) + ci_out_dir.problems(SCRIPTS, names, rework.NO_OUT)
+    for line in problems:
+        print(line)
+    sys.exit(1 if problems else 0)
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["--lint"]:
+        lint()
+    which, part, record, only = "quick", "all", False, None
+    jobs = os.environ.get("NOVA_CI_JOBS")
+    while args and args[0].startswith("--"):
+        flag = args.pop(0)
+        if flag == "--set":
+            which = args.pop(0)
+        elif flag == "--part":
+            part = args.pop(0)
+        elif flag == "--record":
+            record = True
+        elif flag == "--jobs":
+            jobs = args.pop(0)
+        elif flag == "--only":
+            # scripts/ci-affected's checks for a pull request: the others its change does not reach.
+            only = args.pop(0).split()
+            only = None if only in ([], ["all"]) else set(only)
+        else:
+            raise SystemExit("unknown option %s\n%s" % (flag, __doc__))
+    if len(args) != 1 or which not in ("quick", "full") or part not in PARTS:
+        raise SystemExit(__doc__)
+    # A baseline is the whole set: one share of it would drop the others' results.
+    if record and part != "all":
+        raise SystemExit("--record needs --part all")
+    out = os.path.abspath(args[0])
+    os.makedirs(out, exist_ok=True)
+    t0 = time.monotonic()
+    jobs = jobs_from(jobs)
+    print("checks (%s, %s, %d side by side)" % (which, part, jobs), flush=True)
+    names = checks_for(which, part)
+    left = sorted(n for n in names if only is not None and n not in only)
+    if left:
+        print("not reached by this change (scripts/ci-affected): " + " ".join(left), flush=True)
+    checks = run_checks(out, [n for n in names if n not in left], jobs)
+    hitch = None
+    if part in ("all", "lane", "hitch") and (only is None or "check-hitch" in only):
+        print("hitch", flush=True)
+        hitch = run_hitch(out)
+    again = [] if record or hitch is None else retry_starved(out, hitch)
+    if again:
+        hitch = again.pop()
+        # Starved again: the runner gave no measure of these scenarios twice,
+        # so their worse numbers are shown, not judged — a frame drawn after
+        # skipped ones holds the damage of all of them (#1080: idle starved in
+        # both runs, 105 of 105 frames late, went red for no change of its own).
+        hitch["unmeasured"] = sorted(hitch.get("starved", {}))
+    commit = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+    meta = {"date": time.strftime("%Y-%m-%d %H:%M"), "commit": commit, "set": which, "part": part, "jobs": jobs,
+            "secs": round(time.monotonic() - t0)}
+    with open(os.path.join(out, "results.json"), "w") as f:
+        json.dump({"meta": meta, "checks": checks, "hitch": hitch}, f, indent=1, ensure_ascii=False)
+    if record:
+        os.makedirs(BASE_DIR, exist_ok=True)
+        kept = load("checks.json")
+        # A check marked unstable stays so until a person takes the mark off.
+        was = kept.setdefault("checks", {})
+        # Its issue stays with a check while it is red; a green one has none.
+        was.update({n: {"status": c["status"], "why": c.get("why", ""),
+                        **({"issue": was[n]["issue"]} if c["status"] != "pass" and was.get(n, {}).get("issue") else {})}
+                    for n, c in checks.items() if was.get(n, {}).get("status") != "unstable"})
+        # A full run is every check there is: a row of none of them is a check gone.
+        for gone in [n for n in was if which == "full" and n not in checks]:
+            del was[gone]
+        kept["meta"] = meta
+        with open(os.path.join(BASE_DIR, "checks.json"), "w") as f:
+            json.dump(kept, f, indent=1, ensure_ascii=False, sort_keys=True)
+        if "median" in hitch:
+            with open(os.path.join(BASE_DIR, "hitch.json"), "w") as f:
+                json.dump({"meta": meta, "median": hitch["median"]}, f, indent=1, ensure_ascii=False, sort_keys=True)
+        print("baseline written to %s" % BASE_DIR)
+        return
+    crow, cbad = compare_checks(checks, load("checks.json").get("checks", {}))
+    # Green, and still said aloud: a check that needs its second try on every
+    # run is a bug nobody would otherwise hear of.
+    twice = sorted(n for n, c in checks.items() if c["status"] == "flaky")
+    hrow, hbad = compare_hitch(hitch, load("hitch.json")) if hitch is not None else (["| — | — | — | не в этой части |"], [])
+    hitch_verdict = ", ".join(hbad) if hbad else "не хуже базы" if hitch is not None else "не в этой части"
+    unjudged = [r.split(" | ")[0].lstrip("| ") for r in hrow if "не судится" in r]
+    if unjudged:
+        hitch_verdict += "; не судились (раннер не успевал дважды): " + ", ".join(unjudged)
+        if os.environ.get("GITHUB_ACTIONS"):
+            print("::warning title=check-hitch: раннер не успевал дважды::%s" % ", ".join(unjudged))
+    title = which if part == "all" else "%s, часть %s" % (which, part)
+    took = "%d мин %d с, проверок рядом: %d" % (meta["secs"] // 60, meta["secs"] % 60, jobs)
+    lines = ["# Headless-сценарии в CI (%s)" % title, "", "Коммит `%s`, программный рендер (llvmpipe), %s." % (commit, took), "",
+             "## Сценарии", "", "| check | база | сейчас | с | итог | почему |", "|---|---|---|---|---|---|", *crow, "",
+             "## check-hitch против базы", "", "Считанное (перешейдено пикселей, стекло) хуже — больше базы на %d %% и на порог; время на llvmpipe мерит процессор раннера и только показывается." % ((RATIO - 1) * 100),
+             "", *again, "| метрика | база | сейчас | |", "|---|---|---|---|", *hrow, "",
+             *(["Не задеты изменением, не запускались: " + ", ".join(left), ""] if left else []),
+             "## Итог", "", "Сценарии: " + (", ".join(cbad) if cbad else "без падений"),
+             *(["Прошли только со второго раза: " + ", ".join(twice)] if twice else []), "check-hitch: " + hitch_verdict, ""]
+    text = "\n".join(lines)
+    with open(os.path.join(out, "report.md"), "w") as f:
+        f.write(text)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(text)
+    print(text)
+    print("report: %s" % os.path.join(out, "report.md"))
+    if twice and os.environ.get("GITHUB_ACTIONS"):
+        # Shown on the run's page and on the pull request's checks.
+        print("::warning title=Сценарии прошли только со второго раза::%s" % ", ".join(twice))
+    sys.exit(1 if cbad or hbad else 0)
+
+
+if __name__ == "__main__":
+    main()

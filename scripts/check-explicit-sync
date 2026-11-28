@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check explicit sync (linux-drm-syncobj-v1, `handlers/syncobj.rs`) against
+a headless NovaOS on the machine's GPU render node (#1513).
+
+NVIDIA's driver has no implicit sync: without this protocol NovaOS could
+show a window's buffer before the GPU finished drawing it. There is no
+NVIDIA card on the build server; Mesa's Vulkan (vkcube) takes the protocol
+whenever it is offered, so the same acquire/release path runs on AMD/Intel:
+
+- the global is offered and vkcube uses it for every frame: an acquire
+  and a release point per commit;
+- vkcube finishes its frames: a release point that never signals leaves
+  it waiting for a free image after 3–4 frames (it would hang here);
+- an EGL client (es2gears_wayland) and an X11 one through Xwayland
+  (glxgears) keep drawing beside it;
+- `NOVA_EXPLICIT_SYNC=0` takes the global away and vkcube still draws
+  (implicit sync, as before).
+
+    cargo build --release -p nova-comp -p nova-ctl --bins
+    scripts/check-explicit-sync [OUT_DIR]
+
+Skips without a GPU render node, without vkcube, or when the GPU's driver
+has no syncobj eventfd.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import TARGET, Checks, Desk, Stuck, skip, wait_for  # noqa: E402
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(TARGET, "check-explicit-sync")
+FRAMES = 300
+# 300 frames at 60 Hz take 5 s; the rest is a cold start under load. A
+# release point never signalled stalls vkcube for good, so the limit only
+# turns that hang into a failure.
+VKCUBE_LIMIT = 120
+# Commits an EGL client sends to count as drawing on (a second at 60 Hz).
+COMMITS = 60
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def log_text(d):
+    return ANSI.sub("", open(d.log_path, errors="replace").read())
+
+
+def vkcube(d, name):
+    """vkcube's (exit code, seconds, Wayland requests it sent)."""
+    env = dict(d.env, WAYLAND_DEBUG="client")
+    start = time.time()
+    try:
+        p = subprocess.run(["vkcube", "--wsi", "wayland", "--c", str(FRAMES)], env=env, capture_output=True, text=True, timeout=VKCUBE_LIMIT)
+        code, err = p.returncode, p.stderr
+    except subprocess.TimeoutExpired as e:
+        code, err = None, (e.stderr or b"").decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+    with open(os.path.join(d.out, name + ".txt"), "w") as f:
+        f.write(err)
+    return code, time.time() - start, err
+
+
+def gears(d, checks):
+    """An EGL client and an X11 one draw while vkcube uses explicit sync."""
+    if shutil.which("es2gears_wayland"):
+        p = d.spawn(["es2gears_wayland"], env={"WAYLAND_DEBUG": "client"}, log="es2gears.txt")
+        path = os.path.join(d.out, "es2gears.txt")
+        commits = lambda: len(re.findall(r"wl_surface#\d+\.commit\(\)", open(path, errors="replace").read()))
+        drew = until_ok(d, lambda: commits() > COMMITS, "es2gears_wayland's commits", p)
+        alive = p.poll() is None
+        p.terminate()
+        p.wait()
+        checks.check(drew and alive, "an EGL client keeps drawing (%d commits)" % commits())
+    if shutil.which("glxgears") and shutil.which("Xwayland"):
+        shown = wait_for(lambda: re.search(r'X11 apps can connect.*display="?(:\d+)', log_text(d)), 15, d.alive)
+        if not shown:
+            print("  skip  X11: NovaOS gave no X display")
+            return
+        p = d.spawn(["glxgears"], env=d.x11_env(shown.group(1)), log="glxgears.txt")
+        path = os.path.join(d.out, "glxgears.txt")
+        rate = lambda: re.search(r"(\d+) frames in ([\d.]+) seconds", open(path, errors="replace").read())
+        until_ok(d, rate, "glxgears's first rate", p)
+        p.terminate()
+        p.wait()
+        m = rate()
+        checks.check(m is not None and int(m.group(1)) > 100, "an X11 client draws through Xwayland (%s)" % (m.group(0) if m else "no rate"))
+
+
+def until_ok(d, cond, what, proc):
+    """Whether `cond` came true before `proc` or nova-comp ended or all went quiet."""
+    try:
+        return bool(d.until(cond, what, waiting_on=[proc]))
+    except Stuck as e:
+        print("  " + str(e))
+        return False
+
+
+def main():
+    if shutil.which("vkcube") is None:
+        skip("vkcube is not installed (vulkan-tools)")
+    os.makedirs(OUT, exist_ok=True)
+    checks = Checks()
+
+    with Desk("es%d" % os.getpid(), os.path.join(OUT, "on"), size=(1280, 800)) as d:
+        # Only the GPU's own refusal skips: a NovaOS that never offers it fails below.
+        said = [l for l in log_text(d).splitlines() if "linux-drm-syncobj not offered" in l]
+        if said:
+            skip("explicit sync not offered here: " + said[0][-200:])
+        code, secs, err = vkcube(d, "vkcube-on")
+        bound = "wp_linux_drm_syncobj_manager_v1" in err
+        acquire, release = err.count("set_acquire_point"), err.count("set_release_point")
+        checks.check(bound, "vkcube binds wp_linux_drm_syncobj_manager_v1")
+        checks.check(acquire >= FRAMES and release >= FRAMES, "an acquire and a release point for every frame (%d / %d of %d)" % (acquire, release, FRAMES))
+        checks.check(code == 0, "vkcube draws its %d frames and ends (%s, %.1f s): release points are signalled" % (FRAMES, "exit %s" % code if code is not None else "hung", secs))
+        gears(d, checks)
+        checks.check(d.alive(), "nova-comp is still running")
+
+    with Desk("en%d" % os.getpid(), os.path.join(OUT, "off"), size=(1280, 800), env={"NOVA_EXPLICIT_SYNC": "0"}) as d:
+        code, secs, err = vkcube(d, "vkcube-off")
+        checks.check("wp_linux_drm_syncobj_manager_v1" not in err, "NOVA_EXPLICIT_SYNC=0: the global is not offered")
+        checks.check(code == 0, "and vkcube still draws its frames (%s, %.1f s)" % ("exit %s" % code if code is not None else "hung", secs))
+
+    checks.finish(OUT)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,3371 @@
+{
+ "keys": [
+  "appearance",
+  "wallpaper",
+  "dock",
+  "mouse",
+  "wifi",
+  "bluetooth",
+  "keyboard",
+  "shortcuts",
+  "assistant",
+  "voice",
+  "speech",
+  "screenshots",
+  "monitors",
+  "terminal",
+  "sounds",
+  "accounts",
+  "agents",
+  "roles",
+  "limits",
+  "behavior",
+  "security",
+  "summary",
+  "assistant_look",
+  "report"
+ ],
+ "windows": {
+  "settings": {
+   "pages": {
+    "appearance": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "radio button",
+       "label": "Растворение",
+       "action": "Settings(Appearance(DeskLook(3)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Обзор",
+       "action": "Settings(Appearance(DeskLook(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Глубина",
+       "action": "Settings(Appearance(DeskLook(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Сдвиг",
+       "action": "Settings(Appearance(DeskLook(0)))"
+      },
+      {
+       "role": "slider",
+       "label": "Размытие",
+       "action": "Slide(Blur, RectF { x: 623.0, y: 460.0, w: 331.0, h: 22.0 })"
+      },
+      {
+       "role": "slider",
+       "label": "Прозрачность",
+       "action": "Slide(Transparency, RectF { x: 264.0, y: 460.0, w: 331.0, h: 22.0 })"
+      },
+      {
+       "role": "toggle button",
+       "label": "Уменьшить прозрачность",
+       "action": "Toggle(Solid)",
+       "checked": false
+      },
+      {
+       "role": "toggle button",
+       "label": "Оформлять другие приложения",
+       "action": "Toggle(AppLook)",
+       "checked": true
+      },
+      {
+       "role": "radio button",
+       "label": "Акцент 6",
+       "action": "Settings(Appearance(Accent(5)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Акцент 5",
+       "action": "Settings(Appearance(Accent(4)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Акцент 4",
+       "action": "Settings(Appearance(Accent(3)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Акцент 3",
+       "action": "Settings(Appearance(Accent(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Акцент 2",
+       "action": "Settings(Appearance(Accent(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Акцент 1",
+       "action": "Settings(Appearance(Accent(0)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Тёмная",
+       "action": "Settings(Appearance(Theme(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Светлая",
+       "action": "Settings(Appearance(Theme(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Системная",
+       "action": "Settings(Appearance(Theme(0)))"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "theme",
+      "accent",
+      "sliding",
+      "app_look",
+      "glass",
+      "desk_look",
+      "solid"
+     ]
+    },
+    "wallpaper": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "toggle button",
+       "label": "Звёздная пыль",
+       "action": "Toggle(Dust)",
+       "checked": false
+      },
+      {
+       "role": "toggle button",
+       "label": "Движение",
+       "action": "Toggle(Motion)",
+       "checked": false
+      },
+      {
+       "role": "radio button",
+       "label": "Обои 5",
+       "action": "Settings(Wallpaper(Pick(4)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Обои 4",
+       "action": "Settings(Wallpaper(Pick(3)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Обои 3",
+       "action": "Settings(Wallpaper(Pick(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Обои 2",
+       "action": "Settings(Wallpaper(Pick(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Обои 1",
+       "action": "Settings(Wallpaper(Pick(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "wallpaper",
+      "motion",
+      "dust",
+      "screen"
+     ]
+    },
+    "dock": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "toggle button",
+       "label": "Общие диалоги",
+       "action": "Toggle(ClaudeSharedSessions)",
+       "checked": true
+      },
+      {
+       "role": "toggle button",
+       "label": "Тайлинг для новых окон",
+       "action": "Toggle(Autotile)",
+       "checked": false
+      },
+      {
+       "role": "toggle button",
+       "label": "Управление музыкой",
+       "action": "Toggle(MusicBar)",
+       "checked": true
+      },
+      {
+       "role": "radio button",
+       "label": "Минимальная",
+       "action": "Settings(Dock(Bar(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Полная",
+       "action": "Settings(Dock(Bar(0)))"
+      },
+      {
+       "role": "slider",
+       "label": "Размер увеличения",
+       "action": "Slide(DockMagnify, RectF { x: 714.0, y: 189.0, w: 240.0, h: 22.0 })"
+      },
+      {
+       "role": "toggle button",
+       "label": "Увеличение",
+       "action": "Toggle(DockMagnify)",
+       "checked": true
+      },
+      {
+       "role": "radio button",
+       "label": "Выкл.",
+       "action": "Settings(Dock(Dock(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Автоскрытие",
+       "action": "Settings(Dock(Dock(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Всегда",
+       "action": "Settings(Dock(Dock(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "dock",
+      "bar",
+      "music_bar",
+      "autotile",
+      "claude_shared_sessions",
+      "magnify",
+      "magnify_size"
+     ]
+    },
+    "mouse": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "toggle button",
+       "label": "Трекпад молчит при наборе",
+       "action": "Toggle(TypingRestsTrackpad)",
+       "checked": true
+      },
+      {
+       "role": "toggle button",
+       "label": "Правый клик двумя пальцами",
+       "action": "Toggle(TwoFingerClick)",
+       "checked": true
+      },
+      {
+       "role": "toggle button",
+       "label": "Касание как нажатие",
+       "action": "Toggle(TapToClick)",
+       "checked": false
+      },
+      {
+       "role": "toggle button",
+       "label": "Естественная прокрутка",
+       "action": "Toggle(NaturalScroll)",
+       "checked": false
+      },
+      {
+       "role": "slider",
+       "label": "Скорость прокрутки",
+       "action": "Slide(ScrollSpeed, RectF { x: 714.0, y: 225.0, w: 240.0, h: 22.0 })"
+      },
+      {
+       "role": "toggle button",
+       "label": "Ускорение указателя",
+       "action": "Toggle(PointerAcceleration)",
+       "checked": true
+      },
+      {
+       "role": "slider",
+       "label": "Скорость указателя",
+       "action": "Slide(PointerSpeed, RectF { x: 714.0, y: 77.0, w: 240.0, h: 22.0 })"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "natural_scroll",
+      "pointer_speed",
+      "scroll_speed",
+      "acceleration",
+      "tap_to_click",
+      "two_finger_click",
+      "typing_rests_trackpad"
+     ]
+    },
+    "wifi": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "button",
+       "label": "Скрытая сеть: Подключить…",
+       "action": "JoinHidden"
+      },
+      {
+       "role": "list item",
+       "label": "Кафе Север: Подключить",
+       "action": "JoinNetwork(\"Кафе Север\")"
+      },
+      {
+       "role": "list item",
+       "label": "Гость: Подключить",
+       "action": "JoinNetwork(\"Гость\")"
+      },
+      {
+       "role": "list item",
+       "label": "Дом‑5G: Подключить",
+       "action": "JoinNetwork(\"Дом‑5G\")"
+      },
+      {
+       "role": "button",
+       "label": "Обновить",
+       "action": "System(WifiScan(true))"
+      },
+      {
+       "role": "radio button",
+       "label": "Мои сети · 2",
+       "action": "Settings(Wifi(List(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Поблизости · 4",
+       "action": "Settings(Wifi(List(0)))"
+      },
+      {
+       "role": "toggle button",
+       "label": "Wi‑Fi",
+       "action": "System(Wifi(false))",
+       "checked": true
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "wifi",
+      "wifi.status",
+      "wifi.value",
+      "wifi.value.on",
+      "wifi.value.blocked",
+      "wifi.value.network",
+      "wifi.value.networks",
+      "wifi.value.networks[].ssid",
+      "wifi.value.networks[].signal",
+      "wifi.value.networks[].secure",
+      "wifi.value.networks[].connected",
+      "wifi.value.networks[].security",
+      "wifi.value.networks[].known",
+      "wifi.value.networks[].saved",
+      "wifi.value.can_join",
+      "wifi.value.scanning",
+      "wifi.value.joining",
+      "wifi.value.known",
+      "wifi.value.known[].ssid",
+      "wifi.value.known[].saved",
+      "wifi.value.known[].nearby",
+      "list"
+     ]
+    },
+    "bluetooth": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "button",
+       "label": "Колонка JBL: Подключить",
+       "action": "System(Pair { address: \"00:00:00:00:00:0C\" })"
+      },
+      {
+       "role": "button",
+       "label": "AirPods: Подключить",
+       "action": "System(Pair { address: \"00:00:00:00:00:0B\" })"
+      },
+      {
+       "role": "button",
+       "label": "Magic Keyboard: Подключить",
+       "action": "System(Pair { address: \"00:00:00:00:00:0A\" })"
+      },
+      {
+       "role": "button",
+       "label": "Мышь MX: Забыть",
+       "action": "System(Forget { address: \"00:00:00:00:00:03\" })"
+      },
+      {
+       "role": "button",
+       "label": "Мышь MX: Отключить",
+       "action": "System(Device { address: \"00:00:00:00:00:03\", connect: false })"
+      },
+      {
+       "role": "button",
+       "label": "Клавиатура K3: Забыть",
+       "action": "System(Forget { address: \"00:00:00:00:00:02\" })"
+      },
+      {
+       "role": "button",
+       "label": "Клавиатура K3: Отключить",
+       "action": "System(Device { address: \"00:00:00:00:00:02\", connect: false })"
+      },
+      {
+       "role": "button",
+       "label": "Наушники Sails: Забыть",
+       "action": "System(Forget { address: \"00:00:00:00:00:01\" })"
+      },
+      {
+       "role": "button",
+       "label": "Наушники Sails: Отключить",
+       "action": "System(Device { address: \"00:00:00:00:00:01\", connect: false })"
+      },
+      {
+       "role": "toggle button",
+       "label": "Bluetooth",
+       "action": "System(Bluetooth(false))",
+       "checked": true
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "bluetooth",
+      "bluetooth.status",
+      "bluetooth.value",
+      "bluetooth.value.on",
+      "bluetooth.value.blocked",
+      "bluetooth.value.connected",
+      "bluetooth.value.devices",
+      "bluetooth.value.devices[].address",
+      "bluetooth.value.devices[].name",
+      "bluetooth.value.devices[].kind",
+      "bluetooth.value.devices[].connected",
+      "bluetooth.value.devices[].battery",
+      "bluetooth.value.devices[].maker",
+      "bluetooth.value.devices[].rssi",
+      "bluetooth.value.devices[].headset",
+      "bluetooth.value.name",
+      "bluetooth.value.discovering",
+      "bluetooth.value.nearby",
+      "bluetooth.value.nearby[].address",
+      "bluetooth.value.nearby[].name",
+      "bluetooth.value.nearby[].kind",
+      "bluetooth.value.nearby[].connected",
+      "bluetooth.value.nearby[].battery",
+      "bluetooth.value.nearby[].maker",
+      "bluetooth.value.nearby[].rssi",
+      "bluetooth.value.nearby[].headset",
+      "bluetooth.value.nameless",
+      "bluetooth.value.nameless[].maker",
+      "bluetooth.value.nameless[].kind",
+      "bluetooth.value.nameless[].count",
+      "bluetooth.value.cabled",
+      "bluetooth.value.pairing",
+      "bluetooth.value.no_sound"
+     ]
+    },
+    "keyboard": {
+     "sidebar": [
+      "Сочетания клавиш",
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "toggle button",
+       "label": "Поменять § и `",
+       "action": "Toggle(IsoSwap)",
+       "checked": false
+      },
+      {
+       "role": "toggle button",
+       "label": "Как в macOS",
+       "action": "Toggle(MacLayout)",
+       "checked": false
+      },
+      {
+       "role": "toggle button",
+       "label": "Двойной левый Shift",
+       "action": "Toggle(DoubleShift)",
+       "checked": true
+      },
+      {
+       "role": "toggle button",
+       "label": "Исправлять раскладку",
+       "action": "Toggle(AutoLayout)",
+       "checked": true
+      },
+      {
+       "role": "radio button",
+       "label": "Super + Пробел",
+       "action": "Settings(Keyboard(Switch(3)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Ctrl + Пробел",
+       "action": "Settings(Keyboard(Switch(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Ctrl + Shift",
+       "action": "Settings(Keyboard(Switch(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Alt + Shift",
+       "action": "Settings(Keyboard(Switch(0)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Русский",
+       "action": "Settings(Keyboard(Layout(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "English",
+       "action": "Settings(Keyboard(Layout(0)))"
+      },
+      {
+       "role": "toggle button",
+       "label": "Français",
+       "action": "Settings(Keyboard(Lang(4)))"
+      },
+      {
+       "role": "toggle button",
+       "label": "Deutsch",
+       "action": "Settings(Keyboard(Lang(3)))"
+      },
+      {
+       "role": "toggle button",
+       "label": "Українська",
+       "action": "Settings(Keyboard(Lang(2)))"
+      },
+      {
+       "role": "toggle button",
+       "label": "Русский",
+       "action": "Settings(Keyboard(Lang(1)))"
+      },
+      {
+       "role": "toggle button",
+       "label": "English",
+       "action": "Settings(Keyboard(Lang(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "layouts",
+      "active_layout",
+      "switches",
+      "switch",
+      "langs",
+      "mac_layout",
+      "iso_swap",
+      "auto_layout",
+      "double_shift"
+     ]
+    },
+    "shortcuts": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "shortcuts"
+     ]
+    },
+    "assistant": {
+     "sidebar": [
+      "Все агенты Второй аккаунт Claude или Codex, локальные модели, агенты ACP",
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "button",
+       "label": "Задачи голоса — усилие: По умолчанию",
+       "action": "Settings(Assistant(RoleMenu(3, Effort)))"
+      },
+      {
+       "role": "button",
+       "label": "Задачи голоса — модель: По умолчанию",
+       "action": "Settings(Assistant(RoleMenu(3, Model)))"
+      },
+      {
+       "role": "button",
+       "label": "Диспетчер — усилие: Как у голоса",
+       "action": "Settings(Assistant(RoleMenu(2, Effort)))"
+      },
+      {
+       "role": "button",
+       "label": "Диспетчер — модель: Как у голоса",
+       "action": "Settings(Assistant(RoleMenu(2, Model)))"
+      },
+      {
+       "role": "button",
+       "label": "Голос — усилие: По умолчанию",
+       "action": "Settings(Assistant(RoleMenu(1, Effort)))"
+      },
+      {
+       "role": "button",
+       "label": "Голос — модель: Быстрая",
+       "action": "Settings(Assistant(RoleMenu(1, Model)))"
+      },
+      {
+       "role": "button",
+       "label": "Чаты — усилие: По умолчанию",
+       "action": "Settings(Assistant(RoleMenu(0, Effort)))"
+      },
+      {
+       "role": "button",
+       "label": "Чаты — модель: По умолчанию",
+       "action": "Settings(Assistant(RoleMenu(0, Model)))"
+      },
+      {
+       "role": "button",
+       "label": "Добавить сервер… Локальная машина, DemoAI, Ollama, OpenRouter — по адресу и ключу",
+       "action": "Settings(Assistant(AddServer))"
+      },
+      {
+       "role": "radio button",
+       "label": "Codex ChatGPT",
+       "action": "Settings(Assistant(Subscription(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Claude max · check@example.com",
+       "action": "Settings(Assistant(Subscription(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "assistant",
+      "assistants",
+      "roles",
+      "roles[].models",
+      "roles[].model",
+      "roles[].efforts",
+      "roles[].effort",
+      "role_menu",
+      "autonomy",
+      "follow",
+      "lang",
+      "full_access",
+      "full_access.on",
+      "full_access.pending",
+      "notices",
+      "guard",
+      "limit_resume",
+      "servers",
+      "testing",
+      "testing.workspace",
+      "testing.accounts",
+      "testing.account"
+     ]
+    },
+    "voice": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "entry",
+       "label": "Добавить ключ",
+       "action": "Settings(Voice(EditKey))"
+      },
+      {
+       "role": "entry",
+       "label": "Ключа ещё нет Хранится в системной связке ключей Добавить ключ",
+       "action": "Settings(Voice(EditKey))"
+      },
+      {
+       "role": "button",
+       "label": "Словарь Свои слова и как они слышатся: названия, имена, термины Открыть",
+       "action": "Settings(Voice(Dict(Open)))"
+      },
+      {
+       "role": "radio button",
+       "label": "10",
+       "action": "Settings(Voice(Pause(4)))"
+      },
+      {
+       "role": "radio button",
+       "label": "7",
+       "action": "Settings(Voice(Pause(3)))"
+      },
+      {
+       "role": "radio button",
+       "label": "5",
+       "action": "Settings(Voice(Pause(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "4",
+       "action": "Settings(Voice(Pause(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "3",
+       "action": "Settings(Voice(Pause(0)))"
+      },
+      {
+       "role": "radio button",
+       "label": "400",
+       "action": "Settings(Voice(Hold(5)))"
+      },
+      {
+       "role": "radio button",
+       "label": "300",
+       "action": "Settings(Voice(Hold(4)))"
+      },
+      {
+       "role": "radio button",
+       "label": "250",
+       "action": "Settings(Voice(Hold(3)))"
+      },
+      {
+       "role": "radio button",
+       "label": "200",
+       "action": "Settings(Voice(Hold(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "160",
+       "action": "Settings(Voice(Hold(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "120",
+       "action": "Settings(Voice(Hold(0)))"
+      },
+      {
+       "role": "radio button",
+       "label": "OpenAI",
+       "action": "Settings(Voice(Engine(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Soniox",
+       "action": "Settings(Voice(Engine(0)))"
+      },
+      {
+       "role": "toggle button",
+       "label": "Без рук",
+       "action": "Toggle(VoiceHandsFree)",
+       "checked": true
+      },
+      {
+       "role": "button",
+       "label": "Клавиша диктовки Нажмите, чтобы выбрать другую Правый Win",
+       "action": "Settings(Voice(CaptureTrigger))"
+      },
+      {
+       "role": "toggle button",
+       "label": "Голосовой ввод Vox",
+       "action": "Toggle(VoiceEnabled)",
+       "checked": true
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "enabled",
+      "configured",
+      "editing",
+      "has_input",
+      "busy",
+      "status",
+      "trigger_label",
+      "capturing",
+      "hands_free",
+      "hold_ms",
+      "pause_s",
+      "engines",
+      "engine",
+      "engine_note",
+      "dict",
+      "dict.open",
+      "dict.rows",
+      "dict.word",
+      "dict.word.text",
+      "dict.word.caret",
+      "dict.word.anchor",
+      "dict.word.focused",
+      "dict.word.masked",
+      "dict.word.placeholder",
+      "dict.heard",
+      "dict.heard.text",
+      "dict.heard.caret",
+      "dict.heard.anchor",
+      "dict.heard.focused",
+      "dict.heard.masked",
+      "dict.heard.placeholder",
+      "dict.note"
+     ]
+    },
+    "voice/Voice(Dict(Open))": {
+     "controls": [
+      {
+       "role": "button",
+       "label": "Добавить",
+       "action": "Settings(Voice(Dict(Add)))"
+      },
+      {
+       "role": "entry",
+       "label": "Как слышится: на Vision, нова вижн",
+       "action": "Settings(Speech(Caret(DictHeard, 0)))"
+      },
+      {
+       "role": "entry",
+       "label": "Поле",
+       "action": "Settings(Speech(Caret(DictWord, 0)))"
+      },
+      {
+       "role": "button",
+       "label": "‹ Голосовой ввод",
+       "action": "Settings(Voice(Dict(Close)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "via": "Settings(Voice(Dict(Open)))"
+    },
+    "speech": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "button",
+       "label": "Прослушать",
+       "action": "Settings(Speech(Preview))"
+      },
+      {
+       "role": "entry",
+       "label": "Привет! Так звучит голос NovaOS.",
+       "action": "Settings(Speech(Caret(SpeechPhrase, 0)))"
+      },
+      {
+       "role": "button",
+       "label": "Добавить ключ",
+       "action": "Settings(Speech(GoKey))"
+      },
+      {
+       "role": "button",
+       "label": "Голос",
+       "action": "Settings(Speech(Refresh))"
+      },
+      {
+       "role": "page tab",
+       "label": "Ключ",
+       "action": "Settings(Speech(Tab(3)))"
+      },
+      {
+       "role": "page tab",
+       "label": "Звучание",
+       "action": "Settings(Speech(Tab(2)))"
+      },
+      {
+       "role": "page tab",
+       "label": "Мои голоса",
+       "action": "Settings(Speech(Tab(1)))"
+      },
+      {
+       "role": "page tab",
+       "label": "Голоса",
+       "action": "Settings(Speech(Tab(0)))"
+      },
+      {
+       "role": "button",
+       "label": "X Grok Голоса xAI, 20 языков Нужен ключ",
+       "action": "Settings(Speech(Provider(2)))"
+      },
+      {
+       "role": "button",
+       "label": "O OpenAI Манера речи по описанию Нужен ключ",
+       "action": "Settings(Speech(Provider(1)))"
+      },
+      {
+       "role": "button",
+       "label": "S Soniox Свои голоса, 60+ языков Нужен ключ",
+       "action": "Settings(Speech(Provider(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "providers",
+      "providers[].name",
+      "providers[].tagline",
+      "providers[].glyph",
+      "providers[].colors",
+      "providers[].status",
+      "providers[].tone",
+      "provider",
+      "tabs",
+      "tab",
+      "panel",
+      "panel.Voices",
+      "panel.Voices.tiles",
+      "panel.Voices.filters",
+      "panel.Voices.filter",
+      "panel.Voices.page",
+      "panel.Voices.summary",
+      "panel.Voices.empty",
+      "panel.Voices.fix",
+      "panel.Voices.busy",
+      "panel.Voices.refresh",
+      "phrase",
+      "phrase.text",
+      "phrase.caret",
+      "phrase.anchor",
+      "phrase.focused",
+      "phrase.masked",
+      "phrase.placeholder",
+      "playing",
+      "note",
+      "note_tone"
+     ]
+    },
+    "speech/Ключ": {
+     "controls": [
+      {
+       "role": "button",
+       "label": "Прослушать",
+       "action": "Settings(Speech(Preview))"
+      },
+      {
+       "role": "entry",
+       "label": "Привет! Так звучит голос NovaOS.",
+       "action": "Settings(Speech(Caret(SpeechPhrase, 0)))"
+      },
+      {
+       "role": "button",
+       "label": "Вставить",
+       "action": "Settings(Speech(KeyPaste))"
+      },
+      {
+       "role": "entry",
+       "label": "Вставьте ключ API",
+       "action": "Settings(Speech(Caret(SpeechKey, 0)))"
+      },
+      {
+       "role": "page tab",
+       "label": "Ключ",
+       "action": "Settings(Speech(Tab(3)))"
+      },
+      {
+       "role": "page tab",
+       "label": "Звучание",
+       "action": "Settings(Speech(Tab(2)))"
+      },
+      {
+       "role": "page tab",
+       "label": "Мои голоса",
+       "action": "Settings(Speech(Tab(1)))"
+      },
+      {
+       "role": "page tab",
+       "label": "Голоса",
+       "action": "Settings(Speech(Tab(0)))"
+      },
+      {
+       "role": "button",
+       "label": "X Grok Голоса xAI, 20 языков Нужен ключ",
+       "action": "Settings(Speech(Provider(2)))"
+      },
+      {
+       "role": "button",
+       "label": "O OpenAI Манера речи по описанию Нужен ключ",
+       "action": "Settings(Speech(Provider(1)))"
+      },
+      {
+       "role": "button",
+       "label": "S Soniox Свои голоса, 60+ языков Нужен ключ",
+       "action": "Settings(Speech(Provider(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "via": "Settings(Speech(Tab(3)))"
+    },
+    "speech/Звучание": {
+     "controls": [
+      {
+       "role": "button",
+       "label": "Прослушать",
+       "action": "Settings(Speech(Preview))"
+      },
+      {
+       "role": "entry",
+       "label": "Привет! Так звучит голос NovaOS.",
+       "action": "Settings(Speech(Caret(SpeechPhrase, 0)))"
+      },
+      {
+       "role": "toggle button",
+       "label": "Агентам можно говорить",
+       "action": "Toggle(AgentsSpeak)",
+       "checked": true
+      },
+      {
+       "role": "button",
+       "label": "Сильно",
+       "action": "Settings(Speech(Duck(2)))"
+      },
+      {
+       "role": "button",
+       "label": "Слегка",
+       "action": "Settings(Speech(Duck(1)))"
+      },
+      {
+       "role": "button",
+       "label": "Нет",
+       "action": "Settings(Speech(Duck(0)))"
+      },
+      {
+       "role": "slider",
+       "label": "Скорость речи",
+       "action": "Slide(SpeechSpeed, RectF { x: 714.0, y: 285.0, w: 240.0, h: 22.0 })"
+      },
+      {
+       "role": "button",
+       "label": "ES",
+       "action": "Settings(Speech(Choice(Language, 5)))"
+      },
+      {
+       "role": "button",
+       "label": "FR",
+       "action": "Settings(Speech(Choice(Language, 4)))"
+      },
+      {
+       "role": "button",
+       "label": "DE",
+       "action": "Settings(Speech(Choice(Language, 3)))"
+      },
+      {
+       "role": "button",
+       "label": "UK",
+       "action": "Settings(Speech(Choice(Language, 2)))"
+      },
+      {
+       "role": "button",
+       "label": "EN",
+       "action": "Settings(Speech(Choice(Language, 1)))"
+      },
+      {
+       "role": "button",
+       "label": "RU",
+       "action": "Settings(Speech(Choice(Language, 0)))"
+      },
+      {
+       "role": "page tab",
+       "label": "Ключ",
+       "action": "Settings(Speech(Tab(3)))"
+      },
+      {
+       "role": "page tab",
+       "label": "Звучание",
+       "action": "Settings(Speech(Tab(2)))"
+      },
+      {
+       "role": "page tab",
+       "label": "Мои голоса",
+       "action": "Settings(Speech(Tab(1)))"
+      },
+      {
+       "role": "page tab",
+       "label": "Голоса",
+       "action": "Settings(Speech(Tab(0)))"
+      },
+      {
+       "role": "button",
+       "label": "X Grok Голоса xAI, 20 языков Нужен ключ",
+       "action": "Settings(Speech(Provider(2)))"
+      },
+      {
+       "role": "button",
+       "label": "O OpenAI Манера речи по описанию Нужен ключ",
+       "action": "Settings(Speech(Provider(1)))"
+      },
+      {
+       "role": "button",
+       "label": "S Soniox Свои голоса, 60+ языков Нужен ключ",
+       "action": "Settings(Speech(Provider(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "via": "Settings(Speech(Tab(2)))"
+    },
+    "speech/Мои голоса": {
+     "controls": [
+      {
+       "role": "button",
+       "label": "Прослушать",
+       "action": "Settings(Speech(Preview))"
+      },
+      {
+       "role": "entry",
+       "label": "Привет! Так звучит голос NovaOS.",
+       "action": "Settings(Speech(Caret(SpeechPhrase, 0)))"
+      },
+      {
+       "role": "button",
+       "label": "Новый голос",
+       "action": "Settings(Speech(CloneNew))"
+      },
+      {
+       "role": "page tab",
+       "label": "Ключ",
+       "action": "Settings(Speech(Tab(3)))"
+      },
+      {
+       "role": "page tab",
+       "label": "Звучание",
+       "action": "Settings(Speech(Tab(2)))"
+      },
+      {
+       "role": "page tab",
+       "label": "Мои голоса",
+       "action": "Settings(Speech(Tab(1)))"
+      },
+      {
+       "role": "page tab",
+       "label": "Голоса",
+       "action": "Settings(Speech(Tab(0)))"
+      },
+      {
+       "role": "button",
+       "label": "X Grok Голоса xAI, 20 языков Нужен ключ",
+       "action": "Settings(Speech(Provider(2)))"
+      },
+      {
+       "role": "button",
+       "label": "O OpenAI Манера речи по описанию Нужен ключ",
+       "action": "Settings(Speech(Provider(1)))"
+      },
+      {
+       "role": "button",
+       "label": "S Soniox Свои голоса, 60+ языков Нужен ключ",
+       "action": "Settings(Speech(Provider(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "via": "Settings(Speech(Tab(1)))"
+    },
+    "speech/Голоса": {
+     "controls": [
+      {
+       "role": "button",
+       "label": "Прослушать",
+       "action": "Settings(Speech(Preview))"
+      },
+      {
+       "role": "entry",
+       "label": "Привет! Так звучит голос NovaOS.",
+       "action": "Settings(Speech(Caret(SpeechPhrase, 0)))"
+      },
+      {
+       "role": "button",
+       "label": "Добавить ключ",
+       "action": "Settings(Speech(GoKey))"
+      },
+      {
+       "role": "button",
+       "label": "Голос",
+       "action": "Settings(Speech(Refresh))"
+      },
+      {
+       "role": "page tab",
+       "label": "Ключ",
+       "action": "Settings(Speech(Tab(3)))"
+      },
+      {
+       "role": "page tab",
+       "label": "Звучание",
+       "action": "Settings(Speech(Tab(2)))"
+      },
+      {
+       "role": "page tab",
+       "label": "Мои голоса",
+       "action": "Settings(Speech(Tab(1)))"
+      },
+      {
+       "role": "page tab",
+       "label": "Голоса",
+       "action": "Settings(Speech(Tab(0)))"
+      },
+      {
+       "role": "button",
+       "label": "X Grok Голоса xAI, 20 языков Нужен ключ",
+       "action": "Settings(Speech(Provider(2)))"
+      },
+      {
+       "role": "button",
+       "label": "O OpenAI Манера речи по описанию Нужен ключ",
+       "action": "Settings(Speech(Provider(1)))"
+      },
+      {
+       "role": "button",
+       "label": "S Soniox Свои голоса, 60+ языков Нужен ключ",
+       "action": "Settings(Speech(Provider(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "via": "Settings(Speech(Tab(0)))"
+    },
+    "screenshots": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "radio button",
+       "label": "60",
+       "action": "Settings(Screenshots(RecFps(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "30",
+       "action": "Settings(Screenshots(RecFps(0)))"
+      },
+      {
+       "role": "radio button",
+       "label": "10 с",
+       "action": "Settings(Screenshots(RecTimer(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "5 с",
+       "action": "Settings(Screenshots(RecTimer(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Нет",
+       "action": "Settings(Screenshots(RecTimer(0)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Оба",
+       "action": "Settings(Screenshots(RecSound(3)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Система",
+       "action": "Settings(Screenshots(RecSound(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Микрофон",
+       "action": "Settings(Screenshots(RecSound(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Без звука",
+       "action": "Settings(Screenshots(RecSound(0)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Другая…",
+       "action": "Settings(Screenshots(RecFolder(3)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Рабочий стол",
+       "action": "Settings(Screenshots(RecFolder(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Снимки экрана",
+       "action": "Settings(Screenshots(RecFolder(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Видео",
+       "action": "Settings(Screenshots(RecFolder(0)))"
+      },
+      {
+       "role": "toggle button",
+       "label": "Курсор на снимках",
+       "action": "Toggle(ShotCursor)",
+       "checked": false
+      },
+      {
+       "role": "toggle button",
+       "label": "Сразу в Разметку",
+       "action": "Toggle(ShotEditor)",
+       "checked": false
+      },
+      {
+       "role": "toggle button",
+       "label": "Миниатюра в углу",
+       "action": "Toggle(ShotThumbnail)",
+       "checked": true
+      },
+      {
+       "role": "toggle button",
+       "label": "В буфер обмена",
+       "action": "Toggle(ShotCopy)",
+       "checked": true
+      },
+      {
+       "role": "radio button",
+       "label": "10 с",
+       "action": "Settings(Screenshots(Timer(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "5 с",
+       "action": "Settings(Screenshots(Timer(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Нет",
+       "action": "Settings(Screenshots(Timer(0)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Другая…",
+       "action": "Settings(Screenshots(Folder(3)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Загрузки",
+       "action": "Settings(Screenshots(Folder(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Рабочий стол",
+       "action": "Settings(Screenshots(Folder(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Снимки экрана",
+       "action": "Settings(Screenshots(Folder(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "folders",
+      "folder",
+      "path",
+      "copy",
+      "thumbnail",
+      "editor",
+      "cursor",
+      "timer",
+      "record",
+      "record.folders",
+      "record.folder",
+      "record.path",
+      "record.sound",
+      "record.timer",
+      "record.fps",
+      "record.codec",
+      "record.cursor",
+      "record.frames",
+      "record.every",
+      "record.size"
+     ]
+    },
+    "monitors": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "toggle button",
+       "label": "Адаптивная частота",
+       "action": "Toggle(Vrr)",
+       "checked": false
+      },
+      {
+       "role": "radio button",
+       "label": "175 %",
+       "action": "Settings(Monitors(Scale(3)))"
+      },
+      {
+       "role": "radio button",
+       "label": "150 %",
+       "action": "Settings(Monitors(Scale(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "125 %",
+       "action": "Settings(Monitors(Scale(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "100 %",
+       "action": "Settings(Monitors(Scale(0)))"
+      },
+      {
+       "role": "radio button",
+       "label": "60 Гц",
+       "action": "Settings(Monitors(Refresh(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "144 Гц",
+       "action": "Settings(Monitors(Refresh(0)))"
+      },
+      {
+       "role": "radio button",
+       "label": "960×540",
+       "action": "Settings(Monitors(Resolution(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "1920×1080",
+       "action": "Settings(Monitors(Resolution(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "displays",
+      "displays.monitors",
+      "displays.monitor",
+      "displays.title",
+      "displays.subtitle",
+      "displays.sizes",
+      "displays.size",
+      "displays.refreshes",
+      "displays.refresh",
+      "displays.hz_note",
+      "displays.scales",
+      "displays.scale",
+      "displays.vrr",
+      "displays.vrr_note",
+      "displays.vrr_always",
+      "displays.size_colors",
+      "displays.refresh_colors",
+      "displays.trial",
+      "displays.trial_before",
+      "displays.trial_other"
+     ]
+    },
+    "terminal": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "radio button",
+       "label": "Вариант",
+       "action": "Settings(Terminal(Choose(Font, 4)))"
+      },
+      {
+       "role": "radio button",
+       "label": "JetBrains Mono NL",
+       "action": "Settings(Terminal(Choose(Font, 3)))"
+      },
+      {
+       "role": "radio button",
+       "label": "IBM Plex Mono",
+       "action": "Settings(Terminal(Choose(Font, 2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "DejaVu Sans Mono",
+       "action": "Settings(Terminal(Choose(Font, 1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "JetBrains Mono",
+       "action": "Settings(Terminal(Choose(Font, 0)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Быстро",
+       "action": "Settings(Terminal(Choose(TypingSpeed, 2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Обычно",
+       "action": "Settings(Terminal(Choose(TypingSpeed, 1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Медленно",
+       "action": "Settings(Terminal(Choose(TypingSpeed, 0)))"
+      },
+      {
+       "role": "toggle button",
+       "label": "Печать по буквам",
+       "action": "Toggle(TermTyping)",
+       "checked": false
+      },
+      {
+       "role": "toggle button",
+       "label": "Мигающий курсор",
+       "action": "Toggle(TermBlink)",
+       "checked": true
+      },
+      {
+       "role": "radio button",
+       "label": "Свободно",
+       "action": "Settings(Terminal(Choose(Spacing, 2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Обычно",
+       "action": "Settings(Terminal(Choose(Spacing, 1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Плотно",
+       "action": "Settings(Terminal(Choose(Spacing, 0)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Подчёркивание",
+       "action": "Settings(Terminal(Choose(Cursor, 2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Блок",
+       "action": "Settings(Terminal(Choose(Cursor, 1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Черта",
+       "action": "Settings(Terminal(Choose(Cursor, 0)))"
+      },
+      {
+       "role": "radio button",
+       "label": "16",
+       "action": "Settings(Terminal(Choose(Size, 6)))"
+      },
+      {
+       "role": "radio button",
+       "label": "14",
+       "action": "Settings(Terminal(Choose(Size, 5)))"
+      },
+      {
+       "role": "radio button",
+       "label": "13",
+       "action": "Settings(Terminal(Choose(Size, 4)))"
+      },
+      {
+       "role": "radio button",
+       "label": "12",
+       "action": "Settings(Terminal(Choose(Size, 3)))"
+      },
+      {
+       "role": "radio button",
+       "label": "11",
+       "action": "Settings(Terminal(Choose(Size, 2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "10,5",
+       "action": "Settings(Terminal(Choose(Size, 1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "9,5",
+       "action": "Settings(Terminal(Choose(Size, 0)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "fonts",
+      "font",
+      "size",
+      "cursor",
+      "spacing",
+      "blink",
+      "typing",
+      "typing_speed"
+     ]
+    },
+    "sounds": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "button",
+       "label": "Прослушать",
+       "action": "Settings(Sounds(Play(1)))"
+      },
+      {
+       "role": "button",
+       "label": "Нажатие",
+       "action": "Settings(Sounds(Menu(1, Sound)))"
+      },
+      {
+       "role": "button",
+       "label": "Общий набор",
+       "action": "Settings(Sounds(Menu(1, Set)))"
+      },
+      {
+       "role": "button",
+       "label": "Прослушать",
+       "action": "Settings(Sounds(Play(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Наведение",
+       "action": "Settings(Sounds(Menu(0, Sound)))"
+      },
+      {
+       "role": "button",
+       "label": "Общий набор",
+       "action": "Settings(Sounds(Menu(0, Set)))"
+      },
+      {
+       "role": "toggle button",
+       "label": "Звук печати системы",
+       "action": "Toggle(SoundsTypingOut)",
+       "checked": false
+      },
+      {
+       "role": "toggle button",
+       "label": "Печать в терминале",
+       "action": "Toggle(SoundsTyping)",
+       "checked": false
+      },
+      {
+       "role": "toggle button",
+       "label": "Щелчки при наведении",
+       "action": "Toggle(SoundsHover)",
+       "checked": true
+      },
+      {
+       "role": "slider",
+       "label": "Громкость звуков",
+       "action": "Slide(SoundsVolume, RectF { x: 714.0, y: 241.0, w: 240.0, h: 22.0 })"
+      },
+      {
+       "role": "radio button",
+       "label": "Стекло",
+       "action": "Settings(Sounds(Theme(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Лёгкий",
+       "action": "Settings(Sounds(Theme(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Мягкий",
+       "action": "Settings(Sounds(Theme(0)))"
+      },
+      {
+       "role": "toggle button",
+       "label": "Звуки интерфейса",
+       "action": "Toggle(Sounds)",
+       "checked": true
+      },
+      {
+       "role": "page tab",
+       "label": "Библиотека",
+       "action": "Settings(Sounds(Tab(1)))"
+      },
+      {
+       "role": "page tab",
+       "label": "События",
+       "action": "Settings(Sounds(Tab(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "on",
+      "volume",
+      "hover",
+      "typing",
+      "typing_out",
+      "theme",
+      "sounds",
+      "sounds[].name",
+      "sounds[].about",
+      "sounds[].heard",
+      "sounds[].set",
+      "sounds[].file",
+      "choices",
+      "sets",
+      "menu",
+      "reassigned",
+      "tab",
+      "library",
+      "library.dir",
+      "library.scanning",
+      "library.rows",
+      "library.total",
+      "library.heard",
+      "library.stars",
+      "library.filter",
+      "library.kinds",
+      "library.kind",
+      "library.events",
+      "library.event",
+      "library.now",
+      "library.menu",
+      "library.cur",
+      "library.cut",
+      "library.cut.lens",
+      "library.cut.len",
+      "library.cut.fade"
+     ]
+    },
+    "sounds/Библиотека": {
+     "controls": [
+      {
+       "role": "button",
+       "label": "Просто слушаю",
+       "action": "Settings(Sounds(LibMenu(Event)))"
+      },
+      {
+       "role": "button",
+       "label": "Открыть папку библиотеки",
+       "action": "Settings(Sounds(LibFolder))"
+      },
+      {
+       "role": "page tab",
+       "label": "Библиотека",
+       "action": "Settings(Sounds(Tab(1)))"
+      },
+      {
+       "role": "page tab",
+       "label": "События",
+       "action": "Settings(Sounds(Tab(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "via": "Settings(Sounds(Tab(1)))"
+    },
+    "sounds/События": {
+     "controls": [
+      {
+       "role": "button",
+       "label": "Прослушать",
+       "action": "Settings(Sounds(Play(1)))"
+      },
+      {
+       "role": "button",
+       "label": "Нажатие",
+       "action": "Settings(Sounds(Menu(1, Sound)))"
+      },
+      {
+       "role": "button",
+       "label": "Общий набор",
+       "action": "Settings(Sounds(Menu(1, Set)))"
+      },
+      {
+       "role": "button",
+       "label": "Прослушать",
+       "action": "Settings(Sounds(Play(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Наведение",
+       "action": "Settings(Sounds(Menu(0, Sound)))"
+      },
+      {
+       "role": "button",
+       "label": "Общий набор",
+       "action": "Settings(Sounds(Menu(0, Set)))"
+      },
+      {
+       "role": "toggle button",
+       "label": "Звук печати системы",
+       "action": "Toggle(SoundsTypingOut)",
+       "checked": false
+      },
+      {
+       "role": "toggle button",
+       "label": "Печать в терминале",
+       "action": "Toggle(SoundsTyping)",
+       "checked": false
+      },
+      {
+       "role": "toggle button",
+       "label": "Щелчки при наведении",
+       "action": "Toggle(SoundsHover)",
+       "checked": true
+      },
+      {
+       "role": "slider",
+       "label": "Громкость звуков",
+       "action": "Slide(SoundsVolume, RectF { x: 714.0, y: 241.0, w: 240.0, h: 22.0 })"
+      },
+      {
+       "role": "radio button",
+       "label": "Стекло",
+       "action": "Settings(Sounds(Theme(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Лёгкий",
+       "action": "Settings(Sounds(Theme(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Мягкий",
+       "action": "Settings(Sounds(Theme(0)))"
+      },
+      {
+       "role": "toggle button",
+       "label": "Звуки интерфейса",
+       "action": "Toggle(Sounds)",
+       "checked": true
+      },
+      {
+       "role": "page tab",
+       "label": "Библиотека",
+       "action": "Settings(Sounds(Tab(1)))"
+      },
+      {
+       "role": "page tab",
+       "label": "События",
+       "action": "Settings(Sounds(Tab(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "via": "Settings(Sounds(Tab(0)))"
+    },
+    "accounts": {
+     "sidebar": [
+      "Сети",
+      "Ввести ключ",
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "button",
+       "label": "Подключить",
+       "action": "Settings(Accounts(Telegram))"
+      },
+      {
+       "role": "button",
+       "label": "Добавить",
+       "action": "Settings(Accounts(AddServer))"
+      },
+      {
+       "role": "button",
+       "label": "Открыть",
+       "action": "Settings(Accounts(OpenDesktop))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "welcome",
+      "claude",
+      "claude.SignedIn",
+      "desktop",
+      "servers",
+      "voice",
+      "network",
+      "network.Connected"
+     ]
+    },
+    "agents": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "button",
+       "label": "Пока нет Gemini CLI, Grok, OpenCode — «Добавить агента» → «Своя команда ACP»",
+       "action": "Settings(Agents(Add))"
+      },
+      {
+       "role": "button",
+       "label": "Пока нет Ollama, vLLM, LM Studio, OpenRouter — «Добавить агента»",
+       "action": "Settings(Agents(Add))"
+      },
+      {
+       "role": "button",
+       "label": "Codex: Открыть",
+       "action": "Settings(Agents(Open(1)))"
+      },
+      {
+       "role": "button",
+       "label": "Claude: Открыть",
+       "action": "Settings(Agents(Open(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Добавить агента",
+       "action": "Settings(Agents(Add))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "rows",
+      "rows[].kind",
+      "rows[].title",
+      "rows[].line",
+      "rows[].status",
+      "rows[].tone",
+      "rows[].roles",
+      "rows[].main",
+      "rows[].own",
+      "rows[].sign_in",
+      "rows[].limits",
+      "addable",
+      "confirm",
+      "error",
+      "page",
+      "adding"
+     ]
+    },
+    "roles": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "button",
+       "label": "По умолчанию",
+       "action": "Settings(Roles(Menu(5, Effort)))"
+      },
+      {
+       "role": "button",
+       "label": "Быстрая",
+       "action": "Settings(Roles(Menu(5, Model)))"
+      },
+      {
+       "role": "button",
+       "label": "Как у чата",
+       "action": "Settings(Roles(Menu(5, Agent)))"
+      },
+      {
+       "role": "button",
+       "label": "По умолчанию",
+       "action": "Settings(Roles(Menu(4, Effort)))"
+      },
+      {
+       "role": "button",
+       "label": "По умолчанию",
+       "action": "Settings(Roles(Menu(4, Model)))"
+      },
+      {
+       "role": "button",
+       "label": "По умолчанию",
+       "action": "Settings(Roles(Menu(3, Effort)))"
+      },
+      {
+       "role": "button",
+       "label": "По умолчанию",
+       "action": "Settings(Roles(Menu(3, Model)))"
+      },
+      {
+       "role": "button",
+       "label": "По умолчанию",
+       "action": "Settings(Roles(Menu(3, Agent)))"
+      },
+      {
+       "role": "button",
+       "label": "Как у голоса",
+       "action": "Settings(Roles(Menu(2, Effort)))"
+      },
+      {
+       "role": "button",
+       "label": "Как у голоса",
+       "action": "Settings(Roles(Menu(2, Model)))"
+      },
+      {
+       "role": "button",
+       "label": "Как у голоса",
+       "action": "Settings(Roles(Menu(2, Agent)))"
+      },
+      {
+       "role": "button",
+       "label": "По умолчанию",
+       "action": "Settings(Roles(Menu(1, Effort)))"
+      },
+      {
+       "role": "button",
+       "label": "Быстрая",
+       "action": "Settings(Roles(Menu(1, Model)))"
+      },
+      {
+       "role": "button",
+       "label": "По умолчанию",
+       "action": "Settings(Roles(Menu(1, Agent)))"
+      },
+      {
+       "role": "button",
+       "label": "По умолчанию",
+       "action": "Settings(Roles(Menu(0, Effort)))"
+      },
+      {
+       "role": "button",
+       "label": "По умолчанию",
+       "action": "Settings(Roles(Menu(0, Model)))"
+      },
+      {
+       "role": "button",
+       "label": "По умолчанию",
+       "action": "Settings(Roles(Menu(0, Agent)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "rows",
+      "rows[].title",
+      "rows[].sub",
+      "rows[].agent",
+      "rows[].agent.items",
+      "rows[].agent.chosen",
+      "rows[].agent.fixed",
+      "rows[].model",
+      "rows[].model.items",
+      "rows[].model.chosen",
+      "rows[].model.fixed",
+      "rows[].effort",
+      "rows[].effort.items",
+      "rows[].effort.chosen",
+      "rows[].effort.fixed",
+      "rows[].fallback",
+      "rows[].fallback.items",
+      "rows[].fallback.chosen",
+      "rows[].fallback.fixed",
+      "menu"
+     ]
+    },
+    "limits": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "toggle button",
+       "label": "Продолжать после лимита",
+       "action": "Settings(Assistant(LimitResume(false)))",
+       "checked": true
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "rows",
+      "resume"
+     ]
+    },
+    "behavior": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "radio button",
+       "label": "novamac Свои права и входы; со следующего запуска. Оформление — как у вас",
+       "action": "Settings(Assistant(TestingAccount(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Моя учётная запись (demo) Ваши права; смена учётной записи — со следующего запуска",
+       "action": "Settings(Assistant(TestingAccount(0)))"
+      },
+      {
+       "role": "radio button",
+       "label": "20",
+       "action": "Settings(Assistant(TestingWorkspace(20)))"
+      },
+      {
+       "role": "radio button",
+       "label": "19",
+       "action": "Settings(Assistant(TestingWorkspace(19)))"
+      },
+      {
+       "role": "radio button",
+       "label": "18",
+       "action": "Settings(Assistant(TestingWorkspace(18)))"
+      },
+      {
+       "role": "radio button",
+       "label": "17",
+       "action": "Settings(Assistant(TestingWorkspace(17)))"
+      },
+      {
+       "role": "radio button",
+       "label": "16",
+       "action": "Settings(Assistant(TestingWorkspace(16)))"
+      },
+      {
+       "role": "radio button",
+       "label": "15",
+       "action": "Settings(Assistant(TestingWorkspace(15)))"
+      },
+      {
+       "role": "radio button",
+       "label": "14",
+       "action": "Settings(Assistant(TestingWorkspace(14)))"
+      },
+      {
+       "role": "radio button",
+       "label": "13",
+       "action": "Settings(Assistant(TestingWorkspace(13)))"
+      },
+      {
+       "role": "radio button",
+       "label": "12",
+       "action": "Settings(Assistant(TestingWorkspace(12)))"
+      },
+      {
+       "role": "radio button",
+       "label": "11",
+       "action": "Settings(Assistant(TestingWorkspace(11)))"
+      },
+      {
+       "role": "radio button",
+       "label": "10",
+       "action": "Settings(Assistant(TestingWorkspace(10)))"
+      },
+      {
+       "role": "radio button",
+       "label": "9",
+       "action": "Settings(Assistant(TestingWorkspace(9)))"
+      },
+      {
+       "role": "radio button",
+       "label": "8",
+       "action": "Settings(Assistant(TestingWorkspace(8)))"
+      },
+      {
+       "role": "radio button",
+       "label": "7",
+       "action": "Settings(Assistant(TestingWorkspace(7)))"
+      },
+      {
+       "role": "radio button",
+       "label": "6",
+       "action": "Settings(Assistant(TestingWorkspace(6)))"
+      },
+      {
+       "role": "radio button",
+       "label": "5",
+       "action": "Settings(Assistant(TestingWorkspace(5)))"
+      },
+      {
+       "role": "radio button",
+       "label": "4",
+       "action": "Settings(Assistant(TestingWorkspace(4)))"
+      },
+      {
+       "role": "radio button",
+       "label": "3",
+       "action": "Settings(Assistant(TestingWorkspace(3)))"
+      },
+      {
+       "role": "radio button",
+       "label": "2",
+       "action": "Settings(Assistant(TestingWorkspace(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "1",
+       "action": "Settings(Assistant(TestingWorkspace(1)))"
+      },
+      {
+       "role": "toggle button",
+       "label": "Уведомления",
+       "action": "Toggle(AgentNotices)",
+       "checked": true
+      },
+      {
+       "role": "radio button",
+       "label": "Slovenčina",
+       "action": "Settings(Assistant(Lang(3)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Українська",
+       "action": "Settings(Assistant(Lang(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "English",
+       "action": "Settings(Assistant(Lang(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Русский",
+       "action": "Settings(Assistant(Lang(0)))"
+      },
+      {
+       "role": "radio button",
+       "label": "В очередь",
+       "action": "Settings(Assistant(Follow(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Поправить сразу",
+       "action": "Settings(Assistant(Follow(0)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Сам, кроме рискованного",
+       "action": "Settings(Assistant(Autonomy(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Спрашивать",
+       "action": "Settings(Assistant(Autonomy(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "autonomy",
+      "follow",
+      "lang",
+      "notices",
+      "testing",
+      "testing.workspace",
+      "testing.accounts",
+      "testing.account"
+     ]
+    },
+    "security": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "toggle button",
+       "label": "Охрана",
+       "action": "Settings(Assistant(Guard(false)))",
+       "checked": true
+      },
+      {
+       "role": "toggle button",
+       "label": "Полный доступ к системе",
+       "action": "Settings(Assistant(FullAccess(false)))",
+       "checked": true
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "full_access",
+      "full_access.on",
+      "full_access.pending",
+      "guard"
+     ]
+    },
+    "summary": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "button",
+       "label": "Взять встроенный за основу",
+       "action": "Settings(Assistant(SummaryBuiltIn))"
+      },
+      {
+       "role": "entry",
+       "label": "Пусто — встроенный промпт: вводный абзац в одно–три предложения, «Сделано», «Пробле…",
+       "action": "Settings(Speech(Caret(SummaryPrompt, 0)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "prompt",
+      "prompt.text",
+      "prompt.caret",
+      "prompt.anchor",
+      "prompt.focused",
+      "prompt.masked",
+      "prompt.placeholder",
+      "own"
+     ]
+    },
+    "assistant_look": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "radio button",
+       "label": "Шрифт кода",
+       "action": "Settings(AssistantLook(Mono(4)))"
+      },
+      {
+       "role": "radio button",
+       "label": "JetBrains Mono NL",
+       "action": "Settings(AssistantLook(Mono(3)))"
+      },
+      {
+       "role": "radio button",
+       "label": "IBM Plex Mono",
+       "action": "Settings(AssistantLook(Mono(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "DejaVu Sans Mono",
+       "action": "Settings(AssistantLook(Mono(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "JetBrains Mono",
+       "action": "Settings(AssistantLook(Mono(0)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Просторно",
+       "action": "Settings(AssistantLook(Density(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Обычно",
+       "action": "Settings(AssistantLook(Density(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Компактно",
+       "action": "Settings(AssistantLook(Density(0)))"
+      },
+      {
+       "role": "slider",
+       "label": "Размер текста",
+       "action": "Slide(ChatTextSize, RectF { x: 694.0, y: 225.0, w: 260.0, h: 22.0 })"
+      },
+      {
+       "role": "radio button",
+       "label": "Шрифт: Классический",
+       "action": "Settings(AssistantLook(Font(3)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Шрифт: Спокойный",
+       "action": "Settings(AssistantLook(Font(2)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Шрифт: С засечками",
+       "action": "Settings(AssistantLook(Font(1)))"
+      },
+      {
+       "role": "radio button",
+       "label": "Шрифт: Обычный",
+       "action": "Settings(AssistantLook(Font(0)))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "font",
+      "size",
+      "monos",
+      "mono",
+      "density",
+      "zoom"
+     ]
+    },
+    "report": {
+     "sidebar": [
+      "Отчёт о системе",
+      "Терминал",
+      "Снимки и запись",
+      "Мышь и трекпад",
+      "Клавиатура",
+      "Мониторы",
+      "Стол и Док",
+      "Обои",
+      "Внешний вид",
+      "Звуки",
+      "Голос",
+      "Голосовой ввод",
+      "Bluetooth",
+      "Wi‑Fi",
+      "Аккаунты",
+      "Помощник Подписка и модели"
+     ],
+     "controls": [
+      {
+       "role": "button",
+       "label": "Отчёт о системе: Сформировать Markdown",
+       "action": "Settings(Report(Make))"
+      },
+      {
+       "role": "button",
+       "label": "Отчёт о системе: Создать issue",
+       "action": "Settings(Report(Issue))"
+      },
+      {
+       "role": "button",
+       "label": "Назад",
+       "action": "SettingsNav(Back)"
+      },
+      {
+       "role": "entry",
+       "label": "Поиск",
+       "action": "SettingsNav(Search(0))"
+      }
+     ],
+     "fields": [
+      "state",
+      "repo",
+      "folder"
+     ]
+    }
+   },
+   "search": {
+    "Claude Desktop": [
+     "Claude Desktop Аккаунты",
+     "Стол и Док"
+    ],
+    "Telegram": [
+     "Telegram Аккаунты",
+     "Аккаунты"
+    ],
+    "Wi‑Fi": [],
+    "Автономность": [
+     "Автономность Помощник",
+     "Поведение"
+    ],
+    "Агенты ACP": [
+     "Агенты ACP Агенты",
+     "Агенты"
+    ],
+    "Акцент": [
+     "Акцент Внешний вид",
+     "Внешний вид"
+    ],
+    "Без рук": [
+     "Без рук Голосовой ввод"
+    ],
+    "Быстрый голос": [
+     "Быстрый голос Роли",
+     "Роли"
+    ],
+    "В буфер обмена": [
+     "В буфер обмена Снимки и запись"
+    ],
+    "Верхняя панель": [
+     "Верхняя панель Стол и Док",
+     "Стол и Док"
+    ],
+    "Голос": [
+     "Голосовой ввод Vox Голосовой ввод",
+     "Быстрый голос Роли",
+     "Задачи голоса Роли",
+     "Голос",
+     "Голосовой ввод",
+     "Роли"
+    ],
+    "Голосовой ввод Vox": [
+     "Голосовой ввод Vox Голосовой ввод",
+     "Голосовой ввод"
+    ],
+    "Громкость": [
+     "Громкость Звуки",
+     "Звуки"
+    ],
+    "Движение": [
+     "Движение Обои"
+    ],
+    "Движок": [
+     "Движок Голосовой ввод"
+    ],
+    "Диктовка": [
+     "Диктовка Аккаунты",
+     "Голосовой ввод"
+    ],
+    "Диспетчер": [
+     "Диспетчер Роли",
+     "Роли"
+    ],
+    "Добавить агента": [
+     "Добавить агента Агенты"
+    ],
+    "Док": [
+     "Док Стол и Док",
+     "Стол и Док"
+    ],
+    "Естественная прокрутка": [
+     "Естественная прокр… Мышь и трекпад"
+    ],
+    "Задачи голоса": [
+     "Задачи голоса Роли"
+    ],
+    "Задержка": [
+     "Задержка Снимки и запись"
+    ],
+    "Звук": [
+     "Звук Снимки и запись",
+     "Звук печати системы Звуки",
+     "Набор звуков Звуки",
+     "Звуки интерфейса Звуки",
+     "Звуки"
+    ],
+    "Звук печати системы": [
+     "Звук печати системы Звуки"
+    ],
+    "Звуки интерфейса": [
+     "Звуки интерфейса Звуки"
+    ],
+    "Звёздная пыль": [
+     "Звёздная пыль Обои"
+    ],
+    "Интервал": [
+     "Интервал Терминал"
+    ],
+    "Кадров в секунду": [
+     "Кадров в секунду Снимки и запись"
+    ],
+    "Кадры для агентов": [
+     "Кадры для агентов Снимки и запись"
+    ],
+    "Касание как нажатие": [
+     "Касание как нажатие Мышь и трекпад"
+    ],
+    "Клавиша диктовки": [
+     "Клавиша диктовки Голосовой ввод"
+    ],
+    "Курсор": [
+     "Мигающий курсор Терминал",
+     "Курсор Терминал",
+     "Курсор на снимках Снимки и запись",
+     "Терминал"
+    ],
+    "Курсор на снимках": [
+     "Курсор на снимках Снимки и запись"
+    ],
+    "Локальные модели и серверы": [
+     "Локальные модели … Агенты"
+    ],
+    "Масштаб окна, %": [
+     "Масштаб окна, % Внешний вид",
+     "Внешний вид"
+    ],
+    "Мигающий курсор": [
+     "Мигающий курсор Терминал"
+    ],
+    "Миниатюра в углу": [
+     "Миниатюра в углу Снимки и запись"
+    ],
+    "Набор звуков": [
+     "Набор звуков Звуки"
+    ],
+    "Общие диалоги": [
+     "Общие диалоги Стол и Док"
+    ],
+    "Освободить место": [
+     "Освободить место Помощник"
+    ],
+    "Оформлять другие приложения": [
+     "Оформлять другие … Внешний вид"
+    ],
+    "Охрана": [
+     "Охрана Помощник",
+     "Безопасность"
+    ],
+    "Папка записей": [
+     "Папка записей Снимки и запись"
+    ],
+    "Папка снимков": [
+     "Папка снимков Снимки и запись"
+    ],
+    "Пауза до финализации": [
+     "Пауза до финализац… Голосовой ввод"
+    ],
+    "Переключение раскладки": [
+     "Переключение раск… Клавиатура"
+    ],
+    "Печать в терминале": [
+     "Печать в терминале Звуки"
+    ],
+    "Печать по буквам": [
+     "Печать по буквам Терминал"
+    ],
+    "Плотность": [
+     "Плотность Внешний вид",
+     "Внешний вид"
+    ],
+    "Подзадачи": [
+     "Подзадачи Роли",
+     "Роли"
+    ],
+    "Подписки": [
+     "Подписки Агенты",
+     "Агенты"
+    ],
+    "Полный доступ к системе": [
+     "Полный доступ к си… Помощник"
+    ],
+    "Порог удержания": [
+     "Порог удержания Голосовой ввод"
+    ],
+    "Правый клик двумя пальцами": [
+     "Правый клик двумя … Мышь и трекпад"
+    ],
+    "Продолжать после лимита": [
+     "Продолжать после … Лимиты"
+    ],
+    "Прозрачность": [
+     "Прозрачность Внешний вид",
+     "Уменьшить прозрач… Внешний вид",
+     "Внешний вид"
+    ],
+    "Размер": [
+     "Размер Терминал",
+     "Размер увеличения Стол и Док",
+     "Размер текста Внешний вид",
+     "Внешний вид"
+    ],
+    "Размер текста": [
+     "Размер текста Внешний вид",
+     "Внешний вид"
+    ],
+    "Размер увеличения": [
+     "Размер увеличения Стол и Док"
+    ],
+    "Размытие": [
+     "Размытие Внешний вид",
+     "Внешний вид"
+    ],
+    "Раскладка сейчас": [
+     "Раскладка сейчас Клавиатура"
+    ],
+    "Сбросить": [
+     "Сбросить Итог чата"
+    ],
+    "Свой промпт": [
+     "Свой промпт Итог чата"
+    ],
+    "Свой сервер моделей": [
+     "Свой сервер моделей Аккаунты"
+    ],
+    "Серверы моделей": [
+     "Серверы моделей Помощник"
+    ],
+    "Скорость печати": [
+     "Скорость печати Терминал"
+    ],
+    "Скорость прокрутки": [
+     "Скорость прокрутки Мышь и трекпад"
+    ],
+    "Скорость указателя": [
+     "Скорость указателя Мышь и трекпад"
+    ],
+    "Словарь": [
+     "Словарь Голосовой ввод"
+    ],
+    "Служебная модель": [
+     "Служебная модель Роли"
+    ],
+    "Смена стола": [
+     "Смена стола Внешний вид"
+    ],
+    "Создать issue": [
+     "Создать issue Отчёт о системе"
+    ],
+    "Сочетания клавиш": [
+     "Сочетания клавиш Клавиатура",
+     "Сочетания"
+    ],
+    "Сформировать Markdown": [
+     "Сформировать Mark… Отчёт о системе"
+    ],
+    "Тайлинг для новых окон": [
+     "Тайлинг для новых … Стол и Док"
+    ],
+    "Трекпад молчит при наборе": [
+     "Трекпад молчит при… Мышь и трекпад"
+    ],
+    "Уведомления": [
+     "Уведомления Помощник",
+     "Поведение"
+    ],
+    "Увеличение": [
+     "Увеличение Стол и Док",
+     "Стол и Док"
+    ],
+    "Уменьшить прозрачность": [
+     "Уменьшить прозрач… Внешний вид"
+    ],
+    "Управление музыкой": [
+     "Управление музыкой Стол и Док"
+    ],
+    "Ускорение указателя": [
+     "Ускорение указателя Мышь и трекпад"
+    ],
+    "Чаты": [
+     "Чаты Роли",
+     "Роли"
+    ],
+    "Что войдёт в отчёт": [
+     "Что войдёт в отчёт Отчёт о системе"
+    ],
+    "Шрифт кода": [
+     "Шрифт кода Внешний вид",
+     "Внешний вид"
+    ],
+    "Шрифт переписки": [
+     "Шрифт переписки Внешний вид",
+     "Внешний вид"
+    ],
+    "Щелчки при наведении": [
+     "Щелчки при наведе… Звуки"
+    ],
+    "Язык": [
+     "Языки Клавиатура",
+     "Язык Помощник",
+     "Клавиатура",
+     "Поведение"
+    ],
+    "Языки": [
+     "Языки Клавиатура"
+    ]
+   }
+  },
+  "assistant": {
+   "pages": {
+    "agents": {
+     "sidebar": [],
+     "controls": []
+    },
+    "roles": {
+     "sidebar": [],
+     "controls": []
+    },
+    "limits": {
+     "sidebar": [],
+     "controls": []
+    },
+    "assistant_look": {
+     "sidebar": [],
+     "controls": []
+    },
+    "behavior": {
+     "sidebar": [],
+     "controls": []
+    },
+    "summary": {
+     "sidebar": [],
+     "controls": []
+    },
+    "security": {
+     "sidebar": [],
+     "controls": []
+    },
+    "speech": {
+     "sidebar": [],
+     "controls": []
+    }
+   },
+   "search": null
+  }
+ },
+ "theme": "light"
+}

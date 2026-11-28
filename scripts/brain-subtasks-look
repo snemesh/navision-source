@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Frames of a chat's own subtasks (`docs/system-brain/subtasks.md`) on a
+headless NovaOS with `fake_agentd --dispatcher --subtasks`: the chat
+«Добавь экспорт истории в CSV» with its subtasks under it in the sidebar,
+its conversation (the steps that started them, the news that woke it),
+and «Задачи» with the tree — the review by Codex waiting for a
+permission puts the whole tree among «Ждут вас». Each in the light and
+the dark theme; the page's rows, as a screen reader gets them, are
+printed.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/brain-subtasks-look [--themes light,dark] OUT_DIR
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1), dbus-run-session
+and gdbus.
+"""
+
+import os
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import Desk, own_session_bus  # noqa: E402
+
+DESK = (1700, 1000)
+WINDOW = (30, 40, 1640, 940)
+CHAT = "Добавь экспорт истории в CSV"
+REVIEW = "Ревью экспорта в CSV"
+
+
+def scene(theme, out):
+    from brain_desk import Brain
+    home = tempfile.mkdtemp(prefix="brain-subtasks-")
+    os.makedirs(os.path.join(home, "projects", "NovaOS"))
+    env = {"HOME": home, "NOVA_LANG": "ru"}
+    with Desk("bs%d%s" % (os.getpid(), theme[0]), out, size=DESK, settings={"theme": theme, "dust": False}, env=env) as d:
+        b = Brain(d, dispatcher=True, extra=["--subtasks"])
+        if not b.open(["--session", "30"]):
+            raise SystemExit("the window did not open")
+        b.place(*WINDOW)
+        win = b.window()["id"]
+
+        def shot(name):
+            d.ctl("pointer", 1600, 980)
+            d.settle()
+            d.shot("%s-%s" % (name, theme), "--window", win, "--frame")
+
+        nodes, ok = b.wait_nodes(lambda ns: any(n.name == REVIEW for n in ns))
+        print("  %s: sidebar has the review: %s" % (theme, ok))
+        shot("s1-chat")
+        entry = next((n for n in b.nodes() if n.name == "Задачи"), None)
+        if entry is None:
+            raise SystemExit("no «Задачи» in the sidebar")
+        d.click(*entry.centre)
+        row = "Открыть задачу «%s»" % REVIEW
+        nodes, ok = b.wait_nodes(lambda ns: any(n.name == row for n in ns))
+        print("  %s: the page has the review: %s" % (theme, ok))
+        b.wait_nodes(lambda ns: any(n.name.startswith("Разрешить задаче «%s»" % REVIEW) for n in ns))
+        for n in b.nodes():
+            if n.name.startswith("Открыть задачу"):
+                print("   ", n.name, "|", n.description)
+        shot("s2-tasks")
+
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = args[0] if args else tempfile.mkdtemp(prefix="brain-subtasks-look-")
+    own_session_bus()
+    for t in themes:
+        scene(t, out)
+    print(out)
+
+
+if __name__ == "__main__":
+    main()

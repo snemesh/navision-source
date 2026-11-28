@@ -1,0 +1,35 @@
+[package]
+name = "nova-editor-app"
+description = "NovaOS's text editor window («Редактор», nova-editor): its own Wayland client on nova-app with nova-edit's macOS-like editing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nova-editor"
+path = "src/main.rs"
+
+[dependencies]
+nova-log.workspace = true
+nova-paths.workspace = true
+nova-panic.workspace = true
+nova-anim.workspace = true
+nova-app = { path = "../nova-app" }
+nova-edit.workspace = true
+nova-format.workspace = true
+nova-launch.workspace = true
+nova-paint.workspace = true
+nova-pick = { path = "../nova-pick" }
+nova-syntax.workspace = true
+nova-text.workspace = true
+nova-theme.workspace = true
+libc = "0.2"
+tracing.workspace = true
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+# The prints of its windows (`nova_app::prints`), for its tests only.
+nova-app = { path = "../nova-app", features = ["prints"] }
+
+[lints]
+workspace = true

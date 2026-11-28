@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Every check of Settings v2 (docs/test-plan/settings-v2.md, §28) in one
+run, compared with the baseline taken on main before the threads merged
+(docs/test-baseline/settings-v2/results.json).
+
+    cargo build --release --workspace --bins
+    scripts/check-settings-v2 [--skip-build] [--only "CHECK ..."] [--record] OUT_DIR
+
+The checks run one at a time (several judge wakeups at rest, beside one
+another they lie); a failed one runs once more (`check-rework`'s rule:
+other sessions load the build server). Then OUT_DIR/report.md: a check
+green in the baseline that fails now is a regression; one red in the
+baseline is named with its issue and is no regression; a check new since
+the baseline must pass or skip. The light and the dark inventory are two
+entries (`check-settings-inventory`, `check-settings-inventory:dark`).
+`--record` writes the results as the baseline (on main, before merging).
+Without --skip-build it builds the workspace's release binaries first
+(cargo, in this checkout's target/ or $CARGO_TARGET_DIR).
+"""
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(SCRIPTS)
+BASE = os.path.join(ROOT, "docs", "test-baseline", "settings-v2", "results.json")
+
+
+def load_script(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(SCRIPTS, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+rework = load_script("check-rework")
+
+# The checks of §28, in the order they run: what the threads own and the
+# new ones of this plan. (name, extra arguments).
+CHECKS = [
+    ("check-settings-app", []), ("check-settings-socket", []), ("check-settings-blink", []),
+    ("check-accounts", []), ("check-accounts-brain", []), ("check-bluetooth", []),
+    ("check-sound-programs", []), ("check-voice-settings", []), ("check-key-repeat", []),
+    ("check-key-access", []), ("check-wifi", []), ("check-outputs", []),
+    ("check-tiling-layouts", []), ("check-settings-nav", []),
+    ("check-settings-inventory", []), ("check-settings-inventory:dark", ["--theme", "dark"]),
+]
+
+
+def run(name, extra, out):
+    script = name.split(":")[0]
+    if not os.path.exists(os.path.join(SCRIPTS, script)):
+        print("  %s … missing (not merged yet)" % name, flush=True)
+        return {"status": "missing", "secs": 0, "why": "scripts/%s is not in this checkout" % script}
+    # A second run of one script (the dark inventory) gets a folder of its own.
+    return rework.run_check(script, out if ":" not in name else os.path.join(out, name.split(":")[1]), extra)
+
+
+def report(res, base, out):
+    lines = ["# Настройки v2 (§28): прогон против базы", "",
+             "База: %s. Регрессия — зелёная в базе проверка упала дважды." % base.get("commit", "—"), "",
+             "| Проверка | База | Сейчас | Итог | Почему |", "|---|---|---|---|---|"]
+    regressions = 0
+    for name, r in res["checks"].items():
+        b = base.get("checks", {}).get(name, {})
+        was, now = b.get("status", "—"), r["status"]
+        if was in ("pass", "flaky") and now in ("fail", "hung", "missing"):
+            verdict, regressions = "**регрессия**", regressions + 1
+        elif was in ("fail", "hung"):
+            verdict = "красная в базе (%s)" % (b.get("issue") or "issue не назван")
+        elif was in ("—", "missing", "skip") and now in ("fail", "hung"):
+            verdict, regressions = "**новая красная**", regressions + 1
+        else:
+            verdict = "ok"
+        why = (r.get("why") or "").replace("|", "\\|")[:200]
+        lines.append("| `%s` | %s | %s | %s | %s |" % (name, was, now, verdict, why))
+    lines += ["", "Регрессий: %d." % regressions, ""]
+    with open(os.path.join(out, "report.md"), "w") as f:
+        f.write("\n".join(lines))
+    return regressions
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--skip-build", action="store_true")
+    p.add_argument("--only", default="")
+    p.add_argument("--record", action="store_true")
+    p.add_argument("--commit", help="the commit the binaries were built from, when not this checkout's HEAD (a baseline built in a slot)")
+    p.add_argument("out")
+    args = p.parse_args()
+    out = os.path.abspath(args.out)
+    os.makedirs(out, exist_ok=True)
+    if not args.skip_build:
+        code = subprocess.call(["cargo", "build", "--release", "--workspace", "--bins"], cwd=ROOT)
+        if code:
+            sys.exit("the build failed (%d)" % code)
+    only = set(args.only.split())
+    commit = args.commit or subprocess.run(["git", "rev-parse", "--short=8", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    res = {"commit": commit, "date": time.strftime("%Y-%m-%d %H:%M"), "load": os.getloadavg()[0], "checks": {}}
+    for name, extra in CHECKS:
+        if only and name not in only:
+            continue
+        res["checks"][name] = run(name, extra, out)
+    with open(os.path.join(out, "results.json"), "w") as f:
+        json.dump(res, f, ensure_ascii=False, indent=1)
+    if args.record:
+        with open(BASE, "w") as f:
+            json.dump(res, f, ensure_ascii=False, indent=1)
+            f.write("\n")
+        print("baseline written: %s" % BASE)
+        return
+    base = {}
+    if os.path.exists(BASE):
+        with open(BASE) as f:
+            base = json.load(f)
+    bad = report(res, base, out)
+    print("report: %s — %d regression(s)" % (os.path.join(out, "report.md"), bad))
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main()

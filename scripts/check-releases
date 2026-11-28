@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that installing NovaOS never removes the release the session runs
+from (docs/ROOT.md, stage 3; docs/UPDATES.md), without root and without a
+build: scripts/install-base --dry-run installs a tiny checkout (manifests of
+nova-comp, nova-hold and nova-polkit-agent whose "programs" are copies of
+bash: coreutils' sleep may be one program that goes by its name) into a temporary /usr/lib/novaos stand-in.
+
+- three installs in a row while a "compositor" runs from the first release:
+  its folder stays, its program still starts (what «Стол агента» does with
+  /proc/self/exe), and the install says why it stays;
+- once nothing runs from it, the next install removes it;
+- `install-base prune` keeps `current`, `previous` and every release a
+  process holds by its program, a mapped library, an open file (a shell
+  reading scripts/nova-session) or a program already deleted; the rest goes.
+
+    scripts/check-releases
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import exec_ready  # noqa: E402
+INSTALL = os.path.join(ROOT, "scripts", "install-base")
+TMP = tempfile.mkdtemp(prefix="check-releases-", dir=os.environ.get("CLAUDE_CODE_TMPDIR") or None)
+DEST = os.path.join(TMP, "novaos")
+RELEASES = os.path.join(DEST, "releases")
+BASH = shutil.which("bash")
+# A copy of bash says that it runs (the line `start` waits for) and waits,
+# asleep, until the check ends it (it ends every one it starts); 600 s only
+# so a check killed midway leaves nothing for long.
+HOLD = ["-c", "echo; read -t 600 x <> <(:)"]
+failures = []
+procs = []
+
+
+def check(ok, what, detail=""):
+    print(("  ok    " if ok else "  FAIL  ") + what + ("" if ok or not detail else "\n        " + str(detail).replace("\n", "\n        ")))
+    if not ok:
+        failures.append(what)
+
+
+def run(*argv, cwd=None, ok=True):
+    p = subprocess.run(list(argv), cwd=cwd, capture_output=True, text=True)
+    if ok and p.returncode != 0:
+        raise SystemExit("%s failed (%d):\n%s%s" % (" ".join(argv), p.returncode, p.stdout, p.stderr))
+    return p
+
+
+def git(*args):
+    return run("git", "-c", "user.name=check-releases", "-c", "user.email=check-releases@localhost", *args, cwd=CO).stdout.strip()
+
+
+def install(*args):
+    return run(INSTALL, "--dry-run", DEST, *args, ok=False)
+
+
+def releases():
+    return sorted(os.listdir(RELEASES))
+
+
+def start(*argv):
+    """A program that holds its release, started and already running as
+    itself: right after Popen its /proc/PID/exe may still be this Python's
+    (#2463), and a script has not opened its files yet."""
+    p = exec_ready.start(argv)
+    procs.append(p)
+    return p
+
+
+def stop(p):
+    p.kill()
+    p.wait()
+
+
+def writable(path):
+    """Root's copy is read-only for others; this user owns the stand-in."""
+    for d, dirs, files in os.walk(path):
+        for name in [d] + [os.path.join(d, f) for f in files]:
+            if not os.path.islink(name):
+                os.chmod(name, os.lstat(name).st_mode | 0o200)
+
+
+# --- a checkout with the three programs install-base insists on
+CO = os.path.join(TMP, "checkout")
+os.makedirs(CO)
+run("git", "init", "-q", "-b", "main", CO)
+for crate in ("nova-comp", "nova-hold", "nova-polkit-agent"):
+    os.makedirs(os.path.join(CO, "crates", crate, "src"))
+    with open(os.path.join(CO, "crates", crate, "Cargo.toml"), "w") as f:
+        f.write('[package]\nname = "%s"\n' % crate)
+    with open(os.path.join(CO, "crates", crate, "src", "main.rs"), "w") as f:
+        f.write("fn main() {}\n")
+for d in ("scripts", "session", "design"):
+    os.makedirs(os.path.join(CO, d))
+    with open(os.path.join(CO, d, "README"), "w") as f:
+        f.write("check-releases\n")
+with open(os.path.join(CO, "scripts", "nova-session"), "w") as f:
+    f.write("#!/bin/sh\n")
+with open(os.path.join(CO, ".gitignore"), "w") as f:
+    f.write("target/\n")
+os.makedirs(os.path.join(CO, "target", "release"))
+for b in run(INSTALL, "--bins", CO).stdout.split():
+    shutil.copy(BASH, os.path.join(CO, "target", "release", b))
+
+
+def commit(n):
+    """A new merged main: what promote installs."""
+    with open(os.path.join(CO, "scripts", "nova-session"), "w") as f:
+        f.write("#!/bin/sh\n# %d\n" % n)
+    git("add", "-A")
+    git("commit", "-q", "-m", "release %d" % n)
+    sha = git("rev-parse", "HEAD")
+    git("update-ref", "refs/remotes/origin/main", sha)
+    return sha
+
+
+try:
+    print("promote twice while the session runs")
+    first = commit(1)
+    p = install(CO)
+    check(p.returncode == 0 and releases() == [first], "the first install", p.stdout + p.stderr)
+    comp = os.path.join(RELEASES, first, "target", "release", "nova-comp")
+    session = start(comp, *HOLD)
+    exe = os.readlink("/proc/%d/exe" % session.pid)
+    check(exe == comp, "the session's compositor runs from it", "/proc/%d/exe is %s, not %s" % (session.pid, exe, comp))
+    commit(2)
+    p2 = install(CO)
+    writable(DEST)
+    third = commit(3)
+    p3 = install(CO)
+    check(p2.returncode == 0 and p3.returncode == 0, "two more installs", p2.stderr + p3.stderr)
+    check(os.readlink(os.path.join(DEST, "current")) == "releases/" + third and os.readlink(os.path.join(DEST, "previous")) == "releases/" + git("rev-parse", "HEAD~1"),
+          "current and previous are the new ones")
+    check(first in releases(), "the running session's release stays", releases())
+    check(("Оставляю " + first) in p3.stdout, "and the install says why", p3.stdout)
+    desk = run(comp, "-c", "exit 0", ok=False)
+    check(desk.returncode == 0, "its program still starts (the agent desk's nova-comp)", desk.stderr)
+    check(not os.readlink("/proc/%d/exe" % session.pid).endswith(" (deleted)"), "nothing of it was deleted under it")
+    check(len(releases()) == 3, "older ones still go: only current, previous and the running one", releases())
+    stop(session)
+    writable(DEST)
+    fourth = commit(4)
+    p = install(CO)
+    check(p.returncode == 0 and first not in releases() and releases() == sorted([fourth, third]),
+          "after the restart (nothing runs from it) the next install removes it", releases())
+
+    print("prune")
+    writable(DEST)
+    fake = {}
+    for name in ("aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff"):
+        fake[name] = os.path.join(RELEASES, name)
+        os.makedirs(os.path.join(fake[name], "target", "release"))
+        os.makedirs(os.path.join(fake[name], "scripts"))
+    os.makedirs(os.path.join(RELEASES, ".new.1"))
+    for name, link in (("dddd", "current"), ("cccc", "previous")):
+        os.remove(os.path.join(DEST, link))
+        os.symlink("releases/" + name, os.path.join(DEST, link))
+    # aaaa: a program; bbbb: a shell reading its script; eeee: a program deleted under it.
+    shutil.copy(BASH, os.path.join(fake["aaaa"], "target", "release", "nova-comp"))
+    start(os.path.join(fake["aaaa"], "target", "release", "nova-comp"), *HOLD)
+    script = os.path.join(fake["bbbb"], "scripts", "nova-session")
+    with open(script, "w") as f:
+        f.write("#!/bin/sh\nexec 3<\"$0\"\nexec %s -c '%s'\n" % (BASH, HOLD[1]))
+    start("sh", script)
+    gone = os.path.join(fake["eeee"], "target", "release", "nova-voxd")
+    shutil.copy(BASH, gone)
+    held = start(gone, *HOLD)
+    os.remove(gone)
+    exe = os.readlink("/proc/%d/exe" % held.pid)
+    check(exe.endswith(" (deleted)"), "a program deleted while it runs", "/proc/%d/exe is %s" % (held.pid, exe))
+    p = install("prune")
+    check(p.returncode == 0, "install-base prune", p.stdout + p.stderr)
+    left = [r for r in releases() if len(r) == 4]
+    check(left == ["aaaa", "bbbb", "cccc", "dddd", "eeee"], "current, previous and the ones in use stay; ffff goes", left)
+    check(".new.1" not in releases(), "an install's leftovers go", releases())
+    for p_ in procs:
+        if p_.poll() is None:
+            stop(p_)
+    p = install("prune")
+    left = [r for r in releases() if len(r) == 4]
+    check(p.returncode == 0 and left == ["cccc", "dddd"], "nothing runs: only current and previous stay", left)
+finally:
+    for p_ in procs:
+        if p_.poll() is None:
+            stop(p_)
+    writable(TMP)
+    shutil.rmtree(TMP, ignore_errors=True)
+
+if failures:
+    print("%d failed" % len(failures))
+    sys.exit(1)
+print("all passed")

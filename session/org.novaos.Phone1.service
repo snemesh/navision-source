@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.novaos.Phone1
+Exec=/usr/local/libexec/nova-phone-authd
+User=root
+SystemdService=nova-phone-authd.service

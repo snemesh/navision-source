@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Settings over the control socket, as the Settings app uses it: a
+section's model by its key, watched for changes; a control's action done
+as a click; nothing pushed while nothing changes.
+
+On a headless NovaOS of its own:
+- `settings_model` of every section's key → a `settings_model` reply of
+  that section; an unknown key → an error naming the keys there are;
+- a client watching Стол и Док hears `settings_changed` with the new
+  value after another client's `settings_action` turns «Тайлинг» over, and
+  the value is in settings.json;
+- the watcher hears nothing more while nothing changes, and the
+  compositor wakes no more often than with no watcher at all;
+- `watch: false` ends the watch: another change pushes nothing;
+- a Settings app that goes away while «Изменить клавишу диктовки» waits
+  for a key ends the capture with it: the next key anywhere stays a key.
+
+    cargo build --release --workspace --bins --examples
+    scripts/check-settings-socket [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/), NOVA_COMP and
+NOVA_CTL override them. Needs a GPU render node. The desktop runs in a
+private XDG_RUNTIME_DIR and config home: the desktop on the monitor is never
+touched.
+"""
+
+import json
+import os
+import socket
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import UI_WAIT, Checks, Desk, proc_wakeups, wait_for  # noqa: E402
+
+KEYS = ["appearance", "wallpaper", "dock", "mouse", "wifi", "bluetooth", "keyboard", "shortcuts",
+        "assistant", "voice", "speech", "screenshots", "monitors", "terminal", "sounds", "accounts", "report",
+        "focus", "power"]
+# How long a watcher listens for nothing: long enough for several of the
+# compositor's paced checks (16 ms) to have run had anything been due.
+QUIET = 2.0
+# What a watcher may add to nova-comp's context switches in QUIET with
+# nothing happening, over the same time without one (the headless backend
+# has a clock of its own, hundreds a second): noise, a quarter more and a
+# little; a check that polled on its 16 ms pace would add 120 and more.
+QUIET_EXTRA = (1.25, 40)
+
+
+class Conn:
+    """One connection: a JSON line out, lines back."""
+
+    def __init__(self, path):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(UI_WAIT)
+        self.sock.connect(path)
+        self.file = self.sock.makefile("rb")
+
+    def ask(self, req):
+        self.sock.sendall(json.dumps(req).encode() + b"\n")
+        return self.read()
+
+    def read(self, wait=UI_WAIT):
+        """The next line, or None when none came within `wait` seconds."""
+        self.sock.settimeout(wait)
+        try:
+            line = self.file.readline()
+        except (socket.timeout, OSError):
+            return None
+        return json.loads(line) if line else None
+
+    def close(self):
+        self.file.close()
+        self.sock.close()
+
+
+def settings_json(d):
+    with open(os.path.join(d.config, "nova", "settings.json")) as f:
+        return json.load(f)
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="settings-socket-")
+    checks = Checks()
+    with Desk("settings-socket", out, settings={"theme": "light", "dust": False, "autotile": False}) as d:
+        path = os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket)
+        watcher, actor = Conn(path), Conn(path)
+        time.sleep(QUIET)
+        start = proc_wakeups(d.comp.pid)
+        time.sleep(QUIET)
+        baseline = proc_wakeups(d.comp.pid) - start
+        print("        nova-comp at rest without a watcher: %d switches in %.0f s" % (baseline, QUIET))
+        for key in KEYS:
+            r = actor.ask({"op": "settings_model", "section": key})
+            checks.check(r and r.get("kind") == "settings_model" and r["model"].get("section") == key, "settings_model of %s is its own" % key)
+        r = actor.ask({"op": "settings_model", "section": "desktop"})
+        checks.check(r and r.get("kind") == "settings_model" and r["model"].get("section") == "dock", "an older key finds its section: desktop → %s" % (r or {}).get("model", {}).get("section"))
+        r = actor.ask({"op": "settings_model", "section": "notifications"})
+        checks.check(r and r.get("kind") == "error" and "wifi" in r.get("message", ""), "an unknown section is refused with the keys: %s" % (r or {}).get("message"))
+
+        r = watcher.ask({"op": "settings_model", "section": "dock", "watch": True})
+        before = r["model"]["model"]["autotile"] if r and r.get("kind") == "settings_model" else None
+        checks.check(before is False, "Стол и Док: «Тайлинг» off to start")
+        r = actor.ask({"op": "settings_action", "action": {"Toggle": "Autotile"}})
+        checks.check(r and r.get("kind") == "ok", "the toggle is done: %s" % r)
+        ev = watcher.read()
+        model = ev and ev.get("kind") == "event" and ev["event"].get("type") == "settings_changed" and ev["event"]["model"]
+        checks.check(bool(model) and model.get("section") == "dock" and model["model"]["autotile"] is True, "the watcher hears the new value: %s" % ev)
+        checks.check(wait_for(lambda: settings_json(d).get("autotile") is True, limit=UI_WAIT) is not None, "settings.json keeps it")
+
+        start = proc_wakeups(d.comp.pid)
+        quiet = watcher.read(wait=QUIET)
+        switches = proc_wakeups(d.comp.pid) - start
+        checks.check(quiet is None, "nothing pushed while nothing changes: %s" % quiet)
+        most = baseline * QUIET_EXTRA[0] + QUIET_EXTRA[1]
+        checks.check(switches <= most, "a watcher wakes nova-comp no more: %d switches in %.0f s, %d without one" % (switches, QUIET, baseline))
+
+        watcher.ask({"op": "settings_model", "section": "dock", "watch": False})
+        actor.ask({"op": "settings_action", "action": {"Toggle": "Autotile"}})
+        late = watcher.read(wait=QUIET)
+        checks.check(late is None, "no watch, no event: %s" % late)
+        watcher.close()
+
+        # The Settings app closes (or dies) in the middle of capturing the
+        # dictation key: the capture goes with it.
+        def capturing():
+            r = actor.ask({"op": "settings_model", "section": "voice"})
+            return r and r.get("kind") == "settings_model" and r["model"]["model"].get("capturing")
+        app = Conn(path)
+        app.ask({"op": "settings_model", "section": "voice", "watch": True})
+        actor.ask({"op": "settings_action", "action": {"Voice": "CaptureTrigger"}})
+        checks.check(capturing() is True, "Диктовка: the key capture waits for a key")
+        app.close()
+        checks.check(wait_for(lambda: capturing() is False, limit=UI_WAIT) is not None, "the app gone, no key capture is left behind")
+        actor.close()
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

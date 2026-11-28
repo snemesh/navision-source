@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check that NovaOS's own apps (nova-app) show a fresh frame after the
+compositor resized them, against a headless NovaOS.
+
+«Файлы», «Редактор» and a test client are opened one after another; then,
+a few times: each window is focused in turn and the pointer crosses each
+app (both make an app draw a frame that changes nothing), and `nova-ctl
+tile` tiles the desktop or lets it float again. Once the desktop settled,
+every app window is shot (`nova-ctl screenshot --window`). The shot must be
+what the app draws at that size: it is compared with a shot of the same
+window after the app redrew all of itself (the theme to dark and back:
+every colour changes, so the whole window is drawn anew).
+
+What it catches: a frame that changed nothing left EGL's back buffer taken
+and not swapped; Mesa then resizes the window's buffer only after the next
+swap, so the first frame at the new size went into a buffer of the old
+size — the old picture squeezed, doubled, or a grey band — and an idle app
+kept it until clicked (crates/nova-app/src/gl.rs, `Damage::changed`).
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-files-app -p nova-editor-app --bins --example pointer_client
+    scripts/check-app-resize-redraw [OUT_DIR]
+
+Env: ROUNDS (switches, default 4), MOTION=0 (settings without motion).
+"""
+
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import COMP, CTL, RELEASE, Checks, Desk, need  # noqa: E402
+
+FILES = os.path.join(RELEASE, "nova-files")
+EDITOR = os.path.join(RELEASE, "nova-editor")
+CLIENT = os.environ.get("POINTER_CLIENT") or os.path.join(RELEASE, "examples", "pointer_client")
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="app-resize-")
+ROUNDS = int(os.environ.get("ROUNDS", "4"))
+SETTINGS = {"theme": "light", "dust": False, "motion": os.environ.get("MOTION", "1") != "0"}
+APPS = (("nova-files", FILES), ("nova-editor", EDITOR))
+# Every STEP-th pixel of every STEP-th row is compared: enough to see a
+# squeezed or doubled picture, fast in pure Python.
+STEP = 3
+# A pixel differs when a channel is off by more than this (scaling and
+# blending round a little).
+NEAR = 24
+# A fresh frame differs from its redraw at most by a caret or a hover; a
+# stale one was seen to differ in 11–43 % of the pixels.
+SAME = 0.01
+
+
+def differ(a, b):
+    """The part of the sampled pixels that differ; 1.0 when the sizes do."""
+    if a is None or b is None or (a.w, a.h) != (b.w, b.h):
+        return 1.0
+    ra, rb = a.rows(), b.rows()
+    bad = n = 0
+    for y in range(0, a.h, STEP):
+        row = y * a.stride
+        for x in range(0, a.w, STEP):
+            i = row + x * a.bpp
+            n += 1
+            if any(abs(ra[i + k] - rb[i + k]) > NEAR for k in range(3)):
+                bad += 1
+    return bad / max(n, 1)
+
+
+def apps(d):
+    ids = {app for app, _ in APPS}
+    return [w for w in d.windows() if w.get("app_id") in ids]
+
+
+def main():
+    for path, what in ((COMP, "nova-comp"), (CTL, "nova-ctl"), (FILES, "nova-files"), (EDITOR, "nova-editor"), (CLIENT, "pointer_client")):
+        need(path, what)
+    c = Checks()
+    with Desk("appresize", OUT, settings=SETTINGS) as d:
+        # One after another: the one before loses the focus to the next.
+        for app, path in APPS:
+            d.spawn([path], log=app + ".log")
+            c.check(d.wait_window(lambda w, app=app: w.get("app_id") == app) is not None, "%s opens a window" % app)
+            d.settle()
+        d.spawn([CLIENT, "--title", "third"], log="client.log")
+        third = d.wait_window(lambda w: w["title"] == "third")
+        c.check(third is not None, "the test client opens a window")
+        d.settle()
+        for r in range(ROUNDS):
+            for w in apps(d) + ([third] if third else []):
+                d.ctl("focus", w["id"])
+                d.settle()
+            for w in apps(d):
+                f = w["frame"]
+                d.ctl("pointer", int(f["x"] + f["w"] * 0.6), int(f["y"] + f["h"] * 0.7))
+                d.settle()
+            d.ctl("tile")
+            d.settle()
+            wins = apps(d)
+            shots = {w["id"]: d.shot("%d-%s" % (r, w["app_id"]), "--window", w["id"]) for w in wins}
+            for theme in ("dark", "light"):
+                d.ctl("theme", theme)
+                d.settle()
+            for w in wins:
+                part = differ(shots[w["id"]], d.shot("%d-%s-redrawn" % (r, w["app_id"]), "--window", w["id"]))
+                f = w["frame"]
+                c.check(part < SAME, "round %d (%s): %s at %dx%d shows what it draws (%.1f%% of pixels differ from a redraw)"
+                        % (r, "tiled" if r % 2 == 0 else "floating", w["app_id"], round(f["w"]), round(f["h"]), part * 100))
+    c.finish(OUT)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check «Освободить место» on a real nova-agentd (`crates/nova-agentd/src/hub/reclaim/`,
+`docs/brain-ui/sessions.md`): a service of this checkout on a socket, state and
+home of its own (never the user's), a repository in that home's ~/projects with
+what sessions and tasks leave behind, and, through the service's socket:
+
+- a look (`reclaim`, dry run) lists the empty worktree of a closed task, the
+  merged branch with no worktree, the Cargo build of a worktree with work in
+  it and a stopped copy of NovaOS, each with a size and why, and removes
+  nothing;
+- it leaves, with why, the worktree with changes, the one with a commit only
+  it has, the main folder's own build and a worktree an open chat works in;
+- a removal of every item found and of one it spared removes only the found
+  ones: the work in the worktree whose build went is still there, the spared
+  one is answered with why;
+- a second removal of the same ids says they are gone.
+
+    cargo build -p nova-agentd
+    scripts/check-reclaim [--bin DIR] [OUT_DIR]
+
+Needs python3 and git only: no GPU, no display, no subscription. Exit 0 passed, 1 failed.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+CARGO_TAG = "Signature: 8a477f597d28d172789f06886806bc55\n"
+LOCK = "nova-agentd: a session of the assistant works here"
+
+
+def load_script(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(SCRIPTS, name))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+acp = load_script("check-brain-acp")
+Fail, Link, STEP = acp.Fail, acp.Link, acp.STEP
+
+
+def git(cwd, *args):
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    return subprocess.run(["git", "-C", cwd, *args], env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def worktree(repo, name):
+    """A worktree as the service makes one (`hub/worktree/git.rs`): locked, its start written down."""
+    path = os.path.join(repo, ".nova", "worktrees", name)
+    git(repo, "worktree", "add", "-q", "--lock", "--reason", LOCK, "-b", "nova/" + name, path, "HEAD")
+    gitdir = git(path, "rev-parse", "--absolute-git-dir")
+    with open(os.path.join(gitdir, "nova-base"), "w") as f:
+        f.write(git(repo, "rev-parse", "HEAD") + "\n")
+    return path
+
+
+def commit(cwd, name):
+    with open(os.path.join(cwd, name), "w") as f:
+        f.write("x\n")
+    git(cwd, "add", name)
+    git(cwd, "commit", "-q", "-m", name)
+
+
+def build(cwd):
+    os.makedirs(os.path.join(cwd, "target", "debug"))
+    with open(os.path.join(cwd, "target", "CACHEDIR.TAG"), "w") as f:
+        f.write(CARGO_TAG)
+    with open(os.path.join(cwd, "target", "debug", "big"), "wb") as f:
+        f.write(b"\0" * 1_000_000)
+
+
+def main():
+    args = sys.argv[1:]
+    checks, failed = [], []
+
+    def check(name, ok, detail=""):
+        checks.append((name, ok, detail))
+        print(("ok    " if ok else "FAIL  ") + name + ("" if ok else ": " + detail), flush=True)
+        if not ok:
+            failed.append(name)
+
+    try:
+        bin_dir = acp.bins(args)
+    except Fail as e:
+        print(e)
+        return 1
+    out = args[0] if args else tempfile.mkdtemp(prefix="check-reclaim-")
+    os.makedirs(out, exist_ok=True)
+    run = tempfile.mkdtemp(prefix="nrcl-", dir="/tmp")
+    os.chmod(run, 0o700)
+    home = os.path.realpath(tempfile.mkdtemp(prefix="check-reclaim-home-"))
+    config, state = os.path.join(home, "config"), os.path.join(home, "state")
+    repo = os.path.join(home, "projects", "proj")
+    for d in (os.path.join(config, "nova"), state, repo):
+        os.makedirs(d)
+    sock = os.path.join(run, "agent.sock")
+    env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=config, XDG_STATE_HOME=state, NOVA_AGENT_SOCKET=sock)
+    env.pop("NOVA_SANDBOX_HOME", None)
+    agents_dir = os.path.join(state, "agents")
+    service_log = open(os.path.join(out, "agentd.log"), "w")
+    service = None
+    try:
+        git(repo, "init", "-q", "-b", "main")
+        with open(os.path.join(repo, ".gitignore"), "w") as f:
+            f.write("target/\n")
+        git(repo, "add", ".gitignore")
+        commit(repo, "a.txt")
+        build(repo)
+        empty = worktree(repo, "s1")
+        changed = worktree(repo, "s2")
+        with open(os.path.join(changed, "a.txt"), "w") as f:
+            f.write("work in progress\n")
+        build(changed)
+        own = worktree(repo, "s3")
+        commit(own, "b.txt")
+        merged = worktree(repo, "s4")
+        commit(merged, "c.txt")
+        git(repo, "merge", "-q", "--ff-only", "nova/s4")
+        git(repo, "worktree", "unlock", merged)
+        git(repo, "worktree", "remove", "--force", merged)
+        open_chat = worktree(repo, "s5")
+        build(open_chat)
+        copy = os.path.join(state, "nova-sandbox", "old-copy-x9")
+        os.makedirs(os.path.join(copy, "home"))
+        with open(os.path.join(copy, "nova-comp.log"), "w") as f:
+            f.write("log\n" * 1000)
+
+        service = subprocess.Popen([os.path.join(bin_dir, "nova-agentd"), "--socket", sock, "--state", agents_dir], env=env, stdout=service_log, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + STEP
+        while not os.path.exists(sock) and time.monotonic() < deadline and service.poll() is None:
+            time.sleep(0.05)
+        if not os.path.exists(sock):
+            raise Fail("nova-agentd did not start: see %s/agentd.log" % out)
+        link = Link(sock)
+        # A chat that works in s5: created there, never started.
+        made = link.ask({"op": "create", "provider": "claude", "cwd": open_chat, "model": None, "autonomy": "ask"})
+        check("a chat is open in s5", made.get("kind") == "created", str(made))
+
+        look = link.ask({"op": "reclaim"})
+        check("a look is answered", look.get("kind") == "reclaimed", str(look)[:300])
+        report = look.get("report", {})
+        with open(os.path.join(out, "look.json"), "w") as f:
+            json.dump(report, f, ensure_ascii=False, indent=1)
+        found = {(i["kind"], i["path"], i.get("branch")): i for i in report.get("found", [])}
+        want = {
+            ("worktree", empty, "nova/s1"),
+            ("branch", repo, "nova/s4"),
+            ("target", os.path.join(changed, "target"), None),
+            ("sandbox", copy, None),
+        }
+        check("it finds what can go", set(found) == want, "found %s" % sorted(found))
+        check("each with a size and why", all(i["why"] for i in found.values()) and found.get(("target", os.path.join(changed, "target"), None), {}).get("bytes", 0) >= 1_000_000,
+              str(list(found.values()))[:400])
+        spared = {(s["kind"], s["path"]): s["why"] for s in report.get("spared", [])}
+        check("the worktree with changes stays, said why", "изменениями" in spared.get(("worktree", changed), ""), str(spared))
+        check("the worktree with its own commit stays", "только здесь" in spared.get(("worktree", own), ""), str(spared))
+        check("the open chat's worktree and build stay", "чат" in spared.get(("worktree", open_chat), "") and "чат" in spared.get(("target", os.path.join(open_chat, "target")), ""), str(spared))
+        check("the main folder's build is not even offered", not any(p == os.path.join(repo, "target") for _, p, _ in found), "")
+        check("a look removes nothing", all(os.path.exists(p) for p in (empty, os.path.join(changed, "target"), copy)) and "nova/s4" in git(repo, "branch", "--list", "nova/s4"))
+
+        ids = [i["id"] for i in found.values()] + ["worktree:%s#nova/s2" % changed]
+        done = link.ask({"op": "reclaim", "dry_run": False, "ids": ids}).get("report", {})
+        with open(os.path.join(out, "removed.json"), "w") as f:
+            json.dump(done, f, ensure_ascii=False, indent=1)
+        check("what was found is removed", sorted(done.get("removed", [])) == sorted(i["id"] for i in found.values()), str(done.get("removed")))
+        check("and gone from the disk", not any(os.path.exists(p) for p in (empty, os.path.join(changed, "target"), copy)) and not git(repo, "branch", "--list", "nova/s4"))
+        check("the freed bytes are counted", done.get("freed", 0) >= 1_000_000, str(done.get("freed")))
+        with open(os.path.join(changed, "a.txt")) as f:
+            check("the work in a worktree whose build went stays", f.read() == "work in progress\n")
+        failed_ids = dict(done.get("failed", []))
+        check("a spared one asked for is refused with why", "изменениями" in failed_ids.get("worktree:%s#nova/s2" % changed, ""), str(failed_ids))
+        check("the rest stays", all(os.path.exists(p) for p in (changed, own, open_chat, os.path.join(repo, "target"), os.path.join(open_chat, "target"))))
+        again = link.ask({"op": "reclaim", "dry_run": False, "ids": ids[:1]}).get("report", {})
+        check("a second removal says it is gone", not again.get("removed") and again.get("failed"), str(again))
+    except (Fail, KeyError, subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError) as e:
+        check("ran to the end", False, repr(e))
+    finally:
+        if service:
+            service.send_signal(signal.SIGTERM)
+            try:
+                service.wait(STEP)
+            except subprocess.TimeoutExpired:
+                service.kill()
+                service.wait()
+        shutil.rmtree(run, ignore_errors=True)
+        shutil.rmtree(home, ignore_errors=True)
+    with open(os.path.join(out, "report.md"), "w") as f:
+        f.write("# check-reclaim\n\n" + "\n".join("- %s %s%s" % ("✓" if ok else "✗", n, "" if ok else ": " + d) for n, ok, d in checks) + "\n")
+    print("%d checks, %d failed; %s/report.md" % (len(checks), len(failed), out))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

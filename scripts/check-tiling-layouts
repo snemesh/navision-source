@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check tiling against a headless NovaOS: three windows of
+`examples/pointer_client` tiled by `nova-ctl tile` become non-overlapping
+full-height columns that fill the work area (`nova-ctl outputs --json`), and
+a second `nova-ctl tile` lets them float where they were.
+
+With the tiling-layouts rework (../tiling-layouts-3e278e; found by the
+`next_tiling` shortcut in nova-comp) also: Alt+Shift+T goes round every
+layout, each giving its own geometry (columns, master, centered, grid,
+dwindle, spiral: tiles inside the work area, none over another, the area
+filled; monocle: every window the whole area); the choice is written to
+settings.json (`tiling`, by desktop; written off the main thread, so the
+file is polled) and a NovaOS started with that file tiles that way again;
+Alt+Shift+T leaves the keyboard layout as it was, though Alt+Shift is
+NovaOS's default layout switch (the focused client's `mods … group`),
+and no window hears its T go up (pointer_client's `key` lines: a release
+without its press is a shortcut leaking);
+an agent chooses a layout through nova-ctl (a subcommand naming the
+layouts in nova-ctl's usage) and the user with the mouse (the window menu
+— the app's name in the top bar — shows a picture of each layout,
+`nova-ctl hits`); a switch animates — NOVA_PROFILE=1's
+`frame stats` count frames in the period of the switch — and then stops:
+a later whole period draws (almost) nothing. Without the rework only the
+baseline runs and the rest is reported as skipped (exit 0 when it passes).
+
+A window that does not fit a tile at its minimum (`pointer_client
+--min-size`): on a tiled desktop it floats over the tiles at its minimum
+in the middle of the work area (`over_tiles` in `windows` and
+`workspaces`), the other tiles fill the area without it, and when tiles
+close and the room is there it comes back to its tile.
+
+    cargo build --release --workspace --bins --examples
+    scripts/check-tiling-layouts [OUT_DIR]
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import COMP, CTL, RELEASE, UI_WAIT, Checks, Desk, need, wait_for  # noqa: E402
+
+CLIENT = os.environ.get("POINTER_CLIENT") or os.path.join(RELEASE, "examples", "pointer_client")
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="tiling-")
+os.makedirs(OUT, exist_ok=True)
+SETTINGS = {"theme": "light", "dust": False, "motion": True}
+N = 3
+# Frames are whole logical pixels and gaps a few: within this, edges meet.
+TOL = 2.0
+# What part of the work area tiles cover at least: the rest is gaps.
+COVER = 0.9
+# NOVA_PROFILE logs every 5 s (nova-comp/src/frame/profile.rs PERIOD); a switch's
+# period, then two whole periods after it, are waited for, with load's slack.
+STATS_WAIT = 40.0
+STATS = re.compile(r"frame stats .*?frames (\d+)")
+# A fresh desktop with three windows ticks ambient frames for ~30 s (seen
+# on main: 75 frames per period, then none); waited while nova-comp lives.
+QUIET_WAIT = 90.0
+# A whole still period may still draw the clock's minute and a cursor blink.
+STILL_FRAMES = 3
+NEXT_KEY = "Alt+Shift+T"
+# The window menu's pictures of the layouts, by their place in LAYOUTS.
+MENU_LAYOUT = re.compile(r"WindowMenu\(Layout\((\d+)\)\)")
+
+
+def frames(d):
+    return {w["title"]: w["frame"] for w in d.windows() if w["title"].startswith("tile-")}
+
+
+def stable(d):
+    """The windows' frames once two looks agree (a move may animate)."""
+    last = [None]
+
+    def same():
+        now = frames(d)
+        ok = len(now) == N and now == last[0]
+        last[0] = now
+        return now if ok else None
+    return wait_for(same, UI_WAIT, d.alive) or frames(d)
+
+
+def overlap(a, b):
+    w = min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"])
+    h = min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"])
+    return w > TOL and h > TOL
+
+
+def tiles_fill(fs, area):
+    """(ok, why): inside the area, none over another, the area covered."""
+    fs = list(fs)
+    inside = all(f["x"] >= area["x"] - TOL and f["y"] >= area["y"] - TOL and f["x"] + f["w"] <= area["x"] + area["w"] + TOL
+                 and f["y"] + f["h"] <= area["y"] + area["h"] + TOL for f in fs)
+    apart = not any(overlap(a, b) for i, a in enumerate(fs) for b in fs[i + 1:])
+    cover = sum(f["w"] * f["h"] for f in fs) / (area["w"] * area["h"])
+    return inside and apart and cover >= COVER, "inside %s, apart %s, cover %.2f" % (inside, apart, cover)
+
+
+def full_height(f, area):
+    return abs(f["y"] - area["y"]) <= TOL and abs(f["h"] - area["h"]) <= TOL
+
+
+def layout_ok(layout, fs, area):
+    fs = sorted(fs, key=lambda f: (f["x"], f["y"]))
+    if layout == "monocle":
+        return all(abs(f[k] - area[k]) <= TOL for f in fs for k in "xywh"), "every window is the whole area"
+    ok, why = tiles_fill(fs, area)
+    if layout == "columns":
+        same = max(f["w"] for f in fs) - min(f["w"] for f in fs) <= TOL
+        return ok and same and all(full_height(f, area) for f in fs), why + ", equal full-height columns %s" % same
+    if layout == "master":
+        return ok and full_height(fs[0], area) and abs(fs[0]["x"] - area["x"]) <= TOL and abs(fs[1]["x"] - fs[2]["x"]) <= TOL, why + ", master left, stack right"
+    if layout == "centered":
+        mid = [f for f in fs if full_height(f, area) and f["x"] > area["x"] + TOL and f["x"] + f["w"] < area["x"] + area["w"] - TOL]
+        return ok and len(mid) == 1, why + ", a full-height master in the middle"
+    return ok, why
+
+
+def saved_layout(d):
+    """The layout settings.json keeps for the desktop shown: the one entry
+    that is not the default, else the default; None before any is written."""
+    try:
+        tiling = json.load(open(os.path.join(d.config, "nova", "settings.json"))).get("tiling") or []
+    except (OSError, ValueError):
+        return None
+    ids = [t.get("layout") for t in tiling if isinstance(t, dict)]
+    return next((i for i in ids if i and i != "columns"), "columns" if ids else None)
+
+
+def keyboard_group(d):
+    """The keyboard layout clients were last told of (the third number of
+    pointer_client's `mods` lines), the highest among the windows."""
+    groups = [0]
+    for i in range(N):
+        try:
+            mods = [l.split() for l in open(os.path.join(d.out, "client-%d.log" % i)) if l.startswith("mods ")]
+        except OSError:
+            continue
+        if mods:
+            groups.append(int(mods[-1][3]))
+    return max(groups)
+
+
+def lone_releases(d):
+    """Keys the windows heard go up without hearing them go down (a
+    shortcut's key whose release leaked to the client), as `log:code`."""
+    lone = []
+    for i in range(N):
+        down = set()
+        try:
+            lines = [l.split() for l in open(os.path.join(d.out, "client-%d.log" % i)) if l.startswith("key ")]
+        except OSError:
+            continue
+        for _, code, state in lines:
+            if state == "pressed":
+                down.add(code)
+            elif code in down:
+                down.discard(code)
+            else:
+                lone.append("client-%d:%s" % (i, code))
+    return lone
+
+
+def changed_from(d, prev):
+    return wait_for(lambda: (lambda now: now if now and now != prev else None)(saved_layout(d)), UI_WAIT, d.alive)
+
+
+def open_windows(d):
+    for i in range(N):
+        d.spawn([CLIENT, "--title", "tile-%d" % i], log="client-%d.log" % i)
+        d.wait_window(lambda w, i=i: w["title"] == "tile-%d" % i)
+    return stable(d)
+
+
+def baseline(c):
+    print("baseline: nova-ctl tile")
+    with Desk("tiling", os.path.join(OUT, "baseline"), settings=SETTINGS) as d:
+        floating = open_windows(d)
+        c.check(len(floating) == N, "%d windows open: %s" % (N, sorted(floating)))
+        area = d.ctl_json("outputs")[0]["work_area"]
+        d.ctl("tile")
+        tiled = wait_for(lambda: (lambda f: f if layout_ok("columns", f.values(), area)[0] else None)(stable(d)), UI_WAIT, d.alive)
+        d.shot("1-tiled")
+        c.check(tiled is not None, "tiled: %s (%s)" % (layout_ok("columns", frames(d).values(), area)[1], sorted(frames(d).values(), key=lambda f: f["x"])))
+        c.check(any(ws.get("tiled") for ws in d.ctl_json("workspaces") or []), "the desktop says it is tiled")
+        d.ctl("tile")
+        back = wait_for(lambda: (lambda f: f if all(abs(f[t][k] - floating[t][k]) <= TOL for t in floating for k in "xywh") else None)(stable(d)), UI_WAIT, d.alive)
+        d.shot("2-floating")
+        c.check(back is not None, "untiled, they float where they were: %s" % frames(d))
+
+
+def aside(c):
+    print("a window with no room for its minimum: over the tiles, then back")
+    with Desk("tiling-aside", os.path.join(OUT, "aside"), settings=SETTINGS) as d:
+        procs = []
+        for i in range(N):
+            procs.append(d.spawn([CLIENT, "--title", "tile-%d" % i], log="client-%d.log" % i))
+            d.wait_window(lambda w, i=i: w["title"] == "tile-%d" % i)
+        d.spawn([CLIENT, "--title", "big", "--min-size", "1500x600"], log="big.log")
+        d.wait_window(lambda w: w["title"] == "big")
+        area = d.ctl_json("outputs")[0]["work_area"]
+        d.ctl("tile")
+        big = lambda: d.window(lambda w: w["title"] == "big") or {}
+        over = wait_for(lambda: big() if big().get("over_tiles") else None, UI_WAIT, d.alive)
+        stable(d)
+        d.shot("1-over-the-tiles")
+        f = big().get("frame") or {}
+        c.check(over is not None, "it floats over the tiles: %s" % big())
+        c.check(abs(f.get("w", 0) - 1500) <= TOL and abs(f.get("h", 0) - 600) <= TOL, "at its minimum: %s" % f)
+        mid = (area["x"] + area["w"] / 2, area["y"] + area["h"] / 2)
+        c.check(abs(f.get("x", 0) + f.get("w", 0) / 2 - mid[0]) <= TOL and abs(f.get("y", 0) + f.get("h", 0) / 2 - mid[1]) <= TOL, "in the middle of the work area: %s" % f)
+        ok, why = tiles_fill(frames(d).values(), area)
+        c.check(ok, "the other tiles fill the area without it: %s" % why)
+        c.check(any(big().get("id") in ws.get("over_tiles", []) for ws in d.ctl_json("workspaces") or []), "the desktop says so too")
+        # Two tiles close (by their own PIDs): 1500 + 320 fit, it comes back.
+        for p in procs[:2]:
+            p.terminate()
+            p.wait(timeout=5)  # SIGTERM to our own pointer_client; it quits at once
+        back = wait_for(lambda: big() if big() and not big().get("over_tiles") else None, UI_WAIT, d.alive)
+        d.shot("2-back-in-its-tile")
+        c.check(back is not None, "with room it is a tile again: %s" % big())
+        f = big().get("frame") or {}
+        c.check(f.get("w", 0) >= 1500 - TOL and full_height(f, area), "a full-height tile at least its minimum: %s" % f)
+
+
+def stats(d):
+    d.log.flush()
+    return [int(m.group(1)) for m in map(STATS.search, open(d.log_path)) if m]
+
+
+def layouts(c, usage):
+    print("layouts: keys, settings, agent, mouse, animation")
+    with Desk("layouts", os.path.join(OUT, "layouts"), settings=SETTINGS, env={"NOVA_PROFILE": "1"}) as d:
+        open_windows(d)
+        area = d.ctl_json("outputs")[0]["work_area"]
+        d.ctl("tile")
+        start = stable(d)
+        c.check(layout_ok("columns", start.values(), area)[0], "three columns by default")
+        seen = ["columns"]
+        for step in range(12):
+            if step == 0:
+                # Frames of the switch are told from others only on a still desktop.
+                still = wait_for(lambda: (lambda n: n and n[-1] <= STILL_FRAMES)(stats(d)) or None, QUIET_WAIT, d.alive)
+                c.check(still is not None, "the desktop goes still before the switch (frames per period: %s)" % stats(d)[-8:])
+            before = len(stats(d))
+            d.keys(NEXT_KEY)
+            layout = changed_from(d, seen[-1])
+            if layout is None or layout == "columns":
+                c.check(layout is not None, "%s changes the layout and settings.json says so (after %s)" % (NEXT_KEY, seen[-1]))
+                break
+            seen.append(layout)
+            if step == 0:
+                c.check(keyboard_group(d) == 0, "%s leaves the keyboard layout as it was (group %d)" % (NEXT_KEY, keyboard_group(d)))
+                c.check(not lone_releases(d), "%s reaches no window, not even its release: %s" % (NEXT_KEY, lone_releases(d) or "none"))
+            ok, why = layout_ok(layout, stable(d).values(), area)
+            d.shot("layout-%d-%s" % (step, layout))
+            c.check(ok, "%s: %s" % (layout, why))
+            if step == 0:
+                got = wait_for(lambda: len(stats(d)) >= before + 3 or None, STATS_WAIT, d.alive)
+                counts = stats(d)[before:before + 3]
+                c.check(got is not None and counts[0] > STILL_FRAMES, "the switch animates (%s frames in its period)" % (counts[:1],))
+                c.check(got is not None and min(counts[1:]) <= STILL_FRAMES, "and stops: a whole later period draws %s frames" % (counts[1:],))
+        c.check(len(seen) >= 5, "%s goes round the layouts, each kept in settings.json: %s" % (NEXT_KEY, " → ".join(seen)))
+
+        cmd = re.search(r"nova-ctl (\S+)[^\n]*\b(dwindle|monocle|grid)\b", usage) or re.search(r"nova-ctl (layout|tiling)\b", usage)
+        if c.check(cmd is not None, "nova-ctl has a way for an agent to choose a layout"):
+            d.ctl(cmd.group(1), "grid")
+            got = wait_for(lambda: saved_layout(d) == "grid" or None, UI_WAIT, d.alive)
+            c.check(got is not None and layout_ok("grid", stable(d).values(), area)[0], "nova-ctl %s grid: the windows are a grid" % cmd.group(1))
+
+        opener = [h for h in d.ctl_json("hits") or [] if h["action"] == "OpenWindowMenu"]
+        if c.check(bool(opener), "the top bar opens the window menu"):
+            h = opener[0]
+            d.click(h["x"] + h["w"] / 2, h["y"] + h["h"] / 2)
+            pictures = wait_for(lambda: [h for h in d.ctl_json("hits") or [] if MENU_LAYOUT.search(h["action"])] or None, UI_WAIT, d.alive) or []
+            d.shot("window-menu")
+            if c.check(len(pictures) >= 5, "the window menu shows the layouts: %s" % [h["action"] for h in pictures]):
+                was = saved_layout(d)
+                # The master layout's picture: what is chosen now is grid.
+                h = next((h for h in pictures if MENU_LAYOUT.search(h["action"]).group(1) == "1"), pictures[0])
+                d.click(h["x"] + h["w"] / 2, h["y"] + h["h"] / 2)
+                d.shot("mouse")
+                got = changed_from(d, was)
+                c.check(got is not None and layout_ok(got, stable(d).values(), area)[0], "pressing %s tiles the desktop as %s, kept in settings.json" % (h["action"], got))
+
+        d.keys(NEXT_KEY)  # once more: whatever it is now must come back
+        want = changed_from(d, saved_layout(d)) or saved_layout(d)
+        settings = json.load(open(os.path.join(d.config, "nova", "settings.json")))
+    print("a NovaOS started with that settings.json")
+    with Desk("again", os.path.join(OUT, "again"), settings=settings) as d:
+        open_windows(d)
+        area = d.ctl_json("outputs")[0]["work_area"]
+        tiled_now = any(ws.get("tiled") for ws in d.ctl_json("workspaces") or [])
+        if not tiled_now:
+            d.ctl("tile")
+        ok, why = layout_ok(want, stable(d).values(), area) if want else (False, "no layout saved")
+        d.shot("again-%s" % want)
+        c.check(ok, "tiles as %s again: %s" % (want, why))
+
+
+def main():
+    for path, what in ((COMP, "nova-comp"), (CTL, "nova-ctl"), (CLIENT, "pointer_client")):
+        need(path, what)
+    c = Checks()
+    baseline(c)
+    aside(c)
+    if b"next_tiling" not in open(COMP, "rb").read():
+        print("SKIP layouts: nova-comp has no `next_tiling` shortcut (the tiling-layouts rework is not in this build)")
+        c.finish(OUT)
+    usage = subprocess.run([CTL], capture_output=True, text=True).stderr
+    layouts(c, usage)
+    c.finish(OUT)
+
+
+if __name__ == "__main__":
+    main()

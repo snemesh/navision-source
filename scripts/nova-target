@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Builds outside a worktree's own target/ kept as a cache: named slots
+under one root, with a size budget, the least recently used evicted first,
+and none taken from under a command that uses it.
+
+    scripts/nova-target run NAME [--] COMMAND [ARG…]
+        COMMAND with CARGO_TARGET_DIR=<root>/NAME; the slot is leased while
+        it runs (and while anything it started holds the lease on)
+    scripts/nova-target path NAME     the slot's folder (made; not leased)
+    scripts/nova-target list          slots: size, last use, in use
+    scripts/nova-target gc            evict down to the budget now
+    scripts/nova-target drop NAME     remove one slot (waits for its users)
+
+Why. Sessions built other commits (origin/main for a comparison, a
+bisect, a PR's head) into folders of their own choosing, most often in
+$CLAUDE_CODE_TMPDIR on the build server's SSD: `s197-target`,
+`s194-target`, `aim-target`, 2–7 GB each, 30+ GB at once, nobody's to
+remove. Only an age sweep (tmpfiles, 3 days) took them, and it knows
+neither size nor use: the SSD filled up within the 3 days, and an age
+sweep can take files of a build that is in use. sccache already shares
+what rustc compiles (keyed by contents, 40 GiB, LRU); this is the same
+for what it cannot share: the target folders themselves.
+
+Sharing. A slot is named by what it builds, not by who builds it: `main`
+for origin/main (any session that compares against main reuses the last
+build and rebuilds only the crates that changed), `pr-1234`, `bisect`.
+Two commands in one slot at once are safe: cargo locks its build folder
+and the second waits.
+
+Lifecycle. Nothing runs in the background: slots are looked at only when
+a `run` starts and ends: its slot's size is recorded, and the others are
+evicted down to the budget before it and again after it. A slot is evicted only when its lease can be
+taken exclusively (flock, LOCK_NB): a running command holds it shared, and
+so does every process it started that kept the descriptor (a headless
+NovaOS left running from the slot's binaries). The lease files are never
+removed, so a waiting `run` never locks a file that is gone.
+
+Limits (environment, read at each start):
+  NOVA_TARGETS          root, default $XDG_CACHE_HOME/nova/targets (on /,
+                        the NVMe: not the small SSD that /tmp shares)
+  NOVA_TARGETS_BUDGET   GiB all slots may take together, default 120
+  NOVA_TARGETS_RESERVE  GiB the disk keeps free, default 100: on a filling
+                        disk slots go before the budget is reached
+
+docs/SANDBOX.md, «Временные сборки».
+"""
+
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+GIB = 1 << 30
+# 120 GiB: a full debug + release build of the workspace takes 7–10 GB, so
+# about a dozen slots; worktrees keep their own target/ beside it.
+DEFAULT_BUDGET = 120
+# 100 GiB free on the disk: below that, worktree builds and promote
+# (25 GB in its own tree) are what must still fit, not old slots.
+DEFAULT_RESERVE = 100
+NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+FORWARD = (signal.SIGTERM, signal.SIGHUP)
+
+
+def root():
+    top = os.environ.get("NOVA_TARGETS")
+    if not top:
+        cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+        top = os.path.join(cache, "nova", "targets")
+    for sub in (".locks", ".meta"):
+        os.makedirs(os.path.join(top, sub), exist_ok=True)
+    return top
+
+
+def limit(var, default):
+    try:
+        return float(os.environ.get(var) or default) * GIB
+    except ValueError:
+        sys.exit("nova-target: %s is not a number of GiB: %r" % (var, os.environ[var]))
+
+
+def check_name(name):
+    if not NAME.match(name):
+        sys.exit("nova-target: a slot's name is letters, digits, . _ - (not first): %r" % name)
+    return name
+
+
+def usage(path):
+    """Bytes the folder takes on disk (blocks, not lengths), links once."""
+    total, seen, stack = 0, set(), [path]
+    while stack:
+        try:
+            entries = os.scandir(stack.pop())
+        except OSError:
+            continue
+        with entries:
+            for e in entries:
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if (st.st_dev, st.st_ino) in seen:
+                    continue
+                seen.add((st.st_dev, st.st_ino))
+                total += st.st_blocks * 512
+                if e.is_dir(follow_symlinks=False):
+                    stack.append(e.path)
+    return total
+
+
+class Slots:
+    def __init__(self, top):
+        self.top = top
+
+    def folder(self, name):
+        return os.path.join(self.top, name)
+
+    def lock(self, name):
+        """The slot's lease file, opened (made once, never removed)."""
+        return os.open(os.path.join(self.top, ".locks", name), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+
+    def names(self):
+        return sorted(n for n in os.listdir(self.top) if NAME.match(n) and os.path.isdir(self.folder(n)))
+
+    def meta(self, name):
+        try:
+            with open(os.path.join(self.top, ".meta", name + ".json")) as f:
+                m = json.load(f)
+            return {"size": int(m["size"]), "used": float(m["used"])}
+        except (OSError, ValueError, KeyError, TypeError):
+            # Never measured (made by `path`, or its run was killed): now.
+            folder = self.folder(name)
+            m = {"size": usage(folder), "used": os.stat(folder).st_mtime if os.path.isdir(folder) else 0.0}
+            self.record(name, **m)
+            return m
+
+    def record(self, name, size, used):
+        path = os.path.join(self.top, ".meta", name + ".json")
+        with open(path + ".new", "w") as f:
+            json.dump({"size": size, "used": used}, f)
+        os.replace(path + ".new", path)
+
+    def in_use(self, name):
+        fd = self.lock(name)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+
+    def remove(self, name, wait):
+        """Remove a slot under its exclusive lease; False when it is in use
+        and `wait` is not asked."""
+        fd = self.lock(name)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            except BlockingIOError:
+                return False
+            shutil.rmtree(self.folder(name), ignore_errors=True)
+            try:
+                os.remove(os.path.join(self.top, ".meta", name + ".json"))
+            except FileNotFoundError:
+                pass
+            return True
+        finally:
+            os.close(fd)
+
+    def gc(self, budget, reserve, keep=()):
+        """Evict slots not in use, least recently used first, until they
+        take at most `budget` bytes and the disk has `reserve` free.
+        Returns [(name, bytes)] evicted."""
+        slots = [(n, self.meta(n)) for n in self.names()]
+        total = sum(m["size"] for _, m in slots)
+        evicted = []
+        for name, m in sorted((s for s in slots if s[0] not in keep), key=lambda s: s[1]["used"]):
+            st = os.statvfs(self.top)
+            if total <= budget and st.f_bavail * st.f_frsize >= reserve:
+                break
+            if self.remove(name, wait=False):
+                total -= m["size"]
+                evicted.append((name, m["size"]))
+        return evicted
+
+
+def say_evicted(evicted):
+    for name, size in evicted:
+        print("nova-target: removed slot %s (%.1f GB, least recently used)" % (name, size / 1e9), file=sys.stderr)
+
+
+def run(slots, name, cmd):
+    say_evicted(slots.gc(limit("NOVA_TARGETS_BUDGET", DEFAULT_BUDGET), limit("NOVA_TARGETS_RESERVE", DEFAULT_RESERVE), keep=(name,)))
+    fd = slots.lock(name)
+    # Shared: other runs of this slot go on together (cargo orders them);
+    # an eviction that holds it exclusively is waited for.
+    fcntl.flock(fd, fcntl.LOCK_SH)
+    os.makedirs(slots.folder(name), exist_ok=True)
+    slots.record(name, slots.meta(name)["size"], time.time())
+    # The lease goes with the command and whatever it starts and keeps.
+    os.set_inheritable(fd, True)
+    env = dict(os.environ, CARGO_TARGET_DIR=slots.folder(name))
+    child = subprocess.Popen(cmd, env=env, pass_fds=(fd,))
+    for sig in FORWARD:
+        signal.signal(sig, lambda s, _f: child.send_signal(s))
+    # Ctrl-C reaches the command itself: it is in the same process group.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    code = child.wait()
+    slots.record(name, usage(slots.folder(name)), time.time())
+    os.close(fd)
+    # Now the slot's new size is known: others make room for it.
+    say_evicted(slots.gc(limit("NOVA_TARGETS_BUDGET", DEFAULT_BUDGET), limit("NOVA_TARGETS_RESERVE", DEFAULT_RESERVE), keep=(name,)))
+    return code if code >= 0 else 128 - code
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(__doc__.split("\n\n")[1])
+        return 0 if len(argv) >= 2 else 2
+    slots = Slots(root())
+    what, rest = argv[1], argv[2:]
+    if what == "run" and rest:
+        name, cmd = check_name(rest[0]), rest[1:]
+        if cmd[:1] == ["--"]:
+            cmd = cmd[1:]
+        if not cmd:
+            sys.exit("nova-target: run NAME -- COMMAND")
+        return run(slots, name, cmd)
+    if what == "path" and len(rest) == 1:
+        os.makedirs(slots.folder(check_name(rest[0])), exist_ok=True)
+        print(slots.folder(rest[0]))
+        return 0
+    if what == "list" and not rest:
+        for name in slots.names():
+            m = slots.meta(name)
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(m["used"]))
+            print("%-24s %7.1f GB  %s%s" % (name, m["size"] / 1e9, when, "  в работе" if slots.in_use(name) else ""))
+        return 0
+    if what == "gc" and not rest:
+        say_evicted(slots.gc(limit("NOVA_TARGETS_BUDGET", DEFAULT_BUDGET), limit("NOVA_TARGETS_RESERVE", DEFAULT_RESERVE)))
+        return 0
+    if what == "drop" and len(rest) == 1:
+        slots.remove(check_name(rest[0]), wait=True)
+        return 0
+    sys.exit("nova-target: run NAME -- COMMAND | path NAME | list | gc | drop NAME")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

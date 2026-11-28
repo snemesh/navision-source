@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""An MCP click by a window screenshot raises the pictured window before it lands.
+
+Run scripts/check-aim-focus OUT with NOVA_COMP, NOVA_CTL, NOVA_MCP and
+POINTER_CLIENT set to the binaries to test. Chromium uses a private profile.
+The test logs wall time and checks which of two overlapping windows received
+each click; a spinning Chromium window remains animated while out of focus.
+--legacy checks the previous quiet-wait behavior during a mixed-version update.
+--pending also holds a pointer_client surface commit after ack_configure.
+"""
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import shutil
+import socket
+import time
+from pathlib import Path
+
+from headless_desk import Checks, Desk, Mcp, RELEASE, need, own_session_bus, skip
+
+PAGE = """<!doctype html><title>aim-spin</title>
+<style>body {margin:0} i {position:absolute; left:35px; top:50px; width:65px; height:45px;
+background:navy; animation:spin 1s linear infinite} @keyframes spin {to{transform:rotate(1turn)}}
+button {position:absolute; inset:20% auto 20% calc(50% - 30px); width:60px}</style>
+<i></i><button onclick="document.title='aim-button-'+(++clicks)">Click</button><script>let clicks=0</script>"""
+
+
+def shot(mcp, window):
+    answer = mcp.call("screenshot", window=window, caption="Окно перед щелчком по его снимку")
+    number = re.search(r"Screenshot (\d+):", answer or "")
+    size = re.search(r"(\d+)×(\d+) pixels", answer or "")
+    if not number or not size:
+        raise RuntimeError("no numbered window screenshot: %s" % answer)
+    return dict(shot=int(number[1]), x=int(size[1]) // 2, y=int(size[2]) // 2, pace="instant")
+
+
+def disconnect_while_waiting(desk, checks, target):
+    # Half-close the write side so the peer's EOF lets us observe when the
+    # compositor discards the wait. Another MCP client is still waiting.
+    path = Path(desk.runtime) / "nova" / ("comp-%s.sock" % desk.socket)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as observer:
+        observer.settimeout(0.2)
+        observer.connect(str(path))
+        observer.sendall((json.dumps(dict(op="wait_window_ready", id=target, timeout_ms=10000)) + "\n").encode())
+        try:
+            observer.recv(1)
+            checks.check(False, "the second caller was pending before disconnecting")
+        except socket.timeout:
+            checks.check(True, "the second caller was pending before disconnecting")
+        observer.shutdown(socket.SHUT_WR)
+        observer.settimeout(1)
+        try:
+            closed = observer.recv(1) == b""
+        except socket.timeout:
+            closed = False
+        checks.check(closed, "the disconnected caller was released before the held commit")
+
+
+def pending(desk, client, mcp, checks, gate, shot_args, other, target):
+    # The native client flushes ack_configure, then withholds the commit
+    # on disk. The compositor continues dispatching other clients.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        for end in ("commit", "refocus", "timeout"):
+            desk.ctl("focus", other)
+            desk.ctl("settle", "--window", target)
+            held = client.text().count("holding commit after ack")
+            pressed = client.text().count("button 272 pressed")
+            gate.touch()
+            try:
+                click = pool.submit(mcp.call, "click", **shot_args)
+                desk.until(lambda: client.text().count("holding commit after ack") > held,
+                           "the raised client to acknowledge without committing", waiting_on=[client.p])
+                try:
+                    click.result(timeout=1.7 if end == "commit" else 0.2)
+                    checks.check(False, "the ack alone did not release the %s click" % end)
+                except concurrent.futures.TimeoutError:
+                    checks.check(True, "the ack alone did not release the %s click" % end)
+                if end == "commit":
+                    disconnect_while_waiting(desk, checks, target)
+                    gate.unlink()
+                elif end == "refocus":
+                    desk.ctl("focus", other)
+                reply = click.result(timeout=15)
+                if end == "commit":
+                    checks.check(bool(reply and "Done" in reply), "the pending click completed after the commit")
+                    desk.until(lambda: client.text().count("button 272 pressed") > pressed, "the pending click to arrive")
+                else:
+                    checks.check(reply is None, "%s refused the pending click" % end)
+                    if end == "timeout":
+                        message = (Path(desk.out) / "mcp.txt").read_text()
+                        checks.check("within 10000 ms" in message and "fresh screenshot" in message,
+                                     "the timeout names the deadline and how to retry")
+            finally:
+                gate.unlink(missing_ok=True)
+            desk.ctl("settle", "--window", target)
+            checks.check(client.text().count("button 272 pressed") == pressed + (end == "commit"),
+                         "only a completed click was delivered after %s" % end)
+
+
+def run(out, legacy, check_pending):
+    chrome = shutil.which("google-chrome") or shutil.which("chromium")
+    if not chrome:
+        skip("Chromium is missing")
+    pointer = os.environ.get("POINTER_CLIENT", os.path.join(RELEASE, "examples", "pointer_client"))
+    need(pointer, "pointer_client")
+    checks = Checks()
+    with Desk("aim-focus", str(out), size=(1000, 700), settings={"theme": "light", "dust": False}) as desk:
+        page = out / "aim.html"
+        page.write_text(PAGE)
+        browser = desk.spawn([chrome, "--user-data-dir=" + os.path.join(desk.home, "chrome"), "--ozone-platform=wayland",
+                              "--no-first-run", "--no-default-browser-check", "--disable-sync", "--app=" + page.as_uri()], log="chrome.log")
+        gate = out / "hold-commit"
+        gate.unlink(missing_ok=True)
+        fixture = ["--hold-commit", str(gate)] if check_pending else []
+        client = desk.client([pointer, "--title", "aim-static", "--size", "430x350", *fixture], "static")
+        spin = desk.drawn(lambda w: w["title"] == "aim-spin", "Chromium to draw the spinner", [browser])["id"]
+        still = desk.drawn(lambda w: w["title"] == "aim-static", "the pointer client to draw", [client.p])["id"]
+        desk.ctl("move", spin, 35, 65, 600, 440)
+        desk.ctl("move", still, 300, 170, 430, 350)
+        desk.ctl("settle", "--own")
+        mcp = Mcp(desk, os.environ.get("NOVA_MCP", os.path.join(RELEASE, "nova-mcp")))
+        try:
+            aimed = shot(mcp, spin)
+            control = shot(mcp, still)
+            # Move without resizing: the old screenshot point must move to the button's new position.
+            desk.ctl("move", spin, 125, 65, 600, 440)
+            for title, ident, args, other in [("animated", spin, aimed, still), ("static", still, control, spin)]:
+                desk.ctl("focus", other)
+                desk.ctl("settle", "--own")
+                with open(desk.log_path) as log:
+                    log.seek(0, os.SEEK_END)
+                    before = time.monotonic()
+                    reply = mcp.call("click", **args)
+                    elapsed = time.monotonic() - before
+                    print("%s click %.1f ms" % (title, elapsed * 1000), flush=True)
+                    checks.check(bool(reply and "Done" in reply), "%s MCP click completed" % title)
+                    timed_out = "the screen did not settle" in log.read()
+                    if legacy and title == "animated":
+                        checks.check(timed_out, "the legacy window quiet wait expired while Chromium kept drawing")
+                    else:
+                        checks.check(not timed_out, "%s click did not exhaust its focus wait" % title)
+                checks.check(bool(desk.window(lambda w: w["id"] == ident and w["focused"])), "the clicked window has focus")
+                if ident == spin:
+                    checks.check(bool(desk.wait_window(lambda w: w["id"] == spin and w["title"] == "aim-button-1")),
+                                 "the pictured button received the click at its new location")
+                    checks.check("button 272 pressed" not in client.text(), "the cover did not receive Chromium's click")
+                else:
+                    checks.check(bool(client.wait_said("button 272 pressed")), "the static window received its own click")
+            desk.ctl("move", spin, 125, 65, 490, 440)
+            desk.ctl("settle", "--own")
+            checks.check(mcp.call("click", **aimed) is None, "the old screenshot is refused after resize")
+            checks.check(bool(desk.window(lambda w: w["id"] == spin and w["title"] == "aim-button-1")),
+                         "the resized page did not receive another click")
+            if check_pending:
+                pending(desk, client, mcp, checks, gate, control, spin, still)
+                desk.ctl("minimize", still)
+                checks.check(bool(desk.wait_window(lambda w: w["id"] == still and w["minimized"])), "the cover was minimized")
+                reply = mcp.call("click", **control)
+                checks.check(bool(reply and "Done" in reply and desk.window(lambda w: w["id"] == still and w["focused"] and not w["minimized"])),
+                             "the minimized target was restored and focused before its click")
+                before = client.text().count("button 272 pressed")
+                desk.ctl("move", still, "--workspace", 2)
+                checks.check(bool(desk.wait_window(lambda w: w["id"] == still and w["workspace"] == 2 and not w["focused"])),
+                             "the live target is on an inactive workspace")
+                reply = mcp.call("click", **control)
+                checks.check(bool(reply and "Done" in reply and desk.window(lambda w: w["id"] == still and w["workspace"] == 2 and w["focused"])),
+                             "the pictured target has focus on its own workspace before its click")
+                desk.until(lambda: client.text().count("button 272 pressed") > before, "the click on the second workspace to arrive")
+                client.p.terminate()
+                client.p.wait(timeout=5)
+                desk.until(lambda: desk.window(lambda w: w["id"] == still) is None, "the target to close")
+                checks.check(mcp.call("click", **control) is None, "a closed target cannot receive a stale screenshot click")
+                menu_client = desk.client([pointer, "--title", "aim-menu", "--menu"], "menu")
+                menu = desk.drawn(lambda w: w["title"] == "aim-menu", "the menu client to draw", [menu_client.p])["id"]
+                at = shot(mcp, menu)
+                checks.check(bool(mcp.call("click", **at)), "the menu client received its opening click")
+                menu_client.wait_said("menu open")
+                checks.check(bool(mcp.call("pointer_move", **at)), "the window still owns input while its popup has the keyboard")
+        finally:
+            mcp.close()
+    checks.finish(str(out))
+
+
+if __name__ == "__main__":
+    own_session_bus()
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--legacy", action="store_true")
+    modes.add_argument("--pending", action="store_true")
+    parser.add_argument("out", type=Path)
+    args = parser.parse_args()
+    run(args.out.resolve(), args.legacy, args.pending)

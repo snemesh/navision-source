@@ -1,0 +1,101 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Check what scripts/promote says with its exit status once the installer has
+# run (#2500), without root and without touching what is installed: a copy
+# of promote whose /usr/lib/novaos is a folder of the check's, an origin of
+# its own, and sudo, cargo and the installers made up.
+#
+# - a release that records the programs that were built: exit 0, `current`
+#   is the new release;
+# - the installer that ran — the release's before — does not copy a program
+#   the new tree lists: exit 6, not 1 («nothing new installed»), since
+#   `current` is the new release already; it says to run promote again;
+# - a program that is not the one built: exit 6 as well, and it says «подменили».
+#
+#   scripts/check-promote
+set -eu
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+fails=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1: $2"; fails=$((fails + 1)); }
+
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+mkdir -p "$T/bin"
+# sudo runs the command; cargo «builds» the two programs of the new tree.
+printf '#!/bin/sh\nexec "$@"\n' >"$T/bin/sudo"
+printf '#!/bin/sh\nmkdir -p "$CARGO_TARGET_DIR/release"; echo c >"$CARGO_TARGET_DIR/release/nova-comp"; echo n >"$CARGO_TARGET_DIR/release/nova-new"\n' >"$T/bin/cargo"
+chmod +x "$T/bin/sudo" "$T/bin/cargo"
+PATH="$T/bin:$PATH"
+
+# The origin promote builds: its install-base --bins lists two programs.
+git init -q -b main "$T/origin"
+mkdir -p "$T/origin/scripts"
+for s in build-foot build-bwrap apply-release; do printf '#!/bin/sh\nexit 0\n' >"$T/origin/scripts/$s"; done
+printf '#!/bin/sh\n[ "$1" = --bins ] && { echo nova-comp; echo nova-new; exit 0; }\nexit 9\n' >"$T/origin/scripts/install-base"
+chmod +x "$T/origin/scripts/"*
+echo /target >"$T/origin/.gitignore"
+git -C "$T/origin" add -A
+git -C "$T/origin" -c user.name=p -c user.email=p@p commit -qm one
+
+# world NAME RECORDS: a machine whose installed release's installer writes
+# the output of RECORDS (a shell snippet run in the tree) as the new
+# release's SHA256SUMS and moves `current` to it; then promote runs there.
+world() {
+    W="$T/$1"
+    B="$W/base"
+    mkdir -p "$W/home" "$B/releases/old/scripts"
+    git clone -q "$T/origin" "$W/co"
+    sed -e "s|^BASE=/usr/lib/novaos|BASE=$B|" -e "s|^BROKER=/usr/local/libexec/nova-rootd|BROKER=$W/no-broker|" \
+        "$ROOT/scripts/promote" >"$W/co/scripts/promote"
+    chmod +x "$W/co/scripts/promote"
+    cat >"$B/releases/old/scripts/install-base" <<EOF2
+#!/bin/sh
+tree=\$1; sha=\$(git -C "\$tree" rev-parse HEAD)
+mkdir -p "$B/releases/\$sha/scripts" "$B/bin"
+cp "$ROOT/scripts/nova-test-summary" "$B/releases/\$sha/scripts/nova-test-summary"
+cat >"$B/releases/\$sha/scripts/install-base" <<'ACTIVE'
+#!/bin/sh
+exec "$ROOT/scripts/install-base" --dry-run "$B" "\$@"
+ACTIVE
+chmod +x "$B/releases/\$sha/scripts/install-base"
+(cd "\$tree" && $2) >"$B/releases/\$sha/SHA256SUMS"
+ln -sfn "releases/\$sha" "$B/current"
+EOF2
+    chmod +x "$B/releases/old/scripts/install-base"
+    ln -s releases/old "$B/current"
+    code=0
+    out=$(HOME="$W/home" XDG_STATE_HOME="$W/state" "$W/co/scripts/promote" 2>&1) || code=$?
+    now=$(readlink "$B/current")
+}
+exits() { if [ "$code" -eq "$2" ]; then ok "$1: exit $code"; else bad "$1: exit $code, want $2" "$out"; fi; }
+says() { if printf '%s\n' "$out" | grep -q -- "$2"; then ok "$1"; else bad "$1" "$out"; fi; }
+moved() { if [ "$now" != releases/old ]; then ok "$1"; else bad "$1" "current -> $now"; fi; }
+
+world same 'sha256sum target/release/nova-comp target/release/nova-new'
+exits "the release records what was built" 0
+moved "current is the new release"
+if [ -x "$B/bin/nova-test-summary" ] && "$B/bin/nova-test-summary" -- /bin/true >"$W/receipt" && grep -q '^exit=0 ' "$W/receipt"; then
+    ok "promote exposes and runs a command unknown to the installer which switched current"
+else
+    bad "the new command must work on the first upgrade" "$out"
+fi
+
+world older 'sha256sum target/release/nova-comp'
+moved "an installer that does not know a new program: current is the new release all the same"
+exits "so promote does not end as «nothing new installed»" 6
+says "it names the program the release lacks" "target/release/nova-new"
+says "and says to run promote again" "Запустите promote ещё раз"
+
+world swapped 'sha256sum target/release/nova-comp; echo "0000000000000000000000000000000000000000000000000000000000000000  target/release/nova-new"'
+moved "a program that is not the one built: current is the new release"
+exits "and promote says so with its own code" 6
+says "it says the program may have been swapped" "подменили"
+
+if [ "$fails" -ne 0 ]; then
+    echo "check-promote: $fails failed" >&2
+    exit 1
+fi
+echo "check-promote: all passed"

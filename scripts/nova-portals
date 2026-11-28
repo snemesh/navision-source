@@ -1,0 +1,231 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# xdg-desktop-portal for NovaOS: screen sharing and other programs'
+# screenshots go through xdg-desktop-portal-wlr, whose chooser is NovaOS's
+# own picker of a monitor or a window (scripts/nova-share-pick); opening and
+# saving files through NovaOS's own backend (nova-portal: a Files window over
+# the asking app); the rest through the GTK portal, secrets through GNOME
+# Keyring, whose password NovaOS asks in its own window. Folders open in Files (a browser's «Show in folder», xdg-open):
+# nova-portal is the file manager on the bus (FileManager1) and Files the
+# default app for folders; text opens in the editor (nova-editor), pictures in
+# the viewer (nova-view). The GTK portal's own dialogs load nova-gtk3-module
+# as NovaOS's apps do.
+#
+# nova-session runs this at every start; run it by hand inside a NovaOS that
+# was started before it existed. The files it writes stay yours once you
+# change their first line.
+set -u
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# The installed release goes by its `current` link, as nova-session does: the
+# files written here then start the release installed by then, not one a
+# later install removes (scripts/apply-release).
+case "$ROOT" in
+    */releases/*)
+        BASE=${ROOT%/releases/*}
+        if [ "$(readlink -f "$BASE/current")" = "$ROOT" ]; then ROOT="$BASE/current"; fi ;;
+esac
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+PORTAL="$ROOT/target/release/nova-portal"
+FILES="$ROOT/target/release/nova-files"
+MODULE="$ROOT/target/release/libnova_gtk3_module.so"
+MARK='# NovaOS writes this file at every start (scripts/nova-portals); change this line to keep your own.'
+
+# Remove a file NovaOS wrote, unless it is yours now.
+unmanage() {
+    if [ -e "$1" ] && [ "$(head -n 1 "$1")" = "$MARK" ]; then
+        rm -f "$1"
+    fi
+}
+
+# Write lines to a file NovaOS keeps up to date.
+managed() {
+    file=$1
+    shift
+    if [ ! -e "$file" ] || [ "$(head -n 1 "$file")" = "$MARK" ]; then
+        mkdir -p "$(dirname "$file")"
+        printf '%s\n' "$MARK" "$@" >"$file"
+    fi
+}
+
+managed "$CONF/xdg-desktop-portal/novaos-portals.conf" \
+    '[preferred]' \
+    'default=gtk' \
+    'org.freedesktop.impl.portal.FileChooser=nova;gtk' \
+    'org.freedesktop.impl.portal.ScreenCast=wlr' \
+    'org.freedesktop.impl.portal.Screenshot=wlr' \
+    'org.freedesktop.impl.portal.Secret=gnome-keyring'
+managed "$CONF/xdg-desktop-portal-wlr/NovaOS" \
+    '[screencast]' \
+    'chooser_type=simple' \
+    "chooser_cmd='$ROOT/scripts/nova-share-pick'"
+
+# NovaOS's file chooser: D-Bus starts nova-portal on the first call, and the
+# portal finds it by its .portal file. Not built yet: GTK's chooser stays.
+if [ -x "$PORTAL" ]; then
+    managed "$DATA/dbus-1/services/org.freedesktop.impl.portal.desktop.nova.service" \
+        '[D-BUS Service]' \
+        'Name=org.freedesktop.impl.portal.desktop.nova' \
+        "Exec=$PORTAL"
+    managed "$DATA/xdg-desktop-portal/portals/nova.portal" \
+        '[portal]' \
+        'DBusName=org.freedesktop.impl.portal.desktop.nova' \
+        'Interfaces=org.freedesktop.impl.portal.FileChooser;' \
+        'UseIn=NovaOS'
+    # "Show in folder": apps ask org.freedesktop.FileManager1 first.
+    managed "$DATA/dbus-1/services/org.freedesktop.FileManager1.service" \
+        '[D-BUS Service]' \
+        'Name=org.freedesktop.FileManager1' \
+        "Exec=$PORTAL"
+else
+    # Files of an earlier build must not send the portal to a missing program.
+    unmanage "$DATA/dbus-1/services/org.freedesktop.impl.portal.desktop.nova.service"
+    unmanage "$DATA/xdg-desktop-portal/portals/nova.portal"
+    unmanage "$DATA/dbus-1/services/org.freedesktop.FileManager1.service"
+    echo "NovaOS: build nova-portal (cargo build --release) for NovaOS's own file chooser" >&2
+fi
+
+# Files opens folders: without it no installed app says it does, and the
+# portal asks «Open With…» for every folder a program shows. It stays out of
+# app lists (the dock has it); a default the user chose is kept.
+if [ -x "$FILES" ]; then
+    managed "$DATA/applications/nova-files.desktop" \
+        '[Desktop Entry]' \
+        'Type=Application' \
+        'Name=Файлы' \
+        'Name[en]=Files' \
+        'Comment=NovaOS file manager' \
+        "Exec=$FILES %U" \
+        'Icon=system-file-manager' \
+        'MimeType=inode/directory;' \
+        'StartupWMClass=nova-files' \
+        'NoDisplay=true'
+    if command -v xdg-mime >/dev/null 2>&1; then
+        case "$(xdg-mime query default inode/directory 2>/dev/null)" in
+            '' | nova-files.desktop) xdg-mime default nova-files.desktop inode/directory ;;
+        esac
+    fi
+else
+    unmanage "$DATA/applications/nova-files.desktop"
+fi
+
+# The keyring's password in NovaOS's own window (nova-keyring-prompter,
+# docs/adr/0002-keyring-login.md): D-Bus starts it on gnome-keyring's first
+# prompt in place of gcr-prompter, whose file comes later on the search path.
+# It is there before the desktop is at every later login, and a prompt asked
+# before the screen exists waits for it. Not built: gcr's prompter stays.
+PROMPTER="$ROOT/target/release/nova-keyring-prompter"
+if [ -x "$PROMPTER" ]; then
+    managed "$DATA/dbus-1/services/org.gnome.keyring.SystemPrompter.service" \
+        '[D-BUS Service]' \
+        'Name=org.gnome.keyring.SystemPrompter' \
+        "Exec=$PROMPTER"
+else
+    unmanage "$DATA/dbus-1/services/org.gnome.keyring.SystemPrompter.service"
+fi
+# The bus reads its service files again (dbus-broker does not watch them):
+# once, after the last of them is written or removed. Asked before the
+# prompter's file, it did not know it until the next login (#2526).
+busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig >/dev/null 2>&1 || true
+
+# The editor opens text. NovaOS's own apps prefer it by themselves
+# (nova-open); other programs (xdg-open, a browser's downloads) find it as
+# the default for the text types the user has not chosen a program for in
+# their own list — a choice there stays. It stays out of app lists (the
+# dock has it). HTML is the browser's.
+EDITOR_BIN="$ROOT/target/release/nova-editor"
+TEXT_TYPES='text/plain text/markdown text/x-markdown text/x-log text/csv text/tab-separated-values text/x-readme
+text/x-rust text/x-python text/x-python3 text/x-csrc text/x-chdr text/x-c++src text/x-c++hdr text/x-go text/x-java
+text/javascript application/javascript text/x-typescript application/typescript text/css text/x-scss text/xml
+application/xml application/json application/x-yaml application/yaml text/x-yaml application/toml text/x-toml
+text/x-ini text/x-shellscript application/x-shellscript text/x-makefile text/x-cmake text/x-sql application/sql
+text/x-diff text/x-patch text/x-lua text/x-ruby text/x-php text/x-kotlin text/x-swift text/x-dockerfile inode/x-empty'
+
+# The .desktop name the user's own list makes the default for type $1, if any.
+named_default() {
+    [ -f "$CONF/mimeapps.list" ] || return 0
+    awk -v t="$1" '/^\[/ { s = $0; next } s == "[Default Applications]" { i = index($0, "="); if (i && substr($0, 1, i - 1) == t) { v = substr($0, i + 1); sub(/;.*/, "", v); print v; exit } }' "$CONF/mimeapps.list"
+}
+
+if [ -x "$EDITOR_BIN" ]; then
+    managed "$DATA/applications/nova-editor.desktop" \
+        '[Desktop Entry]' \
+        'Type=Application' \
+        'Name=Редактор' \
+        'Name[en]=Text Editor' \
+        'Comment=NovaOS text editor' \
+        "Exec=$EDITOR_BIN %U" \
+        'Icon=accessories-text-editor' \
+        "MimeType=$(printf '%s;' $TEXT_TYPES)" \
+        'StartupWMClass=nova-editor' \
+        'NoDisplay=true'
+    if command -v xdg-mime >/dev/null 2>&1; then
+        unset_types=''
+        for t in $TEXT_TYPES; do
+            [ -z "$(named_default "$t")" ] && unset_types="$unset_types $t"
+        done
+        # One call for all of them; nothing at all once they are set.
+        if [ -n "$unset_types" ]; then
+            # shellcheck disable=SC2086
+            xdg-mime default nova-editor.desktop $unset_types
+        fi
+    fi
+else
+    unmanage "$DATA/applications/nova-editor.desktop"
+fi
+
+# The viewer shows pictures and PDF, as the editor text: NovaOS's own apps prefer it
+# by themselves (nova-open); other programs (a browser's downloads, xdg-open)
+# find it as the default for the picture types the user has not chosen a
+# program for in their own list. «Разметка» is a button inside it.
+VIEWER_BIN="$ROOT/target/release/nova-view"
+PICTURE_TYPES='image/png image/jpeg image/pjpeg image/webp image/gif image/svg+xml application/pdf'
+
+if [ -x "$VIEWER_BIN" ]; then
+    managed "$DATA/applications/nova-view.desktop" \
+        '[Desktop Entry]' \
+        'Type=Application' \
+        'Name=Просмотр' \
+        'Name[en]=Preview' \
+        'Comment=NovaOS picture viewer' \
+        "Exec=$VIEWER_BIN %U" \
+        'Icon=image-viewer' \
+        "MimeType=$(printf '%s;' $PICTURE_TYPES)" \
+        'StartupWMClass=nova-view' \
+        'NoDisplay=true'
+    if command -v xdg-mime >/dev/null 2>&1; then
+        unset_types=''
+        for t in $PICTURE_TYPES; do
+            [ -z "$(named_default "$t")" ] && unset_types="$unset_types $t"
+        done
+        if [ -n "$unset_types" ]; then
+            # shellcheck disable=SC2086
+            xdg-mime default nova-view.desktop $unset_types
+        fi
+    fi
+else
+    unmanage "$DATA/applications/nova-view.desktop"
+fi
+
+# The portals are the user's services: they must know the desktop and its
+# display. One started before (by another desktop) chose its backends then,
+# so it starts again.
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment --systemd XDG_CURRENT_DESKTOP=NovaOS XDG_SESSION_TYPE=wayland \
+        "WAYLAND_DISPLAY=${NOVA_WAYLAND_SOCKET:-wayland-nova}" || true
+    # The GTK portal's dialogs as NovaOS's apps have them: laid out as ours,
+    # and an error box over its modal «Open With…» can be answered.
+    if [ -e "$MODULE" ]; then
+        dbus-update-activation-environment --systemd "GTK_MODULES=$MODULE" || true
+    fi
+fi
+# --no-block: the portal comes up only once NovaOS has a display, and this runs
+# before the compositor. Waited for, a portal still running from an earlier
+# login (the user's systemd outlives a logout while SSH sessions stay) would
+# hold the start here, with only the console on screen (2026-10-27).
+systemctl --user --no-block try-restart xdg-desktop-portal.service xdg-desktop-portal-gtk.service >/dev/null 2>&1 || true
+
+if [ ! -x /usr/libexec/xdg-desktop-portal-wlr ]; then
+    echo "NovaOS: screen sharing in browsers needs  sudo apt install xdg-desktop-portal-wlr grim" >&2
+fi

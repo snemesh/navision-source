@@ -1,0 +1,61 @@
+# What the NovaOS desktop runs or talks to besides its own programs, on
+# Ubuntu 26.04: one package a line. scripts/install-system installs these;
+# the libraries NovaOS's programs link come on their own, from the list
+# scripts/pack-release writes into each release (`packages`).
+#
+# The session: the user's bus and systemd units, the agents' sandbox, the
+# keyring at login, Xwayland for X11 programs, the screen-sharing portals.
+dbus-user-session
+bubblewrap
+gnome-keyring
+libpam-gnome-keyring
+libsecret-tools
+xwayland
+xdg-desktop-portal
+xdg-desktop-portal-gtk
+xdg-desktop-portal-wlr
+grim
+xdg-utils
+# gio reads and checks the GTK bookmark version before Files saves it.
+libglib2.0-bin
+# Graphics: Mesa's GL, GLES, EGL and GBM for every GPU it drives, Vulkan too.
+libgl1-mesa-dri
+libegl-mesa0
+libgles2
+libgbm1
+mesa-vulkan-drivers
+# Sound and the microphone (nova-voxd, interface sounds).
+pipewire
+pipewire-pulse
+pipewire-bin
+wireplumber
+alsa-utils
+# Sound in Bluetooth headphones and speakers: PipeWire's BlueZ plugin. Only
+# «Suggests» of wireplumber and pipewire-pulse, so --no-install-recommends
+# never brings it: without it BlueZ connects headphones that never play
+# («a2dp-sink profile connect failed: Protocol not available»).
+libspa-0.2-bluetooth
+# The control centre: Bluetooth, monitor brightness over DDC/CI, disks.
+bluez
+ddcutil
+udisks2
+polkitd
+# The terminal (NovaOS's foot needs foot's terminfo; tmux keeps sessions),
+# the agents' tools.
+foot
+foot-terminfo
+tmux
+python3
+git
+curl
+unzip
+# Emoji in colour (reactions in Помощник, emoji in answers): `nova-raster` sets them in it.
+fonts-noto-color-emoji
+# NovaOS's fonts.
+fonts-inter
+fonts-jetbrains-mono
+fonts-dejavu-core
+# The Помощник's conversation fonts («Внешний вид»): PT Serif and PT Sans, IBM Plex.
+fonts-paratype
+fonts-ibm-plex
+fontconfig

@@ -1,0 +1,74 @@
+<!-- org.freedesktop.UDisks2 2.10.91 (Ubuntu 2.10.91-1ubuntu2.1): the interfaces no
+     object on the server carried when the other fixtures were captured with
+     busctl's XML introspection. Generated from libudisks2.so.0 of the
+     same package with g_dbus_interface_info_generate_xml(udisks_*_interface_info()).
+     For every interface a live object did carry, this data and the bus agree. -->
+<node>
+  <interface name="org.freedesktop.UDisks2.Encrypted">
+    <method name="Unlock">
+      <arg type="s" name="passphrase" direction="in"/>
+      <arg type="a{sv}" name="options" direction="in"/>
+      <arg type="o" name="cleartext_device" direction="out"/>
+    </method>
+    <method name="Lock">
+      <arg type="a{sv}" name="options" direction="in"/>
+    </method>
+    <method name="ChangePassphrase">
+      <arg type="s" name="passphrase" direction="in"/>
+      <arg type="s" name="new_passphrase" direction="in"/>
+      <arg type="a{sv}" name="options" direction="in"/>
+    </method>
+    <method name="Resize">
+      <arg type="t" name="size" direction="in"/>
+      <arg type="a{sv}" name="options" direction="in"/>
+    </method>
+    <method name="Convert">
+      <arg type="s" name="target_version" direction="in"/>
+      <arg type="a{sv}" name="options" direction="in"/>
+    </method>
+    <method name="HeaderBackup">
+      <arg type="s" name="backup_file" direction="in"/>
+      <arg type="a{sv}" name="options" direction="in"/>
+    </method>
+    <property type="a(sa{sv})" name="ChildConfiguration" access="read"/>
+    <property type="s" name="HintEncryptionType" access="read"/>
+    <property type="t" name="MetadataSize" access="read"/>
+    <property type="o" name="CleartextDevice" access="read"/>
+  </interface>
+  <interface name="org.freedesktop.UDisks2.Job">
+    <method name="Cancel">
+      <arg type="a{sv}" name="options" direction="in"/>
+    </method>
+    <signal name="Completed">
+      <arg type="b" name="success"/>
+      <arg type="s" name="message"/>
+    </signal>
+    <property type="s" name="Operation" access="read"/>
+    <property type="d" name="Progress" access="read"/>
+    <property type="b" name="ProgressValid" access="read"/>
+    <property type="t" name="Bytes" access="read"/>
+    <property type="t" name="Rate" access="read"/>
+    <property type="t" name="StartTime" access="read"/>
+    <property type="t" name="ExpectedEndTime" access="read"/>
+    <property type="ao" name="Objects" access="read"/>
+    <property type="u" name="StartedByUID" access="read"/>
+    <property type="b" name="Cancelable" access="read"/>
+  </interface>
+  <interface name="org.freedesktop.UDisks2.Swapspace">
+    <method name="Start">
+      <arg type="a{sv}" name="options" direction="in"/>
+    </method>
+    <method name="Stop">
+      <arg type="a{sv}" name="options" direction="in"/>
+    </method>
+    <method name="SetLabel">
+      <arg type="s" name="label" direction="in"/>
+      <arg type="a{sv}" name="options" direction="in"/>
+    </method>
+    <method name="SetUUID">
+      <arg type="s" name="uuid" direction="in"/>
+      <arg type="a{sv}" name="options" direction="in"/>
+    </method>
+    <property type="b" name="Active" access="read"/>
+  </interface>
+</node>

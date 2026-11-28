@@ -1,0 +1,5 @@
+/target
+*.png
+!docs/screens/*.png
+!design/**/*.png
+__pycache__/

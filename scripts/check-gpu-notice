@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the graphics driver's check at login (#1630, docs/INSTALL.md
+«Видеокарта») against a headless NovaOS, with stand-ins for the check and
+the fix: the copy never reaches this machine's nova-sudo, apt or drivers.
+
+- the check finds a problem: a banner «Видеокарта — …» at the top right says
+  what will be done, and stays;
+- its cross is «Не сейчас»: the banner goes, and `nova-report --gpu-dismiss`
+  remembers the problem's key in the copy's state folder;
+- a click is «Починить»: the stand-in runs (not nova-sudo), the banner says
+  its lines as they come while it runs, then how it ended — the Secure Boot
+  key to confirm, a reboot — and the fix's output is kept in gpu-fix.log;
+- the check finds nothing: no banner;
+- a test that gives no stand-in for the fix: «Починить» runs nothing and
+  says so.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-report
+    scripts/check-gpu-notice [OUT_DIR]
+
+Needs a GPU render node.
+"""
+
+import json
+import os
+import re
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, STILL, Checks, Desk, need, wait_for  # noqa: E402
+
+c = Checks()
+REPORT = os.path.join(RELEASE, "nova-report")
+OFFER = {"key": "nvidia-driver", "ask": True, "problem": "NVIDIA на nouveau", "does": ["поставлю драйвер NVIDIA"], "reboot": True}
+MOK = "Secure Boot включён: при перезагрузке подтвердите ключ (MOK)"
+
+
+def script(path, text):
+    with open(path, "w") as f:
+        f.write("#!/bin/sh\n" + text)
+    os.chmod(path, 0o755)
+    return path
+
+
+def hits(d, action):
+    try:
+        return json.loads(d.ctl("hits", "--json", action).stdout)
+    except json.JSONDecodeError:
+        return []
+
+
+def banner(d):
+    """The banner's words (its body's hit), or None."""
+    b = [h for h in hits(d, "Notice") if h["action"] == "Notice(Open)"]
+    return b[0] if b else None
+
+
+def words(d):
+    b = banner(d)
+    return b["label"] if b else ""
+
+
+def press(d, action):
+    h = (hits(d, action) or [None])[0]
+    if h:
+        d.click(h["x"] + h["w"] / 2, h["y"] + h["h"] / 2)
+    return h is not None
+
+
+def logged(d, what):
+    """`what` in the compositor's log, without the colours tracing puts in it."""
+    with open(d.log_path) as f:
+        return what in re.sub(r"\x1b\[[0-9;]*m", "", f.read())
+
+
+def desk(name, out, tmp, offer, fix=None):
+    check = script(os.path.join(tmp, name + "-check"), "cat <<'EOF'\n%s\nEOF\n" % json.dumps(offer, ensure_ascii=False))
+    env = {"NOVA_GPU_CHECK": check}
+    if fix:
+        env["NOVA_GPU_FIX"] = fix
+    return Desk(name, os.path.join(out, name), settings=STILL, env=env)
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="gpu-notice-")
+    need(REPORT, "nova-report")
+    tmp = tempfile.mkdtemp(prefix="gpu-notice-bin-")
+    go = os.path.join(tmp, "go")
+    ran = os.path.join(tmp, "ran")
+    fix = script(os.path.join(tmp, "fix"), f"""echo "$0 $*" > {ran}
+echo '== Видеокарта NVIDIA'
+echo '  Ставлю драйвер NVIDIA…'
+# Waits for the check to look at the banner while it runs (a stand-in only).
+while [ ! -e {go} ]; do sleep 0.05; done
+echo '  ! {MOK}' >&2
+echo reboot=yes
+""")
+
+    print("offer, not now")
+    with desk("gpu1", out, tmp, OFFER, fix) as d:
+        ok = wait_for(lambda: "Видеокарта — NVIDIA на nouveau" in words(d), alive=d.alive)
+        c.check(bool(ok), "a banner names the problem: %r" % words(d))
+        c.check("Починю: поставлю драйвер NVIDIA" in words(d), "and what will be done")
+        b = banner(d)
+        c.check(bool(b) and b["x"] + b["w"] > 1600 - 40 and b["y"] < 80, "at the top right: %s" % b)
+        d.shot("1-offer")
+        c.check(press(d, "Notice(Close)"), "the cross is there")
+        c.check(bool(wait_for(lambda: banner(d) is None, alive=d.alive)), "«Не сейчас» puts it away")
+        state = os.path.join(d.home, "state", "nova", "gpu-check.json")
+        c.check(bool(wait_for(lambda: os.path.exists(state), alive=d.alive)), "the refusal is remembered")
+        if os.path.exists(state):
+            c.check(json.load(open(state)).get("dismissed") == "nvidia-driver", "by the problem's key")
+        c.check(not os.path.exists(ran), "nothing was fixed")
+
+    print("offer, fix")
+    with desk("gpu2", out, tmp, OFFER, fix) as d:
+        c.check(bool(wait_for(lambda: banner(d), alive=d.alive)), "the banner again in a new session")
+        b = banner(d)
+        if b:
+            d.click(b["x"] + 80, b["y"] + b["h"] - 8)
+        c.check(bool(wait_for(lambda: "чиню драйвер" in words(d) and "Ставлю драйвер NVIDIA" in words(d), alive=d.alive)),
+                "while it runs the banner says its lines: %r" % words(d))
+        d.shot("2-fixing")
+        c.check(os.path.exists(ran) and open(ran).read().startswith(fix), "the stand-in ran, not nova-sudo")
+        c.check(not logged(d, "nova-sudo"), "nova-sudo was never named")
+        open(go, "w").close()
+        c.check(bool(wait_for(lambda: "готово" in words(d), alive=d.alive)), "the end: %r" % words(d))
+        c.check("MOK" in words(d), "the Secure Boot key to confirm is said")
+        d.shot("3-fixed")
+        log = os.path.join(d.home, "state", "nova", "gpu-fix.log")
+        c.check(os.path.exists(log) and "reboot=yes" in open(log).read(), "the fix's output is kept in gpu-fix.log")
+        c.check(logged(d, "gpu fix: ended") and logged(d, "reboot=true"), "the log says how it ended")
+        b = banner(d)
+        if b:
+            d.click(b["x"] + 80, b["y"] + b["h"] - 8)
+        c.check(bool(wait_for(lambda: banner(d) is None, alive=d.alive)), "a click puts the result away")
+
+    print("nothing to fix")
+    with desk("gpu3", out, tmp, {"key": "", "ask": False}) as d:
+        c.check(bool(wait_for(lambda: logged(d, "gpu check: nothing to offer"), alive=d.alive)), "the check ran")
+        c.check(banner(d) is None, "no banner")
+
+    print("no stand-in for the fix")
+    os.remove(ran)
+    with desk("gpu4", out, tmp, OFFER) as d:
+        b = wait_for(lambda: banner(d), alive=d.alive)
+        if b:
+            d.click(b["x"] + 80, b["y"] + b["h"] - 8)
+        c.check(bool(wait_for(lambda: "не получилось" in words(d), alive=d.alive)), "«Починить» says it cannot: %r" % words(d))
+        c.check(not os.path.exists(ran) and not logged(d, "gpu fix: started"), "and runs nothing")
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

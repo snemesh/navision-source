@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Frames of the Помощник's review tools on a headless NovaOS with
+`fake_agentd --review`: the CLI's skills in the `/` list, the context chip
+and its menu, comments on the lines of «Изменения» (one kept, one being
+written, the foot that sends them), the agent's «Ревью» as findings under
+their lines, and «PR» with «Влить» and what it does by itself (a failed
+check given to the agent, the merge once the checks pass) against a `gh`
+of the script's own. Each in the light and the dark theme.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/brain-review-look [--themes light,dark] OUT_DIR
+
+The session works in a git repository of the script's own (a change to
+`crates/nova-brain/src/limits.rs`), with this checkout's `.claude/skills`
+as the project's and two skills of a `CLAUDE_CONFIG_DIR` of its own as the
+user's. Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1),
+dbus-run-session and gdbus.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import Desk, own_session_bus, wait_for  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DESK = (1700, 1000)
+WINDOW = (30, 40, 1640, 940)
+FILE = "crates/nova-brain/src/limits.rs"
+
+OLD = '''//! The account's limit as the header shows it.
+
+use crate::AccountLimits;
+
+/// The limit the CLI told last, if its window is still current.
+pub fn current(all: &[AccountLimits], account: &str, now: i64) -> Option<&AccountLimits> {
+    all.iter()
+        .filter(|l| l.account == account)
+        .find(|l| l.limits.resets_at.map_or(true, |at| at > now))
+}
+
+/// «37%».
+pub fn share(told: &AccountLimits) -> String {
+    format!("{:.0}%", told.limits.used_percent)
+}
+
+/// "five_hour" → "5 ч".
+pub fn window_label(window: &str) -> &'static str {
+    match window {
+        "five_hour" => "5 ч",
+        _ => "",
+    }
+}
+'''
+
+NEW = '''//! The account's limit as the header shows it.
+
+use crate::AccountLimits;
+
+/// The limit the CLI told last, if its window is still current: of all
+/// the account's windows, the one used the most.
+pub fn current(all: &[AccountLimits], account: &str, now: i64) -> Option<&AccountLimits> {
+    all.iter()
+        .filter(|l| l.account == account)
+        .filter(|l| l.limits.resets_at.map_or(true, |at| at > now))
+        .max_by(|a, b| a.limits.used_percent.total_cmp(&b.limits.used_percent))
+}
+
+/// «37%».
+pub fn share(told: &AccountLimits) -> String {
+    let window = 5;
+    format!("{:.0}% · {window}", told.limits.used_percent)
+}
+
+/// "five_hour" → "5 ч", "seven_day" → "7 дн.".
+pub fn window_label(window: &str) -> &'static str {
+    match window {
+        "five_hour" => "5 ч",
+        "seven_day" => "7 дн.",
+        _ => "",
+    }
+}
+'''
+
+USER_SKILLS = {
+    "release-notes": "Write release notes from the merged pull requests since the last tag. Groups them.",
+    "pdf": "Read, fill and merge PDF files: forms, pages, text.",
+}
+
+
+# A `gh` that answers for pull request #42 of the work tree's branch from
+# `gh.json` beside it: its state, whether its checks failed, merges and
+# marks ready by writing it. Nothing goes to the network.
+FAKE_GH = r'''#!/usr/bin/env python3
+import json, os, subprocess, sys
+here = os.path.dirname(os.path.abspath(__file__))
+path = os.path.join(here, "gh.json")
+st = json.load(open(path))
+a = sys.argv[1:]
+def save():
+    json.dump(st, open(path, "w"))
+def run(name, ok, n):
+    return {"__typename": "CheckRun", "name": name, "workflowName": "CI", "status": "COMPLETED",
+            "conclusion": "SUCCESS" if ok else "FAILURE", "detailsUrl": "https://github.com/demo/limits/actions/runs/7/job/%d" % n}
+if a[:2] == ["pr", "view"]:
+    head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    checks = [run("build and test", True, 1), run("clippy", st["checks"] == "pass", 2), run("headless quick", True, 3)]
+    review = [{"author": {"login": "anna-dev"}, "state": "COMMENTED", "url": "https://github.com/demo/limits/pull/42#r1",
+               "body": "Почему `window_label`, а не слово из words? Подпись «7 дн.» на других языках не переведётся."}]
+    print(json.dumps({"number": 42, "title": "Лимит подписки: окна 5 ч и неделя", "state": st["state"], "isDraft": st["draft"],
+                      "url": "https://github.com/demo/limits/pull/42", "headRefName": "limits-window", "headRefOid": head,
+                      "baseRefName": "main", "reviewDecision": "", "statusCheckRollup": checks, "comments": [], "reviews": review,
+                      "mergeable": "MERGEABLE"}))
+elif a[:1] == ["api"]:
+    print("[]" if a[1] != "user" else json.dumps({"login": "demo", "name": "Demo"}))
+elif a[:2] == ["pr", "checks"]:
+    pass
+elif a[:2] == ["pr", "merge"]:
+    st["state"] = "MERGED"
+    save()
+elif a[:2] == ["pr", "ready"]:
+    st["draft"] = False
+    save()
+elif a[:2] == ["run", "view"]:
+    print("error: unneeded `return` statement\n  --> crates/nova-brain/src/limits.rs:27:5\n   |\n27 |     return \"\";\n   = note: `-D clippy::needless-return`")
+else:
+    sys.exit(1)
+'''
+
+
+def make_gh(root, checks="fail", draft=False):
+    """The fake `gh` in `root/bin`, its state as given."""
+    bin_dir = os.path.join(root, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    with open(os.path.join(bin_dir, "gh"), "w") as f:
+        f.write(FAKE_GH)
+    os.chmod(os.path.join(bin_dir, "gh"), 0o755)
+    gh_state(root, state="OPEN", checks=checks, draft=draft)
+    return bin_dir
+
+
+def gh_state(root, **kw):
+    path = os.path.join(root, "bin", "gh.json")
+    st = {}
+    if os.path.exists(path):
+        with open(path) as f:
+            st = json.load(f)
+    st.update(kw)
+    with open(path, "w") as f:
+        json.dump(st, f)
+
+
+def make_repo(root):
+    work = os.path.join(root, "work")
+    os.makedirs(os.path.join(work, os.path.dirname(FILE)))
+    shutil.copytree(os.path.join(ROOT, ".claude", "skills"), os.path.join(work, ".claude", "skills"))
+    with open(os.path.join(work, FILE), "w") as f:
+        f.write(OLD)
+    who = "-c user.name=Check -c user.email=check@novaos.dev"
+    sh = "set -e; git init -q -b main; git add .; git %s commit -qm base; git checkout -qb limits-window; " \
+         "git remote add origin https://github.com/demo/limits.git" % who
+    subprocess.run(["sh", "-c", sh], cwd=work, check=True)
+    with open(os.path.join(work, FILE), "w") as f:
+        f.write(NEW)
+    subprocess.run(["sh", "-c", "git add . && git %s commit -qm 'Limits: the busiest window'" % who], cwd=work, check=True)
+    home = os.path.join(root, "claude-home")
+    for name, about in USER_SKILLS.items():
+        os.makedirs(os.path.join(home, "skills", name))
+        with open(os.path.join(home, "skills", name, "SKILL.md"), "w") as f:
+            f.write("---\nname: %s\ndescription: %s\n---\n" % (name, about))
+    return work, home
+
+
+def node(nodes, pred):
+    return next((n for n in nodes if pred(n)), None)
+
+
+def named(nodes, name, role=None):
+    return node(nodes, lambda n: n.name == name and (role is None or role in n.role))
+
+
+def scene(theme, out):
+    from brain_desk import Brain
+    root = tempfile.mkdtemp(prefix="brain-review-")
+    work, home = make_repo(root)
+    bin_dir = make_gh(root)
+    env = {"CLAUDE_CONFIG_DIR": home, "NOVA_LANG": "ru", "PATH": bin_dir + os.pathsep + os.environ.get("PATH", "")}
+    with Desk("br%d%s" % (os.getpid(), theme[0]), out, size=DESK, settings={"theme": theme, "dust": False}, env=env) as d:
+        b = Brain(d, extra=["--review", root])
+        if not b.open(["--session", "15"]):
+            raise SystemExit("the window did not open")
+        b.place(*WINDOW)
+        win = b.window()["id"]
+
+        def shot(name):
+            d.settle()
+            d.shot("%s-%s" % (name, theme), "--window", win, "--frame")
+
+        nodes = b.nodes()
+        shot("0-chat")
+        # 1. The `/` list: the window's commands, then the CLI's skills.
+        composer = node(nodes, lambda n: "text" in n.role or n.name in ("Сообщение", "Поле ввода"))
+        if composer:
+            d.click(*composer.centre)
+        d.type("/")
+        wait_for(lambda: any("novaos-dev" in n.name for n in b.nodes()), 10)
+        shot("1-slash")
+        d.type("c")
+        shot("1b-slash-c")
+        d.keys("Escape")
+        d.keys("ctrl+a")
+        d.keys("BackSpace")
+        # 2. The context chip and its menu.
+        nodes = b.nodes()
+        chip = node(nodes, lambda n: n.name == "Контекст · этот чат" or (n.name.endswith("%") and n.name != "37%" and "button" in n.role))
+        if chip:
+            d.click(*chip.centre)
+            shot("2-context")
+            compact = node(b.nodes(), lambda n: n.name.startswith("Сжать сейчас"))
+            if compact:
+                d.click(*compact.centre)
+                wait_for(lambda: any(n.name.startswith("Разговор сжат") for n in b.nodes()), 10)
+                shot("2b-compacted")
+            else:
+                d.keys("Escape")
+        else:
+            print("  no context chip: %s" % [n.name for n in nodes if "button" in n.role])
+        # 3. Comments on the lines of «Изменения».
+        nodes = b.nodes()
+        toggle = node(nodes, lambda n: n.name == "Изменения" and "toggle" in n.role)
+        if toggle:
+            d.click(*toggle.centre)
+
+        def find(text):
+            got = [n for n in b.nodes() if text in n.name and "button" in n.role]
+            return got[0] if got else None
+
+        wait_for(lambda: find("let window = 5;"), 10)
+
+        def hover(ln):
+            d.ctl("pointer", int(ln.x + 160), int(ln.centre[1]))
+            d.settle()
+
+        def comment(text, said, keep):
+            ln = find(text)
+            hover(ln)
+            d.click(int(ln.x + 13), int(ln.centre[1]))
+            d.type(said)
+            if keep:
+                d.keys("Return")
+
+        ln = find("let window = 5;")
+        if ln is None:
+            print("  no diff line, nodes: %s" % [(n.name, n.role) for n in b.nodes()][-30:])
+            return
+        hover(ln)
+        shot("3-plus")
+        comment(".max_by(", "Если окон нет совсем, покажи прочерк, а не 0%", True)
+        comment("let window = 5;", "Не константой: бери окно из ответа CLI", False)
+        d.ctl("pointer", 1000, 300)
+        shot("4-comments")
+        d.keys("Escape")
+
+        def press(pred, what):
+            n = node(b.nodes(), pred)
+            if n is None:
+                print("  no %s: %s" % (what, [x.name for x in b.nodes() if "button" in x.role][-40:]))
+                return False
+            d.click(*n.centre)
+            return True
+
+        # 5. «Ревью»: the agent's findings under their lines, one on a folded line under the card's head.
+        press(lambda n: n.name == "Сбросить" and "button" in n.role, "«Сбросить»")
+        if press(lambda n: n.name == "Ревью" and "button" in n.role, "«Ревью»"):
+            wait_for(lambda: any("note-edit" in n.name for n in b.nodes()), 15)
+            d.ctl("pointer", 1000, 300)
+            shot("5-review")
+        # 6. «PR»: a failed check, a word of review, «Влить» waiting, the switches off.
+        press(lambda n: n.name == "Сбросить" and "button" in n.role, "«Сбросить»")
+        if press(lambda n: (n.name.startswith("PR #42") or n.name.endswith(": pr")) and "button" in n.role, "«PR #42»"):
+            wait_for(lambda: any(n.name.startswith("Чинить") for n in b.nodes()), 15)
+            shot("6-pr")
+            # 7. «Чинить … сам»: the failed check's log goes to the agent without a press.
+            if press(lambda n: n.name.startswith("Чинить"), "the fix switch"):
+                wait_for(lambda: any("needless" in n.name or "return" in n.name for n in b.nodes()), 15)
+                d.settle()
+                shot("7-autofix")
+            # 8. The checks passed: «Влить, когда проверки пройдут» merges; «В архив» follows.
+            gh_state(root, checks="pass")
+            press(lambda n: n.name == "Обновить" and "button" in n.role, "«Обновить»")
+            d.settle()
+            shot("8-can-merge")
+            if press(lambda n: n.name.startswith("Влить, когда"), "the merge switch"):
+                wait_for(lambda: any(n.name == "В архив" for n in b.nodes()), 15)
+                shot("9-merged")
+
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = args[0] if args else tempfile.mkdtemp(prefix="brain-review-look-")
+    own_session_bus()
+    for t in themes:
+        scene(t, out)
+    print(out)
+
+
+if __name__ == "__main__":
+    main()

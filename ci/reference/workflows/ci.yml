@@ -1,0 +1,328 @@
+# The workspace builds, clippy finds nothing (warnings are errors), and the
+# tests pass: checked once, on the merge train's batch (docs/TRAIN.md), the
+# crates the batch changed and those depending on them (scripts/ci-affected).
+# A pull request of its own is not built: only the train's pull request runs
+# these jobs. A push to main that is the checked batch checks nothing again;
+# any other push to main checks everything. Tests that need
+# what a runner lacks (a GPU, a running compositor, PipeWire, the user's
+# session bus) skip themselves or are #[ignore]d; see CLAUDE.md.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    # closed only ends what still waits: its run joins the pull request's
+    # concurrency group, which cancels the waiting one, and does nothing itself.
+    # A merged pull request's run would otherwise still take a runner.
+    # ready_for_review: a draft gets no CI (below), its session checks it
+    # itself; out of the draft, CI runs.
+    types: [opened, synchronize, reopened, closed, ready_for_review]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # A new push to a pull request replaces its run; main's runs all finish,
+  # so its cache, which the pull requests start from, gets saved.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  # scripts/ci-train tested: the train's runs of this commit.
+  actions: read
+
+env:
+  # The build server's toolchain (`rustc --version` there). Raise it together
+  # with fixing what the new clippy finds.
+  RUST_TOOLCHAIN: "1.99.1"
+  # Linked or probed with pkg-config at build time: libudev, libinput,
+  # libseat, libgbm (smithay's udev backend), libxkbcommon (smithay and
+  # smithay-client-toolkit), wayland (wayland-sys); FFmpeg's libraries,
+  # libva and libclang for nova-recd (ffmpeg-sys-next binds them with
+  # bindgen); nasm for openh264's assembly (nova-remoted's H.264, built
+  # from its sources by openh264-sys2).
+  BUILD_PACKAGES: >-
+    pkg-config
+    libudev-dev
+    libinput-dev
+    libseat-dev
+    libgbm-dev
+    libxkbcommon-dev
+    libwayland-dev
+    libavcodec-dev
+    libavformat-dev
+    libavfilter-dev
+    libavutil-dev
+    libswscale-dev
+    libswresample-dev
+    libavdevice-dev
+    libpostproc-dev
+    libva-dev
+    libclang-dev
+    nasm
+  # Used by tests: a private dbus-daemon (polkit agent, root broker, tray),
+  # bubblewrap (the agent cage; skipped where it may not make namespaces),
+  # system fonts for text drawn in tests, Vulkan on the CPU (lavapipe)
+  # for the GPU tests of wgpu, which on CI fail without an adapter
+  # (nova-render-wgpu's `offscreen::for_test`), and Mesa's software EGL
+  # (llvmpipe) for a nova-comp of the test's own, which without libEGL.so.1
+  # ends at its start (nova-comp's tests/remote_buffer_release.rs).
+  TEST_PACKAGES: >-
+    dbus
+    libglib2.0-bin
+    bubblewrap
+    fontconfig
+    fonts-dejavu-core
+    mesa-vulkan-drivers
+    libegl1
+    libegl-mesa0
+    libgl1-mesa-dri
+  # Seconds a job waits for another job's apt on our own machine: a first
+  # install of the packages there takes a few minutes; past ten, something
+  # holds the lock for good and the job says so.
+  APT_LOCK_WAIT: "600"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # No debug info: the target is a few GB instead of tens, and links faster.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  changes:
+    name: what changed
+    # A pull request is checked in the train's batch, with all that wait, not
+    # on its own: until 2026-11-26 every one was built twice, and the batch
+    # waited behind them for a runner (up to 35 minutes).
+    if: >-
+      github.event.action != 'closed' &&
+      (github.event_name == 'push' || github.head_ref == 'train')
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","novaos-ci"]') }}
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.affected.outputs.rust }}
+      packages: ${{ steps.affected.outputs.packages }}
+      deps: ${{ steps.affected.outputs.deps }}
+      checked: ${{ steps.affected.outputs.checked }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The merge commit and the base it was made on.
+          fetch-depth: 2
+          clean: ${{ runner.environment == 'github-hosted' }}
+      - name: On our own machine the last job's leftovers go, its build stays
+        if: runner.environment != 'github-hosted'
+        run: scripts/ci-own-machine
+      # cargo metadata: GitHub's machine has a Rust, ours has only what a job installs.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      # A push to main that is the train's batch (docs/TRAIN.md) was built and
+      # tested as its pull request, on this very tree: nothing to do again.
+      - id: affected
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = push ] && scripts/ci-train tested "${{ github.sha }}"; then
+            printf 'rust=none\npackages=\ndeps=false\nchecked=true\n' >>"$GITHUB_OUTPUT"
+          else
+            # A pull request: what it changes since its base; the train's batch moved
+            # onto a new main: what main brought since the checked batch (ci-train base).
+            scripts/ci-affected ${{ github.event_name == 'pull_request' && '"$(scripts/ci-train base)"' || '--all' }}
+          fi
+
+  clippy:
+    name: clippy
+    needs: changes
+    # Not on main's push of a checked batch: the same tree, nothing to do again.
+    if: needs.changes.outputs.checked != 'true'
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","novaos-ci"]') }}
+    timeout-minutes: 60
+    env:
+      SCOPE: ${{ needs.changes.outputs.rust == 'some' && needs.changes.outputs.packages || '--workspace' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: ${{ runner.environment == 'github-hosted' }}
+      - name: On our own machine the last job's leftovers go, its build stays
+        if: runner.environment != 'github-hosted'
+        run: scripts/ci-own-machine
+      # target/ is shared with headless.yml's release builds of other commits:
+      # only what changed since any build kept in it is new (#899).
+      - name: Only what changed since the builds kept in target/ is new
+        if: runner.environment != 'github-hosted'
+        run: scripts/ci-mtimes
+      - name: System libraries
+        run: |
+          # On our own machine they stay from the last job, and its jobs run side
+          # by side: apt only when one is missing, then waiting its turn at the lock.
+          dpkg -s $BUILD_PACKAGES >/dev/null 2>&1 && exit 0
+          sudo apt-get -o DPkg::Lock::Timeout=$APT_LOCK_WAIT update -q
+          sudo apt-get -o DPkg::Lock::Timeout=$APT_LOCK_WAIT install -y -q --no-install-recommends $BUILD_PACKAGES
+      - uses: dtolnay/rust-toolchain@master
+        id: toolchain
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.rust != 'none' && runner.environment == 'github-hosted'
+        with:
+          # Only main saves: the pull requests start from it, and their own
+          # caches would push main's out of the repository's 10 GB.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: No copies of shared helpers, every allow with its reason
+        run: scripts/check-hygiene
+      - name: Hygiene and the done rule tell a file's code from its tests
+        run: python3 -m unittest scripts/tests/test_hygiene_split.py
+      - name: Our source files carry the licence header, the script's own tests run (scripts/license-headers)
+        run: python3 -m unittest scripts/tests/test_license_headers.py
+      - name: A script's usage is its header's own lines, an installer can be run
+        run: python3 -m unittest scripts/tests/test_usage_lines.py
+      - name: An allow's reason is a reason (scripts/check-hygiene, rule 1)
+        run: python3 -m unittest scripts/tests/test_hygiene_allows.py
+      - name: What root runs outside install-* is in the trusted base's list (#2528)
+        run: python3 -m unittest scripts/tests/test_tcb_paths.py
+      - name: The checks' waits end on an exited process or quiet, never on the clock
+        run: python3 -m unittest scripts/tests/test_headless_wait.py
+      - name: A check that cannot run says skipped (77), not passed
+        run: python3 -m unittest scripts/tests/test_check_skips.py
+      - name: An install keeps the release the session runs from
+        run: python3 -m unittest scripts/tests/test_exec_ready.py && scripts/check-releases
+      - name: The auto-install decides a restart only by this release's apply.json (#2063)
+        run: scripts/check-auto-install
+      - name: promote's exit says whether the new release is installed (#2500)
+        run: scripts/check-promote
+      - name: An install brings root's services along, never stopping a running one (#2450)
+        run: scripts/check-root-refresh
+      - name: A refreshed service of root's that never stops by itself is asked to make way, and what runs old is said (#2450)
+        run: scripts/check-root-retire
+      - name: nova-portals asks the bus to read its service files once all are written (#2526)
+        run: scripts/check-portals
+      - name: The installer for other machines reads them and checks what it installs
+        run: scripts/check-install
+      - name: Test receipts preserve failures and share full logs across worktrees
+        run: scripts/check-test-summary
+      - name: novaos says of its spare build what it does with it (#2532)
+        run: scripts/check-session-spare
+      - name: Every check of the night has its row in the headless baseline, a red one names its issue
+        run: scripts/check-ci --lint && python3 -m unittest scripts/tests/test_check_ci_lint.py
+      - name: check-ci's scheduler runs checks side by side, the longest first
+        run: python3 -m unittest scripts/tests/test_ci_pool.py
+      - name: check-docs never passes having checked nothing by mistake
+        run: python3 -m unittest scripts/tests/test_check_docs.py
+      - name: A latency check sees the slices the machine starved it, steal and llvmpipe's threads too (#1508)
+        run: python3 -m unittest scripts/tests/test_cpu_wait.py
+      - name: A check runs when a helper in its folder changes (scripts/ci-affected)
+        run: python3 -m unittest scripts/tests/test_ci_affected.py
+      - name: The GPU's smoothness after an install is worse only when every run is, twice, not by the noise (scripts/gpu-hitch)
+        run: python3 -m unittest scripts/tests/test_gpu_hitch_judge.py
+      - name: Every test binary runs away from the machine and leaves nothing in /tmp, its exit and signals kept (#1059)
+        run: python3 -m unittest scripts/tests/test_test_runner.py
+      - name: The CI image draws with the session's fonts (#1898)
+        run: python3 -m unittest scripts/tests/test_ci_fonts.py
+      - name: Every test of scripts/tests runs somewhere, the ones no step named too
+        run: >
+          python3 -m unittest scripts/tests/test_tests_run.py scripts/tests/test_benchmark.py
+          scripts/tests/test_claude_sessions.py scripts/tests/test_install_packages.py
+          scripts/tests/test_nova_sandbox.py scripts/tests/test_response_probe.py
+          scripts/tests/test_site_sizes.py scripts/tests/test_test_user.py
+      - name: Builds outside a worktree are a cache with a budget, none evicted while in use (scripts/nova-target)
+        run: python3 -m unittest scripts/tests/test_nova_target.py
+      - name: The agent desk's Chrome never asks the user's keyring, the user's Chrome still does (#1532)
+        run: python3 -m unittest scripts/tests/test_nova_browser.py
+      - name: A launch never gives the session's bus a runtime folder of its own, the agent service names the login's (#2141)
+        run: python3 -m unittest scripts/tests/test_claude_launch.py scripts/tests/test_nova_agentd.py
+      - name: Nothing personal goes public, the publisher's audit finds it (scripts/check-public)
+        run: python3 -m unittest scripts/tests/test_check_public.py scripts/tests/test_secret_shapes.py
+      - name: Every crate the programs carry has its licence in the release (scripts/third-party-licenses)
+        run: python3 -m unittest scripts/tests/test_third_party_licenses.py
+      - name: A kept target/ never passes a stale build for a fresh one (#899)
+        run: scripts/check-ci-mtimes
+      - name: The train retries a flake, blames no machine and rechecks only what main brought
+        run: scripts/check-ci-train
+      # One check of the batch names all that is wrong with it: clippy and the doc
+      # links run though a script's check above failed (not when the machine did,
+      # before the toolchain), and --keep-going names every crate that fails, so
+      # the train drops all who broke the batch at once.
+      - if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && needs.changes.outputs.rust != 'none' }}
+        run: cargo clippy $SCOPE --all-targets --locked --keep-going -- -D warnings
+      - name: The doc comments' links lead somewhere
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && needs.changes.outputs.rust != 'none' }}
+        run: scripts/check-docs $SCOPE --locked --keep-going
+      # On our own machine rustc goes through its compile cache, sccache
+      # (scripts/ci-own-machine sets RUSTC_WRAPPER): its hits and misses here.
+      - name: Compile cache
+        if: always() && runner.environment != 'github-hosted'
+        run: '[ -z "${RUSTC_WRAPPER:-}" ] || "$RUSTC_WRAPPER" --stop-server 2>/dev/null || true'
+
+  # RustSec advisories, bans and sources of the dependencies (deny.toml), when the
+  # pull request changes them; licenses only as a report until the project's own
+  # license is chosen (#1263). A new advisory against an unchanged Cargo.lock is
+  # found by the night run (deps.yml), which opens an issue, so it never holds an
+  # unrelated pull request or the train's batch red.
+  dependencies:
+    name: dependencies
+    needs: changes
+    if: needs.changes.outputs.deps == 'true'
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","novaos-ci"]') }}
+    # cargo metadata and the advisory database's git fetch: a minute or two; ten
+    # means the network or the database hangs, and the job says so by failing.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: ${{ runner.environment == 'github-hosted' }}
+      - name: On our own machine the last job's leftovers go, its build stays
+        if: runner.environment != 'github-hosted'
+        run: scripts/ci-own-machine
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      # A prebuilt, checksummed cargo-deny; the version is the one deny.toml was written for.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+      - name: No known vulnerability, unsound or yanked crate, only crates.io as a source
+        run: scripts/check-deps
+
+  test:
+    name: build and test
+    needs: changes
+    if: needs.changes.outputs.rust != 'none'
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","linux","novaos-ci"]') }}
+    timeout-minutes: 60
+    env:
+      SCOPE: ${{ needs.changes.outputs.rust == 'some' && needs.changes.outputs.packages || '--workspace' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: ${{ runner.environment == 'github-hosted' }}
+      - name: On our own machine the last job's leftovers go, its build stays
+        if: runner.environment != 'github-hosted'
+        run: scripts/ci-own-machine
+      # target/ is shared with headless.yml's release builds of other commits:
+      # only what changed since any build kept in it is new (#899).
+      - name: Only what changed since the builds kept in target/ is new
+        if: runner.environment != 'github-hosted'
+        run: scripts/ci-mtimes
+      - name: System libraries
+        run: |
+          # On our own machine they stay from the last job, and its jobs run side
+          # by side: apt only when one is missing, then waiting its turn at the lock.
+          dpkg -s $BUILD_PACKAGES $TEST_PACKAGES >/dev/null 2>&1 && exit 0
+          sudo apt-get -o DPkg::Lock::Timeout=$APT_LOCK_WAIT update -q
+          sudo apt-get -o DPkg::Lock::Timeout=$APT_LOCK_WAIT install -y -q --no-install-recommends $BUILD_PACKAGES $TEST_PACKAGES
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          # The editor's formatter test runs rustfmt.
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build
+        run: cargo build $SCOPE --all-targets --locked --keep-going
+      - name: Test
+        run: cargo test $SCOPE --locked --no-fail-fast
+      - name: Compile cache
+        if: always() && runner.environment != 'github-hosted'
+        run: '[ -z "${RUSTC_WRAPPER:-}" ] || "$RUSTC_WRAPPER" --stop-server 2>/dev/null || true'

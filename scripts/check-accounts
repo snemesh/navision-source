@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Settings → Аккаунты and the first login's welcome work end to end.
+
+On a headless NovaOS of its own (1920×1080) whose settings.json has no
+«Готово» yet (`"welcomed": false`), started with `--welcome` (what the
+monitors' session does by itself):
+- Settings opens by itself at Аккаунты, the welcome over the rows, with
+  «Позже» and «Готово»; `nova-ctl hits` lists every row's button;
+- «Ввести ключ» of Диктовка opens Голосовой ввод in the same window;
+- «Позже» closes the window and keeps the welcome for the next login;
+- «Готово» writes `"welcomed": true` and closes the window, and the page
+  opened again has the rows alone;
+- a NovaOS with an older settings.json (no `welcomed`) opens nothing by itself;
+- one sign-in for everyone (a home of its own, stand-in `claude`, `codex`
+  and `tg`, never the user's logins): while Аккаунты and the Помощник's
+  «Агенты» show, a sign-in made anywhere — written where the CLI writes it,
+  no window closing — is on both pages at once, Claude and Codex; Telegram
+  as tg says it, asked again when the page shows. Before, the pages looked
+  again only when a window closed.
+Snapshots, light and dark, go to OUT_DIR.
+
+    cargo build --release --workspace --bins
+    scripts/check-accounts [OUT_DIR]
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1); never touches the
+desktop on the monitor.
+"""
+
+import json
+import os
+import socket
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, UI_WAIT, Checks, Desk, need, wait_for  # noqa: E402
+
+APP = os.path.join(RELEASE, "nova-settings")
+SIZE = (1920, 1080)
+FRESH = {"theme": "light", "dust": False, "motion": False, "welcomed": False}
+# How long a NovaOS that must not open Settings is watched for a window: the
+# welcome opens in well under a second where it does.
+NOTHING = 3.0
+
+
+def open_accounts(d):
+    """Settings at Аккаунты, as the control socket's `open_settings` asks."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(UI_WAIT)
+    with sock:
+        sock.connect(os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket))
+        sock.sendall(json.dumps({"op": "open_settings", "section": "accounts"}).encode() + b"\n")
+        return json.loads(sock.makefile("rb").readline() or b"null")
+
+
+def hits(d, what=""):
+    try:
+        return json.loads(d.ctl("hits", "--json", what).stdout) or []
+    except json.JSONDecodeError:
+        return []
+
+
+def press(d, what):
+    """A click at the middle of the place doing `what`; False when there is none."""
+    h = wait_for(lambda: next(iter(hits(d, what)), None))
+    if h:
+        d.click(h["x"] + h["w"] / 2, h["y"] + h["h"] / 2)
+    return bool(h)
+
+
+def settings_json(d):
+    with open(os.path.join(d.config, "nova", "settings.json")) as f:
+        return json.load(f)
+
+
+def settings_window(d):
+    return d.window(lambda w: w.get("app_id") == "nova-settings")
+
+
+def gone(d):
+    return wait_for(lambda: settings_window(d) is None or None) is not None
+
+
+# Stand-ins of the CLIs: each says it is signed in once its login file is
+# there, where the real one keeps it; anything else they are asked fails at once.
+FAKE_CLAUDE = """#!/bin/sh
+dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+if [ "$1 $2" = "auth status" ]; then
+  if [ -f "$dir/.credentials.json" ]; then echo '{"loggedIn":true,"subscriptionType":"max","email":"me@example.com"}'; exit 0; fi
+  echo '{"loggedIn":false}'; exit 1
+fi
+exit 1
+"""
+FAKE_CODEX = """#!/bin/sh
+dir="${CODEX_HOME:-$HOME/.codex}"
+if [ "$1 $2" = "login status" ]; then
+  if [ -f "$dir/auth.json" ]; then echo "Logged in using ChatGPT"; exit 0; fi
+  echo "Not logged in" >&2; exit 1
+fi
+exit 1
+"""
+FAKE_TG = """#!/bin/sh
+if [ "$1" = status ]; then
+  if [ -f "$HOME/.tg-on" ]; then echo '{"session":true,"user":{"name":"Тест Тестов","username":"test"}}'; else echo '{"session":false}'; fi
+  exit 0
+fi
+exit 1
+"""
+
+
+class Conn:
+    """One connection to the control socket: a JSON line out, lines back."""
+
+    def __init__(self, d):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(UI_WAIT)
+        self.sock.connect(os.path.join(d.runtime, "nova", "comp-%s.sock" % d.socket))
+        self.file = self.sock.makefile("rb")
+
+    def ask(self, req):
+        self.sock.sendall(json.dumps(req).encode() + b"\n")
+        line = self.file.readline()
+        return json.loads(line) if line else None
+
+    def model(self, section):
+        r = self.ask({"op": "settings_model", "section": section})
+        return (r or {}).get("model", {}).get("model") if (r or {}).get("kind") == "settings_model" else None
+
+    def close(self):
+        self.file.close()
+        self.sock.close()
+
+
+def fake_home(out):
+    """A home of the check's own with the stand-in CLIs on its PATH."""
+    home = tempfile.mkdtemp(prefix="accounts-home-")
+    bin_dir = os.path.join(home, "bin")
+    os.makedirs(bin_dir)
+    for name, body in (("claude", FAKE_CLAUDE), ("codex", FAKE_CODEX), ("tg", FAKE_TG)):
+        path = os.path.join(bin_dir, name)
+        with open(path, "w") as f:
+            f.write(body)
+        os.chmod(path, 0o755)
+    # The CLIs' own variables would point at the user's folders: empty, the stand-ins use the home.
+    env = {"HOME": home, "PATH": bin_dir + ":" + os.environ.get("PATH", ""), "CLAUDE_CONFIG_DIR": "", "CODEX_HOME": ""}
+    return home, env
+
+
+def write(path, text="{}"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def shared_sign_in(checks, out):
+    """A sign-in made anywhere shows on Аккаунты and «Агенты» at once."""
+    home, env = fake_home(out)
+    with Desk("acs", out, size=SIZE, settings={"theme": "light", "dust": False, "motion": False, "welcomed": True}, env=env) as d:
+        # One watch a connection, as each Settings window has: Аккаунты in
+        # the system window, «Агенты» in the Помощник's.
+        watcher, helper, asker = Conn(d), Conn(d), Conn(d)
+        for conn, section in ((watcher, "accounts"), (helper, "agents")):
+            r = conn.ask({"op": "settings_model", "section": section, "watch": True})
+            checks.check((r or {}).get("kind") == "settings_model", "%s is followed" % section)
+
+        def accounts(key):
+            return (asker.model("accounts") or {}).get(key)
+
+        def own_row(cli):
+            rows = (asker.model("agents") or {}).get("rows") or []
+            return next((r for r in rows if r.get("title") == cli), None)
+
+        checks.check(wait_for(lambda: accounts("claude") == "SignedOut" or None) is not None, "Claude: signed out to start (%s)" % accounts("claude"))
+        checks.check(wait_for(lambda: accounts("codex") == "SignedOut" or None) is not None, "Codex: a row of its own, signed out (%s)" % accounts("codex"))
+        checks.check(wait_for(lambda: accounts("telegram") == "SignedOut" or None) is not None, "Telegram: as tg says it (%s)" % accounts("telegram"))
+        checks.check(wait_for(lambda: (own_row("Claude") or {}).get("sign_in") or None) is not None, "«Агенты»: Claude waits for a sign-in")
+
+        # `claude auth login` in a terminal of the user's own: the file appears, no window of NovaOS closes.
+        write(os.path.join(home, ".claude", ".credentials.json"))
+        signed = wait_for(lambda: accounts("claude") == {"SignedIn": "max · me@example.com"} or None)
+        checks.check(signed is not None, "Аккаунты: the sign-in made elsewhere shows at once (%s)" % accounts("claude"))
+        row = wait_for(lambda: own_row("Claude") if not (own_row("Claude") or {}).get("sign_in") else None)
+        checks.check(row is not None, "«Агенты»: the same login is ready there too (%s)" % own_row("Claude"))
+
+        write(os.path.join(home, ".codex", "auth.json"))
+        checks.check(wait_for(lambda: accounts("codex") == {"SignedIn": "ChatGPT"} or None) is not None, "Codex signed in shows at once (%s)" % accounts("codex"))
+        row = wait_for(lambda: own_row("Codex") if not (own_row("Codex") or {}).get("sign_in") else None)
+        checks.check(row is not None, "«Агенты»: Codex ready there too (%s)" % own_row("Codex"))
+
+        # Signed out (the file goes): both pages say so again.
+        os.remove(os.path.join(home, ".claude", ".credentials.json"))
+        checks.check(wait_for(lambda: accounts("claude") == "SignedOut" or None) is not None, "a sign-out shows too (%s)" % accounts("claude"))
+
+        # Telegram connected in the Помощник: the page asks tg again as it shows.
+        write(os.path.join(home, ".tg-on"), "")
+        watcher.ask({"op": "settings_model", "section": "accounts", "watch": False})
+        watcher.ask({"op": "settings_model", "section": "accounts", "watch": True})
+        tg = wait_for(lambda: accounts("telegram") == {"SignedIn": "Тест Тестов"} or None)
+        checks.check(tg is not None, "Telegram: connected, by name (%s)" % accounts("telegram"))
+        for conn in (watcher, helper, asker):
+            conn.close()
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="accounts-")
+    need(APP, "nova-settings")
+    checks = Checks()
+    # Every desk here has a home of its own with stand-in CLIs: never the user's logins.
+    _, env = fake_home(out)
+    with Desk("acc", out, size=SIZE, settings=dict(FRESH), args=("--welcome",), env=env) as d:
+        w = d.wait_window(lambda w: w.get("app_id") == "nova-settings")
+        checks.check(w is not None, "the first login opens Settings by itself")
+        if w is None:
+            checks.finish(out)
+        done = wait_for(lambda: hits(d, "Settings(Accounts(Done))"))
+        checks.check(bool(done), "at Аккаунты, with «Готово»")
+        checks.check(bool(hits(d, "Settings(Close)")), "and «Позже»")
+        for what, name in [("Settings(Accounts(SignInCodex))", "«Войти» в Codex"), ("Settings(Section(9))", "«Ввести ключ» диктовки")]:
+            checks.check(bool(hits(d, what)), "%s is there to press" % name)
+        d.ctl("pointer", "4", str(SIZE[1] - 4))
+        d.settle()
+        d.shot("welcome-light")
+
+        checks.check(press(d, "Settings(Section(9))"), "a press on «Ввести ключ»")
+        checks.check(wait_for(lambda: hits(d, "Settings(Voice(Engine(1)))")) is not None, "opens Голосовой ввод")
+        open_accounts(d)
+        checks.check(press(d, "Settings(Close)"), "a press on «Позже»")
+        checks.check(gone(d), "closes the window")
+        checks.check(settings_json(d).get("welcomed") is False, "and the welcome waits for the next login")
+
+        open_accounts(d)
+        checks.check(press(d, "Settings(Accounts(Done))"), "a press on «Готово»")
+        # settings.json is written off the main thread after the press;
+        # 10 s is far past a write of a few KB, and a miss fails this one
+        # check with its reason, nothing hangs.
+        checks.check(wait_for(lambda: settings_json(d).get("welcomed") is True or None, limit=10) is not None, "keeps «Готово» in settings.json")
+        checks.check(gone(d), "closes the window")
+        open_accounts(d)
+        rows = wait_for(lambda: hits(d, "Settings(Accounts("))
+        checks.check(bool(rows) and not hits(d, "Settings(Accounts(Done))"), "opened again: the rows without the welcome")
+        checks.check(bool(hits(d, "Settings(Accounts(AddServer))")), "«Добавить сервер» is there to press")
+        d.settle()
+        d.shot("accounts-light")
+
+    with Desk("acd", out, size=SIZE, settings=dict(FRESH, theme="dark"), args=("--welcome",), env=env) as d:
+        checks.check(d.wait_window(lambda w: w.get("app_id") == "nova-settings") is not None, "dark: the welcome opens")
+        wait_for(lambda: hits(d, "Settings(Accounts(Done))"))
+        d.ctl("pointer", "4", str(SIZE[1] - 4))
+        d.settle()
+        d.shot("welcome-dark")
+
+    with Desk("aco", out, size=SIZE, settings={"theme": "light", "dust": False}, args=("--welcome",), env=env) as d:
+        time.sleep(NOTHING)
+        checks.check(settings_window(d) is None, "an older settings.json: nothing opens by itself")
+
+    shared_sign_in(checks, out)
+    checks.finish(out)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,11 @@
+[package]
+name = "nova-panic"
+description = "What a panic ends in NovaOS's programs: the process, unless the thread is a worker that fails only its job"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

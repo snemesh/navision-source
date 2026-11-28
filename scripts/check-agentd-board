@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check a project's board end to end (`docs/system-brain/project-board.md`)
+through a real isolated agentd: a nova-agentd of this checkout on a socket
+and state of its own (never the user's), a project whose dispatcher and
+tasks run on `scripts/fake-acp-agent`, and
+
+- the dispatcher's own tools (`nova-dispatch`, by its door) plan two works,
+  hear of two writers of the same files, and start a task with `item`;
+- the task is told the board ahead of its first message, with its work in
+  it, and how a project's task uses the board; the work's goal is its goal
+  in the dispatcher's ledger;
+- the user writes a note by hand (`nova-ctl project board`), and the task
+  the note is for hears of it from the service;
+- the goal written reached frees the work after it; `project_status` tells
+  the plan first; a dealt-with note is settled;
+- what the window's «Доска проекта» does: a window following the session
+  list hears every board in a line and again when one changes, the user's
+  door changes a work of the plan, and the dispatcher hears of it;
+- the board is in its project's file and reads back after a restart;
+- an FYI stays on its board until a contract opens one dispatcher turn;
+  the dispatcher and its secretary see an unplanned task in their project
+  summaries, and the dispatcher can open its command by journal entry.
+
+Uses check-agentd-promises' service helpers and fake ACP agent; no model,
+user service, user files, display or subscription. For the project summary
+and command evidence, the service authenticates the real MCP subprocesses
+started by each role's test CLI. The `nova-mcp` and hub door unit tests also
+cover the worker's project, neighbor and note tools.
+
+    cargo build -p nova-agentd -p nova-ctl -p nova-mcp
+    scripts/check-agentd-board [--bin DIR] [OUT_DIR]
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import importlib.machinery
+import importlib.util
+
+
+def helpers():
+    path = os.path.join(os.path.dirname(__file__), "check-agentd-promises")
+    loader = importlib.machinery.SourceFileLoader("promises", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def prompts(fake_log):
+    """What the fake agents were told: (their session, the words) of every turn."""
+    with open(fake_log) as file:
+        messages = [json.loads(line) for line in file]
+    return [(m["params"]["sessionId"], "".join(part.get("text", "") for part in m["params"]["prompt"]))
+            for m in messages if m.get("method") == "session/prompt"]
+
+
+def scenario(h, link, sock, bin_dir, env, project, work, fake_log, check):
+    pid = project["id"]
+    disp = link.ask({"op": "dispatcher", "project": pid})["id"]
+    # Nobody listens to it: its updates wait, and the fake agent takes no turns of its own.
+    link.ask({"op": "rest", "id": disp, "rest": True})
+    door = os.path.join(os.path.dirname(sock), "dispatch", "agent.sock")
+    tools_env = dict(env, NOVA_AGENT_SOCKET=door, NOVA_DISPATCHER_ID=str(disp), NOVA_DISPATCHER_PROJECT=pid)
+
+    def tools(*calls):
+        return h.dispatch_tools(os.path.join(bin_dir, "nova-dispatch"), tools_env, list(calls))
+
+    def ctl(*args):
+        done = subprocess.run([os.path.join(bin_dir, "nova-ctl"), "project", "board", pid, *args], env=env, capture_output=True, text=True, timeout=h.STEP)
+        return done.stdout + done.stderr
+
+    def board():
+        reply = link.ask({"op": "board", "project": pid})
+        check("the user's door reads the board", reply.get("kind") == "board")
+        return reply["board"]
+
+    empty, first, second = tools(
+        ("plan", {}),
+        ("plan_set", {"project_goal": "Страницы сайта отдаются из кэша", "title": "контракт API", "goal": "Описать API кэша в docs",
+                      "done_when": "docs/api.md описывает все ответы", "owns": ["docs"]}),
+        ("plan_set", {"title": "клиент", "goal": "Клиент читает страницы из кэша", "owns": ["web", "docs/api"], "after": ["w1"]}),
+    )
+    check("plan: an empty board says so", "No works are planned." in empty)
+    check("plan_set: the first work is numbered by the board and may start", "On the plan: w1 «контракт API»" in first and "start_task with item w1" in first)
+    check("plan_set: the work after it waits", "On the plan: w2 «клиент» — planned, waits for the works before it" in second)
+    check("plan_set: two writers of the same files are named", "Two writers of the same files: w1 also owns docs" in second)
+    invented, = tools(("plan_set", {"item": "w7", "title": "замер"}))
+    check("plan_set: a new work under an invented id is refused with what to do", invented.startswith("error:") and "A new work takes no item" in invented)
+
+    started, = tools(("start_task", {"task": "Опиши API кэша в docs/api.md", "item": "w1", "cwd": work}))
+    number = re.match(r"Started task (\d+) ", started)
+    check("start_task: the task is started for the work", bool(number) and "It does work w1 of the plan." in started)
+    check("start_task: the reply reports the recorded goal and the overlapping owner",
+          "Its goal is in your ledger." in started and "w2 also owns docs/api" in started)
+    task = int(number.group(1))
+    watch = h.Watch(sock, task)
+    watch.until("the task's first turn", h.kind("turn_finished"))
+    told = prompts(fake_log)
+    session = next(sid for sid, text in told if "Опиши API кэша в docs/api.md" in text)
+    heard = "\n".join(text for sid, text in told if sid == session)
+    check("the task is told the board ahead of its first message", "[NovaOS: проект «Board check»]" in heard
+          and heard.index("[NovaOS: проект «Board check»]") < heard.index("Опиши API кэша в docs/api.md"))
+    check("its own work and the one beside it are in it", "Твоя работа: w1 «контракт API»" in heard and "w2 «клиент»" in heard)
+    check("it is told how a project's task uses the board", "Your project has a board all its tasks share" in heard)
+    entry = next(e for e in link.ask({"op": "ledger"})["entries"] if e["id"] == task)
+    check("the work's goal is the task's goal in the ledger", entry["goal"]["goal"] == "Описать API кэша в docs"
+          and entry["goal"]["done_when"] == "docs/api.md описывает все ответы")
+    seen = board()
+    w1 = seen["works"][0]
+    check("the board ties the work to the task", w1["item"]["session"] == task and w1["stand"] in ("at_work", "rests"))
+    refused, = tools(("start_task", {"task": "Ещё раз", "item": "w1", "cwd": work}))
+    check("start_task: a work that is started takes no second task", refused.startswith("error:") and "work w1 is not waiting to start" in refused)
+
+    wrote = ctl("note", "finding", "В API нет поля даты изменения", "--for", "w1")
+    check("nova-ctl: the user writes a note for a work", wrote.startswith("wrote #1") and "finding · the user · for w1" in wrote)
+    watch.until("the task hears of the note", h.kind("turn_finished"))
+    news = [text for sid, text in prompts(fake_log) if sid == session and "Доска проекта:" in text]
+    check("the service tells the note to the task it is for", len(news) == 1 and "В API нет поля даты изменения" in news[0])
+
+    reached, plan, status = tools(
+        ("note_goal", {"id": task, "status": "reached", "note": "docs/api.md прочитан"}),
+        ("plan", {}),
+        ("project_status", {}),
+    )
+    check("note_goal: the work's goal is written reached", reached.startswith("Wrote on"))
+    check("plan: the work is reached and the one after it may start", "w1 «контракт API» — task %d, reached" % task in plan and "May start now: w2" in plan)
+    check("project_status: the plan goes first", status.startswith("The project's plan. Goal: Страницы сайта отдаются из кэша")
+          and "- w2 «клиент» — planned, may start now" in status and "May start now, and no task does them yet: w2." in status)
+    check("project_status: the task names the work it does", "does work w1 of the plan" in status)
+    settled, = tools(("settle_note", {"id": 1, "why": "поле добавлено в план"}))
+    check("settle_note: the note is taken off", settled == "Note #1 is settled; no notes stand now.")
+    shown = ctl()
+    check("nova-ctl: the board is printed", "goal   Страницы сайта отдаются из кэша" in shown and "w1     контракт API — reached" in shown
+          and "notes  none stand" in shown)
+    check("the user's door names the project it reads", link.ask({"op": "board"}).get("kind") == "error")
+    window(h, link, sock, disp, pid, fake_log, check)
+    return board()
+
+
+def window(h, link, sock, disp, pid, fake_log, check):
+    """What the window's «Доска проекта» does: it follows the session list
+    and hears every board in a line, writes the plan by the user's door,
+    and the project's dispatcher hears what the user changed."""
+    follower = h.Link(sock)
+    heard = [follower.ask({"op": "follow_sessions"})]
+    while heard[-1].get("kind") != "ok":
+        heard.append(follower.next())
+    lines = [t for m in heard if m.get("kind") == "boards" for t in m["boards"]]
+    mine = next((t for t in lines if t["project"] == pid), None)
+    check("a window following the list hears the board in a line", mine is not None and mine["works"] == 2 and mine["reached"] == 1)
+    link.ask({"op": "rest", "id": disp, "rest": False})
+    heard_by = h.Watch(sock, disp)
+    renamed = link.ask({"op": "board", "project": pid, "ask": {"what": "plan", "item": {"id": "w2", "title": "клиент кэша"}}})
+    check("the user's door changes a work of the plan", renamed.get("kind") == "board" and renamed.get("wrote") == "w2")
+    told = None
+    for _ in range(20):
+        m = follower.next()
+        if m.get("kind") == "boards" and any(t["project"] == pid and t["revision"] > mine["revision"] for t in m["boards"]):
+            told = m
+            break
+    check("the window hears the board changed", told is not None)
+    said = "человек поправил план — изменена работа w2 «клиент кэша»"
+    # Woken by the news, it takes a turn (one on what waited while it rested may come first).
+    for _ in range(3):
+        heard_by.until("the dispatcher's turn on the news", h.kind("turn_finished"))
+        if any(said in text for _, text in prompts(fake_log)):
+            break
+    check("the project's dispatcher hears what the user changed in the plan", any(said in text for _, text in prompts(fake_log)))
+
+
+def coordination(h, link, sock, work, fake_log, roles, check):
+    """One quiet decision, one actionable contract, one task outside the board."""
+    folder = os.path.join(os.path.dirname(work), "coordination")
+    os.makedirs(folder)
+    project = link.ask({"op": "save_project", "project": {"name": "Coordination", "folders": [folder], "roles": roles}})["project"]["id"]
+    dispatcher = link.ask({"op": "dispatcher", "project": project})["id"]
+    watch = h.Watch(sock, dispatcher)
+
+    def note(kind, text):
+        reply = link.ask({"op": "board", "project": project, "ask": {"what": "note", "kind": kind, "text": text}})
+        check("the board records the " + kind, reply.get("kind") == "board" and any(n["note"]["text"] == text for n in reply["board"]["notes"]))
+
+    def summary(**args):
+        return link.ask(dict(op="project_summary", dispatcher=dispatcher, **args))
+
+    follow = h.load_script("check-project-dispatchers").Follow
+
+    def call(name, args, session=dispatcher, server="dispatch"):
+        # With two live projects the daemon authenticates the actual MCP child of the asking CLI.
+        events = follow(sock, session)
+        request = f"tool {server} {name} " + json.dumps(args)
+        if link.ask({"op": "say", "id": session, "text": request}).get("kind") != "ok":
+            raise h.Fail("could not send " + name)
+        while True:
+            start = len(events.seen)
+            events.until(name + " through the dispatcher's own process", h.kind("turn_finished"))
+            reply = "".join(e["data"]["delta"] for e in events.seen[start:] if e["type"] == "text")
+            if reply.startswith("tool: "):
+                return reply.removeprefix("tool: ")
+            if reply.startswith("tool error:"):
+                raise h.Fail(name + ": " + reply)
+
+    passive, contract = "format-v2-recorded", "publish-api-contract"
+    note("decision", passive)
+    before = summary()
+    note("contract", contract)
+    # A dispatcher can hear at once. Wait for the positive event, then inspect *all*
+    # relevant turns; this also catches a separate FYI turn on an older daemon.
+    for _ in range(2):
+        watch.until("a dispatcher turn on the board", h.kind("turn_finished"))
+        batches = [words for _, words in prompts(fake_log) if passive in words or contract in words]
+        if any(contract in words for words in batches):
+            break
+    check(f"the decision rides once with the contract ({len(batches)} dispatcher turns)",
+          len(batches) == 1 and passive in batches[0] and contract in batches[0])
+    check("the quiet decision was already visible in the summary", before.get("kind") == "project_summary"
+          and passive in json.dumps(before["summary"]) and contract not in json.dumps(before["summary"]))
+    delta = summary(since=before["summary"]["version"])["summary"]
+    check("the next read is a delta containing the contract", delta["full"] is False and contract in json.dumps(delta))
+
+    started = call("start_task", {"task": "work outside the board", "cwd": folder,
+                                  "goal": "check the workspace", "done_when": "the check finishes"})
+    number = re.match(r"Started task (\d+)", started)
+    if not number:
+        raise h.Fail("starting the unplanned task: " + started)
+    task = int(number.group(1))
+    worker = h.Watch(sock, task)
+    worker.until("first worker turn", h.kind("turn_finished"))
+    worker.link.f.close()
+    worker.link.s.close()
+    marker = "check-workspace-entry"
+    link.ask({"op": "say", "id": task, "text": "run " + marker})
+    # A worker without a window can unload its journal before the dispatcher
+    # is told its result. Wait for the actual message sent to the dispatcher's CLI.
+    recorded = re.compile(r"(?:Журнал|Journal) #(\d+), [^\n]*\$ " + marker)
+    while not any(recorded.search(words) for _, words in prompts(fake_log)):
+        watch.until("evidence from the unwatched worker", h.kind("turn_finished"))
+    check("completion carries the command result even with the worker window closed",
+          any(recorded.search(words) for _, words in prompts(fake_log)))
+    # Read the address from the journal, independently of the service's summary.
+    history = h.Watch(sock, task).backlog
+    seq = next(m["entry"]["seq"] for m in history if m["entry"]["item"].get("event", {}).get("type") == "tool_finished")
+    overview = call("project_summary", {})
+    specific = call("task_status", {"id": task, "seq": seq})
+    check("the dispatcher's MCP summary includes the unplanned task", "check the workspace" in overview)
+    check("the addressed command output is available through MCP", not specific.startswith("error:") and marker in specific)
+    secretary = link.ask({"op": "companion", "of": dispatcher})["id"]
+
+    def dispatcher_turns():
+        return sum(m["entry"]["item"].get("event", {}).get("type") == "turn_started" for m in h.Watch(sock, dispatcher).backlog)
+
+    turns = dispatcher_turns()
+    voice = call("project_summary", {}, secretary, "subtasks")
+    check("the secretary reads the same unplanned task over its own MCP door", "check the workspace" in voice and marker in voice)
+    check("a status read by the secretary starts no dispatcher turn", dispatcher_turns() == turns)
+    return dispatcher, task, seq, marker
+
+
+def main():
+    h = helpers()
+    args = sys.argv[1:]
+    bin_dir = os.path.abspath(h.acp.bins(args))
+    out = os.path.abspath(args[0] if args else tempfile.mkdtemp(prefix="check-board-"))
+    os.makedirs(out, exist_ok=True)
+    checks = []
+
+    def check(label, condition):
+        checks.append({"name": label, "ok": bool(condition)})
+        print(("ok   " if condition else "FAIL ") + label, flush=True)
+        if not condition:
+            raise h.Fail(label)
+
+    with tempfile.TemporaryDirectory(prefix="nbrd-", dir="/tmp") as root:
+        home, runtime = [os.path.join(root, d) for d in ("home", "run")]
+        config, state, work = [os.path.join(home, d) for d in ("config", "state", "work")]
+        for directory in (os.path.join(config, "nova"), state, work, runtime):
+            os.makedirs(directory, mode=0o700)
+        sock = os.path.join(runtime, "agent.sock")
+        agents_dir = os.path.join(state, "agents")
+        # In a folder of the home: the cage keeps /tmp, where the home lies, read-only.
+        os.makedirs(os.path.join(home, "log"))
+        fake_log = os.path.join(home, "log", "fake.log")
+        agents = {"github": "off", "agents": [{
+            "id": "fake-acp", "label": "Fake ACP", "command": shutil.which("python3"), "args": [h.FAKE],
+            "modes": {"auto": "yolo"}, "env": {"FAKE_ACP_LOG": fake_log},
+        }]}
+        with open(os.path.join(config, "nova", "agents.json"), "w") as file:
+            json.dump(agents, file)
+        with open(os.path.join(config, "nova", "settings.json"), "w") as file:
+            json.dump({"role_models": {"agents": {"voice": {"agent": {"provider": "fake-acp"}}}}}, file)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("NOVA_") and k not in (
+            "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")}
+        env.update(HOME=home, XDG_CONFIG_HOME=config, XDG_STATE_HOME=state, XDG_RUNTIME_DIR=runtime,
+                   XDG_CACHE_HOME=os.path.join(home, "cache"), XDG_DATA_HOME=os.path.join(home, "data"), NOVA_AGENT_SOCKET=sock,
+                   NOVA_SANDBOX=h.acp.CAGED)
+        service = None
+        try:
+            with open(os.path.join(out, "agentd.log"), "w") as log:
+                service = h.start_service(bin_dir, sock, agents_dir, env, log, out)
+                link = h.Link(sock)
+                roles = {"dispatcher": {"provider": "fake-acp"}, "tasks": {"provider": "fake-acp"}}
+                project = link.ask({"op": "save_project", "project": {"name": "Board check", "folders": [work], "roles": roles}})
+                check("project created", project.get("kind") == "project")
+                before = scenario(h, link, sock, bin_dir, env, project["project"], work, fake_log, check)
+                kept = os.path.join(agents_dir, "boards", project["project"]["id"] + ".json")
+                check("the board is in its project's file", os.path.exists(kept))
+                shutil.copyfile(kept, os.path.join(out, "board.json"))
+                h.stop_service(service)
+                service = None
+                service = h.start_service(bin_dir, sock, agents_dir, env, log, out)
+                after = h.Link(sock).ask({"op": "board", "project": project["project"]["id"]})["board"]
+                same = lambda b: (b["revision"], b["goal"], [(w["item"]["id"], w["stand"]) for w in b["works"]], len(b["notes"]))
+                check("the board reads back after a restart", same(after) == same(before) and after["works"][1]["stand"] == "ready")
+                dispatcher, task, seq, marker = coordination(h, h.Link(sock), sock, work, fake_log, roles, check)
+                h.stop_service(service)
+                service = None
+                service = h.start_service(bin_dir, sock, agents_dir, env, log, out)
+                proof = h.Link(sock).ask({"op": "project_evidence", "dispatcher": dispatcher, "id": task, "seq": seq})
+                check("the original command can be opened after a service restart", proof.get("kind") == "said" and marker in proof["text"])
+        except (h.Fail, KeyError, OSError, StopIteration, AttributeError, subprocess.TimeoutExpired) as error:
+            print("FAIL: " + repr(error), file=sys.stderr)
+            checks.append({"name": repr(error), "ok": False})
+        finally:
+            if service is not None:
+                h.stop_service(service)
+            if os.path.exists(fake_log):
+                shutil.copyfile(fake_log, os.path.join(out, "fake.log"))
+            with open(os.path.join(out, "results.json"), "w") as file:
+                json.dump(checks, file, ensure_ascii=False, indent=2)
+    print("%d checks, %d failed; evidence in %s" % (len(checks), sum(1 for c in checks if not c["ok"]), out))
+    return 0 if checks and all(c["ok"] for c in checks) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

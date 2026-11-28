@@ -1,0 +1,334 @@
+#!/bin/sh
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+# Start the NovaOS desktop on this text console (installed as `novaos`, see
+# scripts/install-novaos). `novaos help` lists the commands.
+#
+# Run it after logging in on a TTY (Ctrl+Alt+F1…F6), not over SSH: the
+# compositor takes the GPU and input devices through the seat session.
+# Leave with the power menu (⏻ in the top bar) or Ctrl+Alt+Backspace; switch
+# consoles with Ctrl+Alt+F1…F12.
+#
+# It runs from where it lies: the installed release (/usr/lib/novaos/current,
+# root's: scripts/install-base, docs/ROOT.md stage 3) or a checkout — a
+# build from the working folder, which agents can change: the top bar then
+# wears a «dev» badge (NOVA_DEV_BUILD). It writes nothing next to itself,
+# only to the user's state and config folders.
+#
+# Besides the build there is a spare one: for a checkout, the copy `novaos
+# keep` saved when a build had proved itself on the monitor; for the
+# installed release, the release before it. `novaos start 1m` runs it, and
+# a normal start falls back to it on its own when the new build keeps
+# crashing — nobody has to remember a path at the console.
+set -eu
+
+# `novaos` is a symlink to this file: find the release or checkout through it.
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# An installed release goes by its `current` link, so «Перезапустить
+# NovaOS» runs whatever release is installed by then.
+BASE=
+case "$ROOT" in
+    */releases/*)
+        BASE=${ROOT%/releases/*}
+        if [ "$(readlink -f "$BASE/current")" = "$ROOT" ]; then ROOT="$BASE/current"; fi ;;
+esac
+# Installed: a release (its RELEASE file) the user cannot change. Anything
+# else is a build from the working folder.
+INSTALLED=
+if [ -n "$BASE" ] && [ -f "$ROOT/RELEASE" ] && [ ! -w "$ROOT" ] && [ ! -w "$ROOT/scripts" ] \
+    && [ ! -w "$ROOT/target/release" ] && [ ! -w "$ROOT/target/release/nova-comp" ]; then
+    INSTALLED=1
+fi
+# The spare build and the programs it starts (they are found next to it).
+if [ -n "$INSTALLED" ]; then
+    SAFE="${NOVA_SAFE_DIR:-$BASE/previous/target/release}"
+else
+    SAFE="${NOVA_SAFE_DIR:-$HOME/.local/lib/nova/safe}"
+fi
+SAFE_BINS="nova-comp nova-auth nova-voxd nova-sysd nova-files nova-brain nova-ctl nova-shot nova-mcp nova-keeper nova-polkit-agent nova-sudo nova-trayd nova-mediad"
+
+usage() {
+    cat <<'HELP'
+NovaOS — команды:
+
+  novaos                 запустить NovaOS (то же, что novaos start)
+  novaos start           новая сборка, все мониторы
+  novaos start 1m        запасная сборка, все мониторы (если новая не работает)
+  novaos 1m              то же, коротко (ещё можно: one, safe)
+  novaos keep            новая сборка работает — сделать её запасной
+  novaos status          какие сборки есть
+  novaos paths           откуда что запустится (для проверок)
+  novaos help            эта справка
+
+Запускать с текстовой консоли компьютера (Ctrl+Alt+F1…F6), не по SSH.
+Если новая сборка падает три раза подряд, NovaOS сам запускает запасную.
+Выход из NovaOS — меню ⏻ в верхней панели или Ctrl+Alt+Backspace.
+HELP
+}
+
+status() {
+    if [ -n "$INSTALLED" ]; then
+        echo "Установленная версия: $ROOT"
+        sed 's/^/    /' "$ROOT/RELEASE"
+        if [ -f "$SAFE/../../RELEASE" ]; then
+            echo "Запасная (предыдущая версия): $(cd "$SAFE/../.." && pwd -P)"
+            sed 's/^/    /' "$SAFE/../../RELEASE"
+        else
+            echo "Запасной нет: предыдущая версия появится со следующей установкой (scripts/promote)"
+        fi
+        return
+    fi
+    echo "Сборка из рабочей папки (dev): $ROOT"
+    echo "Новая сборка:    $ROOT/target/release/nova-comp"
+    if [ -x "$ROOT/target/release/nova-comp" ]; then
+        echo "                 собрана $(date -r "$ROOT/target/release/nova-comp" '+%d.%m %H:%M') ($(git -C "$ROOT" log -1 --format='%h %s' 2>/dev/null || echo '?'))"
+    else
+        echo "                 не собрана: cargo build --release --workspace"
+    fi
+    echo "Запасная сборка: $SAFE/nova-comp"
+    if [ -x "$SAFE/nova-comp" ]; then
+        echo "                 сохранена $(date -r "$SAFE/nova-comp" '+%d.%m %H:%M')"
+    else
+        echo "                 нет (сохраните рабочую: novaos keep)"
+    fi
+}
+
+# What the session runs, one `name=path` a line: scripts/check-base checks
+# that a release resolves everything inside itself.
+paths() {
+    echo "mode=$([ -n "$INSTALLED" ] && echo installed || echo dev)"
+    echo "root=$ROOT"
+    echo "compositor=${NOVA_COMP:-$ROOT/target/release/nova-comp}"
+    echo "spare=$SAFE/nova-comp"
+    echo "tokens=$ROOT/design/tokens.json"
+    for s in nova-term nova-claude nova-browser nova-portals nova-sound-policy nova-agentd nova-share-pick; do
+        echo "script=$ROOT/scripts/$s"
+    done
+    for f in foot.ini bashrc; do
+        echo "session=$ROOT/session/$f"
+    done
+    # Found by the scripts above and next to the compositor.
+    for b in nova-hold nova-auth nova-agentd nova-polkit-agent nova-keyring-prompter nova-keyring nova-keeper nova-portal nova-files nova-editor nova-ctl nova-sysd nova-voxd nova-trayd nova-mediad nova-sudo nova-open libnova_gtk3_module.so; do
+        echo "program=$ROOT/target/release/$b"
+    done
+}
+
+# The build in the checkout works: keep a copy of it as the spare one.
+keep() {
+    if [ -n "$INSTALLED" ]; then
+        echo "У установленной версии запасная — предыдущая версия ($BASE/previous); сохранять нечего." >&2
+        echo "Откат на неё: sudo $ROOT/scripts/install-base --rollback" >&2
+        exit 1
+    fi
+    for b in $SAFE_BINS; do
+        if [ ! -x "$ROOT/target/release/$b" ]; then
+            echo "Нет $ROOT/target/release/$b — сначала соберите: cargo build --release --workspace" >&2
+            exit 1
+        fi
+    done
+    mkdir -p "$SAFE.new"
+    for b in $SAFE_BINS; do cp "$ROOT/target/release/$b" "$SAFE.new/$b"; done
+    rm -rf "$SAFE.old"
+    [ ! -e "$SAFE" ] || mv "$SAFE" "$SAFE.old"
+    mv "$SAFE.new" "$SAFE"
+    rm -rf "$SAFE.old"
+    echo "Запасная сборка обновлена: $SAFE"
+}
+
+# What to run: the build in the checkout, or the spare one.
+MODE=new
+case "${1:-start}" in
+    help | -h | --help) usage; exit 0 ;;
+    status) status; exit 0 ;;
+    keep) keep; exit 0 ;;
+    paths) paths; exit 0 ;;
+    1m | one | safe) MODE=safe; shift ;;
+    start)
+        [ $# -eq 0 ] || shift
+        case "${1:-}" in
+            1m | one | safe) MODE=safe; shift ;;
+            multi | 2m | all) shift ;;
+        esac ;;
+    multi | 2m | all) shift ;;
+    -*) ;;
+    *) echo "Неизвестная команда: $1" >&2; usage >&2; exit 2 ;;
+esac
+# The command line again, for a re-exec under dbus-run-session.
+case "$MODE" in safe) AGAIN=1m ;; *) AGAIN=start ;; esac
+# NOVA_SESSION_TEST=1 (tests only): skip the console checks and services, and
+# run NOVA_SUPERVISE instead of nova-hold.
+TEST="${NOVA_SESSION_TEST:-}"
+if [ -z "$TEST" ]; then
+if [ "${XDG_CURRENT_DESKTOP:-}" = NovaOS ]; then
+    echo "NovaOS is already running. To restart it, use the power menu (⏻) in the top bar." >&2
+    exit 1
+fi
+# A display manager (GDM, SDDM: session/novaos.desktop) starts it without a
+# console on stdin, in a local logind session on a seat — which SSH never is.
+local_seat() {
+    [ -n "${XDG_SESSION_ID:-}" ] || return 1
+    [ "$(loginctl show-session "$XDG_SESSION_ID" -p Remote --value 2>/dev/null)" = no ] || return 1
+    [ -n "$(loginctl show-session "$XDG_SESSION_ID" -p Seat --value 2>/dev/null)" ]
+}
+case "$(tty 2>/dev/null || true)" in
+    /dev/tty[0-9]*) ;;
+    *) local_seat || {
+        echo "Start NovaOS on the computer's own screen: log in on a text console (Ctrl+Alt+F1…F6) and run novaos there." >&2
+        echo "Over SSH there is no access to the monitor, keyboard and mouse." >&2
+        exit 1
+    } ;;
+esac
+# Reuse the persistent per-user bus when available; otherwise create a session
+# bus so Secret Service activation works in a bare TTY session too.
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+    else
+        exec dbus-run-session -- "$0" "$AGAIN" "$@"
+    fi
+fi
+# The keyring (docs/adr/0002-keyring-login.md). Where systemd owns it
+# (gnome-keyring-daemon.socket, the user's manager lives between logins),
+# nothing is started here: a `gnome-keyring-daemon --start` that finds no
+# control socket starts a daemon of its own in the runtime folder, which
+# cannot take the bus name and hangs NovaOS's start in poll (2026-10-27).
+# That socket file is removed by any daemon started outside systemd when it
+# ends (gkd_control_stop); systemd keeps listening on a path nobody can
+# reach, and the next login's pam_gnome_keyring finds no daemon to unlock.
+# A missing file is put back by restarting the socket unit (the service
+# goes with it: a keyring nobody could reach was not unlocked anyway).
+# Without systemd's units the daemon is started as before.
+KEYRING_CONTROL="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/keyring/control"
+if systemctl --user is-enabled --quiet gnome-keyring-daemon.socket 2>/dev/null; then
+    if [ ! -S "$KEYRING_CONTROL" ]; then
+        echo "NovaOS: the keyring's control socket was gone; restarting gnome-keyring-daemon.socket" >&2
+        systemctl --user restart gnome-keyring-daemon.socket || true
+    fi
+elif command -v gnome-keyring-daemon >/dev/null 2>&1; then
+    gnome-keyring-daemon --start --components=secrets >/dev/null
+fi
+fi
+if [ "$MODE" = safe ]; then
+    BIN="$SAFE/nova-comp"
+    if [ ! -x "$BIN" ]; then
+        echo "Запасной сборки нет ($SAFE). Запустите обычную: novaos start" >&2
+        exit 1
+    fi
+else
+    BIN="${NOVA_COMP:-$ROOT/target/release/nova-comp}"
+fi
+LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/nova"
+mkdir -p "$LOG_DIR"
+# While the screen is locked NovaOS keeps this mark next to its control socket
+# (crates/nova-comp/src/lock/mark.rs): a restart after a crash comes up locked.
+LOCK_MARK="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}/nova-$(id -u)}/nova/comp.locked"
+
+if [ ! -x "$BIN" ]; then
+    if [ -n "$INSTALLED" ]; then
+        echo "The installed release has no nova-comp ($BIN): roll back with  sudo install-base --rollback" >&2
+    else
+        echo "nova-comp is not built: run  cargo build --release  in $ROOT" >&2
+    fi
+    exit 1
+fi
+
+if [ -n "$INSTALLED" ]; then
+    unset NOVA_DEV_BUILD
+    # NovaOS's apps find the theme here rather than in the folder they were built in.
+    export NOVA_TOKENS="$ROOT/design/tokens.json"
+else
+    # The top bar's «dev» badge: read once by the compositor at start.
+    export NOVA_DEV_BUILD=1
+fi
+export XDG_SESSION_TYPE=wayland
+# Qt 6.6+ apps reconnect to a new compositor instead of dying with the old
+# one (kwin_wayland's way: Plasma sets the same); nova-hold keeps the socket
+# open in between, so they are never refused.
+export QT_WAYLAND_RECONNECT=1
+export XDG_CURRENT_DESKTOP=NovaOS
+export RUST_LOG="${RUST_LOG:-info,smithay=warn}"
+
+if [ -z "$TEST" ]; then
+# WirePlumber discovers hot-plugged audio devices and selects routes for apps.
+# Keep the desktop usable if audio packages or the user service bus are missing.
+if command -v pipewire >/dev/null 2>&1 && command -v wireplumber >/dev/null 2>&1; then
+    # Headphones that connect become the output and the microphone, as on a Mac.
+    "$ROOT/scripts/nova-sound-policy"
+    if ! systemctl --user start pipewire.socket pipewire-pulse.socket wireplumber.service; then
+        echo "NovaOS: could not start audio services; check systemctl --user status wireplumber" >&2
+    fi
+else
+    echo "NovaOS: install pipewire pipewire-pulse wireplumber alsa-utils for audio and microphone support" >&2
+fi
+
+# Screen sharing in browsers (and other programs' screenshots) goes through
+# xdg-desktop-portal: NovaOS picks its backends, and the wlr one asks
+# NovaOS's own picker which monitor or window to share.
+"$ROOT/scripts/nova-portals"
+
+# System Brain's agents live in their own service and outlast the desktop.
+if ! "$ROOT/scripts/nova-agentd"; then
+    echo "NovaOS: System Brain agents are not available; see  scripts/nova-agentd log" >&2
+fi
+fi
+
+LOG="$LOG_DIR/nova-comp.log"
+# «Перезапустить NovaOS» in the power menu ends the compositor with this code;
+# it starts again from the binary on disk, so a fresh build takes over. A
+# crash starts it again too, unless it keeps crashing (crates/nova-hold, which
+# also holds the Wayland socket open across restarts).
+RESTART=75
+# Terminals keep their programs in nova-keeper sessions; after a restart the old ones reopen,
+# and so does Claude on the desktops it was open on.
+SUPERVISE="$ROOT/target/release/nova-hold"
+[ -z "$TEST" ] || SUPERVISE="${NOVA_SUPERVISE:?NOVA_SESSION_TEST needs NOVA_SUPERVISE}"
+if [ ! -x "$SUPERVISE" ]; then
+    echo "nova-hold is not built ($SUPERVISE): run  cargo build --release  in $ROOT" >&2
+    exit 1
+fi
+# A path as one word of a command line the compositor splits
+# (nova_launch::words): in single quotes, so a checkout in a folder whose
+# name has spaces still starts its scripts.
+q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+run() {
+    bin=$1
+    shift
+    "$SUPERVISE" "$LOG" "$RESTART" \
+        "$bin" --backend udev --tokens "$ROOT/design/tokens.json" --terminal "$(q "$ROOT/scripts/nova-term")" --claude "$(q "$ROOT/scripts/nova-claude")" --browser "$(q "$ROOT/scripts/nova-browser")" --spawn "$(q "$ROOT/scripts/nova-term") --restore" --restart-exit "$RESTART" "$@"
+}
+
+# NovaOS ended while the screen was locked (it kept crashing, or was killed
+# from another console): this console must not open on the logged-in shell.
+# End the login session; logging in again asks for the password.
+leave_locked() {
+    [ -e "$LOCK_MARK" ] || return 0
+    rm -f "$LOCK_MARK"
+    echo "NovaOS остановился при заблокированном экране — выхожу из сеанса консоли." >&2
+    [ -z "$TEST" ] || exit 1
+    if [ -n "${XDG_SESSION_ID:-}" ]; then
+        loginctl terminate-session "$XDG_SESSION_ID" 2>/dev/null || true
+    fi
+    # No session to end (or it is still going down): hold the console.
+    trap '' INT QUIT TSTP
+    exec sleep infinity
+}
+
+status=0
+run "$BIN" "$@" || status=$?
+case "$status" in
+    # Left on purpose (power menu, Ctrl+Alt+Backspace, a signal).
+    0 | 129 | 130 | 143) leave_locked; exit "$status" ;;
+esac
+# nova-hold gave up: the new build keeps crashing. Start the spare one,
+# so the desktop comes back without anyone typing a path at the console —
+# unless the screen is locked: the spare may be a build that knows no lock mark.
+if [ "$MODE" = new ] && [ ! -e "$LOCK_MARK" ] && [ -x "$SAFE/nova-comp" ] && [ "$BIN" != "$SAFE/nova-comp" ]; then
+    cp "$LOG_DIR/nova-comp.crash.log" "$LOG_DIR/nova-comp.new-build.crash.log" 2>/dev/null || true
+    echo "Новая сборка не запускается (код $status). Запускаю запасную." >&2
+    echo "Лог падения новой сборки: $LOG_DIR/nova-comp.new-build.crash.log" >&2
+    sleep 2
+    status=0
+    run "$SAFE/nova-comp" "$@" || status=$?
+fi
+leave_locked
+exit "$status"

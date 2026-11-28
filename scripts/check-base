@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check NovaOS's installed release (docs/ROOT.md, stage 3) without root:
+scripts/install-base --dry-run copies this checkout into a temporary
+/usr/lib/novaos stand-in, and the copy is checked as the session would use it.
+
+- install-base refuses a dirty checkout, one whose HEAD is not origin/main,
+  and (as a user) a real install;
+- the release holds git's scripts/, session/, design/ and every program of
+  the workspace (not a stale one lying in target/), only plain files, none
+  writable by group or others, with RELEASE and SHA256SUMS that match;
+- `current`, `previous`, pruning of older releases, `--rollback`, the
+  `novaos` link; the same commit installed again leaves the copy a session
+  runs from in place, and a rebuild of it keeps the old copy while in use;
+- nova-session started from the copy (read-only, as root's would be) runs
+  everything from inside it, writes nothing there, and sets no
+  NOVA_DEV_BUILD; started from the checkout it sets NOVA_DEV_BUILD=1;
+- the copied compositor starts headless from the copy: with LD_PRELOAD it
+  starts again without it, and with NOVA_DEV_BUILD=1 its top bar wears the
+  «dev» badge, without it not.
+
+    cargo build --release --workspace
+    scripts/check-base [OUT_DIR]
+
+The checkout's own working tree is what gets installed (a clone of it with
+the changes committed, its origin/main set there), with the programs of
+its target/release. Screenshots stay in OUT_DIR (temporary by default).
+"""
+
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+from headless_png import Png  # noqa: E402
+from headless_wait import Stuck, idle, until  # noqa: E402
+
+TARGET = os.path.join(ROOT, "target", "release")
+INSTALL = os.path.join(ROOT, "scripts", "install-base")
+TMP = tempfile.mkdtemp(prefix="check-base-", dir=os.environ.get("CLAUDE_CODE_TMPDIR") or None)
+OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(TMP, "out")
+os.makedirs(OUT, exist_ok=True)
+DEST = os.path.join(TMP, "novaos")
+failures = []
+
+
+def check(ok, what, detail=""):
+    print(("  ok    " if ok else "  FAIL  ") + what + ("" if ok or not detail else "\n        " + str(detail).replace("\n", "\n        ")))
+    if not ok:
+        failures.append(what)
+
+
+def run(*argv, cwd=None, env=None, ok=True):
+    p = subprocess.run(list(argv), cwd=cwd, env=env, capture_output=True, text=True)
+    if ok and p.returncode != 0:
+        raise SystemExit("%s failed (%d):\n%s%s" % (" ".join(argv), p.returncode, p.stdout, p.stderr))
+    return p
+
+
+def git(*args, cwd):
+    return run("git", "-c", "user.name=check-base", "-c", "user.email=check-base@localhost", *args, cwd=cwd).stdout.strip()
+
+
+def install(*args):
+    return run(INSTALL, "--dry-run", DEST, *args, ok=False)
+
+
+def link(name):
+    path = os.path.join(DEST, name)
+    return os.readlink(path) if os.path.islink(path) else None
+
+
+def writable(path, on):
+    """Owner's write bit on everything under `path` (root's copy is not the user's)."""
+    for d, dirs, files in os.walk(path):
+        for name in [d] + [os.path.join(d, f) for f in files]:
+            mode = os.lstat(name).st_mode
+            os.chmod(name, (mode | stat.S_IWUSR) if on else (mode & ~0o222))
+
+
+# --- a clone that is this working tree, committed, at its own origin/main
+BINS = run(INSTALL, "--bins", ROOT).stdout.split()
+missing = [b for b in BINS if not os.path.isfile(os.path.join(TARGET, b))]
+if missing:
+    raise SystemExit("not built: %s (cargo build --release --workspace)" % " ".join(missing))
+CO = os.path.join(TMP, "checkout")
+head = git("rev-parse", "HEAD", cwd=ROOT)
+run("git", "clone", "-q", "--shared", "--no-checkout", ROOT, CO)
+git("checkout", "-q", "--detach", head, cwd=CO)
+listed = run("git", "ls-files", "-z", "-co", "--exclude-standard", cwd=ROOT).stdout.split("\0")
+for rel in filter(None, listed):
+    src, dst = os.path.join(ROOT, rel), os.path.join(CO, rel)
+    if os.path.lexists(src):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.lexists(dst):
+            os.remove(dst)
+        shutil.copy2(src, dst, follow_symlinks=False)
+    elif os.path.lexists(dst):
+        os.remove(dst)
+git("add", "-A", cwd=CO)
+git("commit", "-q", "--allow-empty", "-m", "check-base: the working tree", cwd=CO)
+git("checkout", "-q", "-B", "main", cwd=CO)
+SHA = git("rev-parse", "HEAD", cwd=CO)
+git("update-ref", "refs/remotes/origin/main", SHA, cwd=CO)
+os.makedirs(os.path.join(CO, "target", "release"))
+for b in BINS:
+    os.symlink(os.path.join(TARGET, b), os.path.join(CO, "target", "release", b))
+# A program of a crate long gone: it must not come along.
+with open(os.path.join(CO, "target", "release", "nova-askpass"), "w") as f:
+    f.write("#!/bin/sh\n")
+
+print("install-base refuses")
+stray = os.path.join(CO, "scripts", "stray")
+open(stray, "w").close()
+p = install(CO)
+check(p.returncode != 0 and "незакоммиченные" in p.stderr and "scripts/stray" in p.stderr, "a checkout with changes", p.stderr)
+os.remove(stray)
+git("update-ref", "refs/remotes/origin/main", SHA + "~1", cwd=CO)
+p = install(CO)
+check(p.returncode != 0 and "origin/main" in p.stderr, "HEAD that is not origin/main", p.stderr)
+git("update-ref", "refs/remotes/origin/main", SHA, cwd=CO)
+if os.getuid() != 0:
+    p = run(INSTALL, CO, ok=False)
+    check(p.returncode != 0 and "root" in p.stderr, "a real install without root", p.stderr)
+check(not os.path.exists(os.path.join(DEST, "releases", SHA)), "and installed nothing")
+
+# Two releases installed before: the newer stays as `previous`, the older goes.
+for old in ("aaaa", "bbbb"):
+    os.makedirs(os.path.join(DEST, "releases", old, "target", "release"))
+    with open(os.path.join(DEST, "releases", old, "RELEASE"), "w") as f:
+        f.write("sha=%s\n" % old)
+os.symlink("releases/bbbb", os.path.join(DEST, "current"))
+
+print("install")
+p = install(CO)
+check(p.returncode == 0, "install-base --dry-run", p.stdout + p.stderr)
+REL = os.path.join(DEST, "releases", SHA)
+CUR = os.path.join(DEST, "current")
+check(link("current") == "releases/" + SHA, "current is the new release", link("current"))
+check(link("previous") == "releases/bbbb", "previous is the one before", link("previous"))
+check(sorted(os.listdir(os.path.join(DEST, "releases"))) == sorted([SHA, "bbbb"]), "older releases and leftovers are gone", os.listdir(os.path.join(DEST, "releases")))
+check(os.readlink(os.path.join(DEST, "bin", "novaos")) == os.path.join(CUR, "scripts", "nova-session"), "novaos is current's nova-session")
+
+release = dict(line.split("=", 1) for line in open(os.path.join(REL, "RELEASE")).read().splitlines())
+check(release.get("sha") == SHA and release.get("branch") == "main" and release.get("subject") == "check-base: the working tree" and release.get("from") == CO and release.get("date"), "RELEASE says what it is", release)
+p = run("sha256sum", "--quiet", "-c", "SHA256SUMS", cwd=REL, ok=False)
+check(p.returncode == 0, "SHA256SUMS matches the copy", p.stdout + p.stderr)
+sums = {line.split()[1]: line.split()[0] for line in open(os.path.join(REL, "SHA256SUMS"))}
+built = {"target/release/" + b: run("sha256sum", os.path.join(TARGET, b)).stdout.split()[0] for b in BINS}
+check(sums == built, "and the programs that were built, all of them")
+programs = sorted(os.listdir(os.path.join(REL, "target", "release")))
+check(programs == sorted(BINS), "target/release holds the workspace's programs and nothing else", programs)
+check("nova-askpass" not in programs, "a stale program stays behind")
+for rel in ("scripts/nova-session", "target/release/nova-hold", "scripts/nova-term", "session/foot.ini", "design/tokens.json"):
+    check(os.path.isfile(os.path.join(REL, rel)), rel)
+tracked = set(filter(None, run("git", "ls-files", "-z", "--", "scripts", "session", "design", cwd=CO).stdout.split("\0")))
+copied = set()
+odd = []
+for d, dirs, files in os.walk(REL):
+    for name in dirs + files:
+        path = os.path.join(d, name)
+        mode = os.lstat(path).st_mode
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)) or mode & 0o022:
+            odd.append("%s %o" % (os.path.relpath(path, REL), mode))
+        if stat.S_ISREG(mode):
+            copied.add(os.path.relpath(path, REL))
+check(not odd, "only files and folders, none writable by group or others", odd)
+check(copied - tracked == {"RELEASE", "SHA256SUMS"} | {"target/release/" + b for b in BINS}, "besides the programs, only what git tracks", sorted(copied - tracked)[:10])
+check(all(os.access(os.path.join(REL, "target", "release", b), os.X_OK) for b in BINS if not b.endswith(".so")), "the programs can run")
+
+print("nova-session from the release")
+writable(REL, False)
+NOVAOS = os.path.join(DEST, "bin", "novaos")
+paths = [line.split("=", 1) for line in run(NOVAOS, "paths").stdout.splitlines()]
+keys = dict(paths)
+check(keys.get("mode") == "installed", "a read-only release counts as installed", keys.get("mode"))
+check(keys.get("root") == CUR, "it goes by the `current` link", keys.get("root"))
+check(keys.get("spare") == os.path.join(DEST, "previous", "target", "release", "nova-comp"), "its spare build is the previous release", keys.get("spare"))
+outside = [v for k, v in paths if k not in ("mode", "root", "spare") and not v.startswith(CUR + "/")]
+check(not outside, "everything it runs is inside the release", outside)
+absent = [v for k, v in paths if k not in ("mode", "root", "spare") and not os.path.isfile(v)]
+check(not absent, "and is there", absent)
+
+SUP = os.path.join(TMP, "supervise")
+with open(SUP, "w") as f:
+    f.write('#!/bin/sh\nout="$(dirname "$0")/ran"\nshift 2\nprintf "%s\\n" "$@" >"$out"\n'
+            'printf "env NOVA_DEV_BUILD=%s\\nenv NOVA_TOKENS=%s\\n" "${NOVA_DEV_BUILD:-}" "${NOVA_TOKENS:-}" >>"$out"\n')
+os.chmod(SUP, 0o755)
+
+
+def session(script):
+    """Start `script` as on the console, up to nova-hold: its argv and env."""
+    for d in ("runtime", "state", "config"):
+        os.makedirs(os.path.join(TMP, d), exist_ok=True)
+    env = dict(os.environ, NOVA_SESSION_TEST="1", NOVA_SUPERVISE=SUP, NOVA_DEV_BUILD="stale",
+               XDG_RUNTIME_DIR=os.path.join(TMP, "runtime"), XDG_STATE_HOME=os.path.join(TMP, "state"))
+    for var in ("NOVA_COMP", "NOVA_SAFE_DIR", "NOVA_TOKENS", "XDG_CURRENT_DESKTOP"):
+        env.pop(var, None)
+    p = run("sh", script, "start", env=env, ok=False)
+    out = os.path.join(TMP, "ran")
+    ran = []
+    if os.path.exists(out):
+        ran = open(out).read().splitlines()
+        os.remove(out)
+    return p, ran
+
+
+p, ran = session(NOVAOS)
+check(p.returncode == 0 and ran, "it starts (up to nova-hold), writing nothing into the release", p.stderr)
+if ran:
+    check(ran[0] == os.path.join(CUR, "target", "release", "nova-comp"), "the release's compositor", ran[0])
+    words = [w.strip("'").split("' ")[0] for w in ran[1:] if w.startswith(("/", "'/"))]
+    check(words and all(w.startswith(CUR + "/") for w in words), "its tokens and scripts from the release", words)
+    check("env NOVA_DEV_BUILD=" in ran, "no «dev» badge, even when the login's environment had one", [l for l in ran if l.startswith("env")])
+    check("env NOVA_TOKENS=%s/design/tokens.json" % CUR in ran, "apps take the release's tokens")
+p, ran = session(os.path.join(ROOT, "scripts", "nova-session"))
+check("env NOVA_DEV_BUILD=1" in ran, "from the checkout: the «dev» badge", ran[-2:] if ran else p.stderr)
+check("env NOVA_TOKENS=" in ran, "and apps keep their own tokens")
+dev_paths = dict(line.split("=", 1) for line in run(os.path.join(ROOT, "scripts", "nova-session"), "paths").stdout.splitlines())
+check(dev_paths.get("mode") == "dev" and dev_paths.get("root") == ROOT, "the checkout counts as dev", dev_paths.get("mode"))
+
+print("the release's compositor, headless")
+conf = os.path.join(TMP, "comp-config")
+os.makedirs(os.path.join(conf, "nova"), exist_ok=True)
+with open(os.path.join(conf, "nova", "settings.json"), "w") as f:
+    f.write('{"dust": false, "motion": false}')
+COMP = os.path.join(CUR, "target", "release", "nova-comp")
+CTL = os.path.join(CUR, "target", "release", "nova-ctl")
+
+
+def headless(name, dev, preload=False):
+    """The release's compositor on a headless monitor: started (after its
+    start again without LD_PRELOAD, the same process), its environment and
+    file read once it answers, its frame read back once it went quiet, then
+    stopped as a session stops it (SIGTERM). Each step waits for its event."""
+    shot = os.path.join(OUT, name + ".png")
+    socket = "wayland-checkbase-%d-%s" % (os.getpid(), name)
+    env = dict(os.environ, NOVA_WAYLAND_SOCKET=socket, XDG_CONFIG_HOME=conf, XDG_STATE_HOME=os.path.join(TMP, "state"))
+    for var in ("NOVA_COMP_SOCKET", "WAYLAND_DISPLAY", "NOVA_DEV_BUILD", "LD_PRELOAD", "LD_AUDIT"):
+        env.pop(var, None)
+    if dev:
+        env["NOVA_DEV_BUILD"] = "1"
+    if preload:
+        env["LD_PRELOAD"] = "libc.so.6"
+    log = open(os.path.join(OUT, name + ".log"), "w")
+    comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "1280x800", "--tokens", os.path.join(CUR, "design", "tokens.json")],
+                            env=env, stdout=log, stderr=subprocess.STDOUT)
+    ctl_env = dict(env, WAYLAND_DISPLAY=socket)
+    ctl = lambda *args: subprocess.run([CTL, *args], env=ctl_env, capture_output=True, text=True)  # noqa: E731
+    environ, exe = None, None
+    try:
+        until(lambda: ctl("version").returncode == 0, "the copied compositor to answer", waiting_on=[comp])
+        environ = open("/proc/%d/environ" % comp.pid, "rb").read().split(b"\0")
+        exe = os.readlink("/proc/%d/exe" % comp.pid)
+        idle("its first frames", waiting_on=[comp])
+        taken = ctl("scanout", shot)
+        if taken.returncode != 0:
+            print("  frame not read back: %s" % (taken.stderr or taken.stdout).strip())
+    except (Stuck, OSError) as e:
+        print("  wait  %s" % e)
+    if comp.poll() is None:
+        comp.terminate()
+    try:
+        code = until(lambda: comp.poll() is not None and (comp.returncode,), "nova-comp to exit on SIGTERM")[0]
+    except Stuck as e:
+        print("  wait  %s" % e)
+        comp.kill()
+        comp.wait()
+        code = None
+    log.close()
+    return code, shot, environ, exe, open(os.path.join(OUT, name + ".log")).read()
+
+
+def badge_pixels(shot):
+    """The «dev» text's warm orange (the theme's warning) in the top bar's right half."""
+    png = Png(shot)
+    n = 0
+    for y in range(0, min(60, png.h)):
+        for x in range(png.w // 2, png.w):
+            r, g, b, _ = png.rgba(x, y)
+            if r > 190 and 120 < g < 190 and b < 110 and r - b > 110:
+                n += 1
+    return n
+
+
+code, dev_shot, environ, exe, log = headless("dev", dev=True, preload=True)
+check(code == 0 and os.path.exists(dev_shot), "it starts from the copy and takes its screenshot", log[-2000:])
+check(exe is not None and exe.startswith(REL + "/"), "the process runs the release's file", exe)
+check(environ is not None and not any(e.startswith(b"LD_PRELOAD=") for e in environ), "LD_PRELOAD is gone from the running compositor", environ and [e for e in environ if e.startswith(b"LD_")])
+check("nova-comp: LD_PRELOAD in the environment; starting again without it" in log, "and the log says why it started again")
+code, plain_shot, _, _, log = headless("plain", dev=False)
+check(code == 0 and os.path.exists(plain_shot), "without NOVA_DEV_BUILD", log[-2000:])
+if os.path.exists(dev_shot) and os.path.exists(plain_shot):
+    dev_n, plain_n = badge_pixels(dev_shot), badge_pixels(plain_shot)
+    check(dev_n > 10 and plain_n == 0, "the top bar wears the «dev» badge only for a dev build", "dev %d, plain %d orange pixels" % (dev_n, plain_n))
+
+print("rollback")
+p = install("--rollback")
+check(p.returncode == 0 and link("current") == "releases/bbbb" and link("previous") == "releases/" + SHA, "back to the previous release", p.stdout + p.stderr)
+p = install("--rollback")
+check(p.returncode == 0 and link("current") == "releases/" + SHA and link("previous") == "releases/bbbb", "and forward again")
+p = install("status")
+check(p.returncode == 0 and ("current: " + SHA) in p.stdout and "previous: bbbb" in p.stdout, "status names both", p.stdout)
+writable(REL, True)
+RELEASES = os.path.join(DEST, "releases")
+# A session running from the copy, as the one on the monitor does.
+held = subprocess.Popen(["sleep", "600"], cwd=REL)
+ino = os.stat(REL).st_ino
+p = install(CO)
+check(p.returncode == 0 and link("current") == "releases/" + SHA and link("previous") == "releases/bbbb", "the same commit again installs, previous stays", p.stdout + p.stderr)
+check(os.stat(REL).st_ino == ino and os.readlink("/proc/%d/cwd" % held.pid) == REL, "the same programs again leave the running copy where it is: its siblings stay", os.readlink("/proc/%d/cwd" % held.pid))
+check(sorted(os.listdir(RELEASES)) == sorted([SHA, "bbbb"]), "no leftovers", os.listdir(RELEASES))
+# The same commit built again into other programs: the new copy takes its
+# place, the old one stays while the session runs from it.
+first = os.path.join(CO, "target", "release", BINS[0])
+os.remove(first)
+shutil.copy(os.path.join(TARGET, BINS[0]), first)
+with open(first, "ab") as f:
+    f.write(b"\0")
+writable(REL, True)
+p = install(CO)
+olds = [d for d in os.listdir(RELEASES) if d.startswith(".old.")]
+check(p.returncode == 0 and os.stat(REL).st_ino != ino and len(olds) == 1 and os.readlink("/proc/%d/cwd" % held.pid) == os.path.join(RELEASES, olds[0]),
+      "other programs of the same commit replace the copy; the old one stays while a session runs from it", p.stdout + p.stderr + str(os.listdir(RELEASES)))
+held.kill()
+held.wait()
+writable(RELEASES, True)
+p = install(CO)
+check(p.returncode == 0 and sorted(os.listdir(RELEASES)) == sorted([SHA, "bbbb"]), "and goes with the next install once nothing runs from it", os.listdir(RELEASES))
+
+for d, dirs, files in os.walk(TMP):
+    for name in dirs + files:
+        path = os.path.join(d, name)
+        if not os.path.islink(path):
+            os.chmod(path, os.lstat(path).st_mode | stat.S_IWUSR)
+if len(sys.argv) > 1:
+    shutil.rmtree(TMP, ignore_errors=True)
+else:
+    print("screenshots and logs: %s" % OUT)
+    for path in os.listdir(TMP):
+        if os.path.join(TMP, path) != OUT:
+            shutil.rmtree(os.path.join(TMP, path), ignore_errors=True) if os.path.isdir(os.path.join(TMP, path)) else os.remove(os.path.join(TMP, path))
+if failures:
+    print("%d failed" % len(failures))
+    sys.exit(1)
+print("all passed")

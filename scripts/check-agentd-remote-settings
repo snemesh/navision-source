@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Private agentd → real loopback SSH → fake Claude; no model or user session.
+
+Needs openssh-server (runs unprivileged), ssh-keygen and debug/release agentd.
+Uses ephemeral keys/config/HOMEs and a forced command that executes only inside
+the fixture environment. Does not touch ~/.ssh, system sshd or a subscription.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import pwd
+import selectors
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+
+# Only fixture readiness/cleanup, never model execution. A stalled handshake
+# fails with logs after 30s even under build load; finally reaps both daemons.
+STEP = 30
+
+
+def helpers():
+    loader = importlib.machinery.SourceFileLoader("manager", str(Path(__file__).with_name("check-agentd-manager")))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module.helpers()
+
+
+def executable(path, text):
+    path.write_text(text)
+    path.chmod(0o700)
+
+
+def fixture(root, out):
+    """SSH executes the real generated launch command in a private remote HOME."""
+    remote = root / "remote"
+    local = root / "local"
+    for home in (remote, local):
+        for name in ("bin", "config/nova", "state", "run", "work"):
+            (home / name).mkdir(parents=True, mode=0o700)
+    for name in ("host", "client"):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(root / name)], check=True)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    # A login-shell stand-in preserves the test PATH, never sources user files.
+    shell = root / "shell"
+    executable(shell, '#!/usr/bin/python3\nimport os,sys\nos.execv("/bin/sh", ["sh", "-c", sys.argv[-1]])\n')
+    runner = root / "runner"
+    remote_env = {"HOME": str(remote), "PATH": str(remote / "bin") + ":/usr/bin:/bin", "SHELL": str(shell),
+                  "XDG_CONFIG_HOME": str(remote / "config"), "XDG_STATE_HOME": str(remote / "state")}
+    executable(runner, '#!/usr/bin/python3\nimport os\n'
+               + f'os.execve("/bin/sh", ["sh", "-c", os.environ["SSH_ORIGINAL_COMMAND"]], {remote_env!r})\n')
+    config = root / "sshd_config"
+    config.write_text(f"HostKey {root}/host\nListenAddress 127.0.0.1\nPort {port}\nPidFile {root}/pid\n"
+                      f"AuthorizedKeysFile {root}/client.pub\nStrictModes no\nPasswordAuthentication no\n"
+                      f"KbdInteractiveAuthentication no\nUsePAM no\nForceCommand {runner}\n"
+                      f"AllowUsers {pwd.getpwuid(os.getuid()).pw_name}\n")
+    client = root / "ssh_config"
+    client.write_text(f"Host fixture\n HostName 127.0.0.1\n Port {port}\n IdentityFile {root}/client\n"
+                      f" UserKnownHostsFile {root}/known_hosts\n StrictHostKeyChecking accept-new\n IdentitiesOnly yes\n")
+    executable(local / "bin/ssh", f'#!/bin/sh\nexec /usr/bin/ssh -F {shlex.quote(str(client))} "$@"\n')
+    # The local executable only answers capability/version probes. Remote stdin
+    # uses the real Claude stream protocol; every received launch is recorded.
+    fake = '''#!/usr/bin/python3
+import json,os,sys
+if "--version" in sys.argv:
+    print("2.1.310"); sys.exit(0)
+def emit(value):
+    print(json.dumps(value), flush=True)
+with open(LOG, "a") as f:
+    f.write(json.dumps({"argv":sys.argv[1:], "cwd":os.getcwd(), "home":os.environ["HOME"]})+"\\n")
+for line in sys.stdin:
+    value=json.loads(line)
+    if value.get("type")=="control_request":
+        emit({"type":"control_response", "response":{"subtype":"success", "request_id":value["request_id"],
+              "response":{"commands":[{"name":"remote-native","description":"SSH fixture skill"}]}}})
+    elif value.get("type")=="user":
+        emit({"type":"system","subtype":"init","session_id":"remote-fixture","model":"fixture"})
+        emit({"type":"stream_event","event":{"type":"content_block_delta","index":0,
+              "delta":{"type":"text_delta","text":"remote fixture answered"}}})
+        emit({"type":"result","subtype":"success","is_error":False,"session_id":"remote-fixture"})
+'''.replace("LOG", repr(str(out / "remote.jsonl")))
+    for home in (local, remote):
+        executable(home / "bin/claude", fake)
+    sshd = subprocess.Popen(["/usr/sbin/sshd", "-D", "-e", "-f", str(config)], stderr=subprocess.PIPE, text=True)
+    try:
+        with selectors.DefaultSelector() as ready:
+            ready.register(sshd.stderr, selectors.EVENT_READ)
+            if not ready.select(STEP):
+                raise RuntimeError(f"private sshd did not announce readiness in {STEP}s")
+            line = sshd.stderr.readline()
+        if "Server listening" not in line:
+            raise RuntimeError("private sshd failed: " + line)
+        return local, remote, sshd
+    except BaseException:
+        sshd.terminate()
+        sshd.wait(STEP)
+        raise
+
+
+def main():
+    h = helpers()
+    args = sys.argv[1:]
+    bins = os.path.abspath(h.acp.bins(args))
+    out = Path(args[0] if args else tempfile.mkdtemp(prefix="remote-settings-proof-")).absolute()
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "remote.jsonl").write_text("")
+    checks = []
+
+    def check(name, ok):
+        checks.append({"name": name, "ok": bool(ok)})
+        print(("ok   " if ok else "FAIL ") + name, flush=True)
+        if not ok:
+            raise RuntimeError(name)
+
+    with tempfile.TemporaryDirectory(prefix="nrmt-") as directory:
+        root = Path(directory)
+        sshd = service = None
+        try:
+            local, remote, sshd = fixture(root, out)
+            # No inherited API keys, bus, display, CLI config or SSH settings.
+            env = {"PATH": str(local / "bin") + ":/usr/bin:/bin", "HOME": str(local),
+                   "XDG_CONFIG_HOME": str(local / "config"), "XDG_STATE_HOME": str(local / "state"),
+                   "XDG_RUNTIME_DIR": str(local / "run"), "XDG_CACHE_HOME": str(local / "cache"),
+                   "XDG_DATA_HOME": str(local / "data"), "NOVA_AGENT_SOCKET": str(local / "run/agent.sock")}
+            (local / "config/nova/agents.json").write_text('{"github":"off","agents":[]}')
+            with (out / "agentd.log").open("w") as log:
+                service = h.start_service(bins, env["NOVA_AGENT_SOCKET"], str(local / "state/agents"), env, log, str(out), fixtures=str(local / "bin"))
+                link = h.Link(env["NOVA_AGENT_SOCKET"])
+                project = link.ask({"op": "save_project", "project": {"name": "SSH check", "folders": [str(local / "work")],
+                                   "instructions": "ALL_AGENTS_REMOTE_MARKER"}})["project"]
+                dispatcher = link.ask({"op": "dispatcher", "project": project["id"]})["id"]
+                link.ask({"op": "rest", "id": dispatcher, "rest": True})
+                (local / "invalid-root").write_text("A file: local preparation would reject this root.")
+                own = {"kind": "project", "id": project["id"]}
+                saved = link.ask({"op": "dispatcher_settings", "command": {"action": "save", "scope": own,
+                    "expected_revision": 0, "settings": {"instructions": "MANAGER_REMOTE_MARKER",
+                    "skill_roots": [str(local / "invalid-root")]}, "reason": "private SSH check"}})
+                check("remote project settings saved", saved.get("kind") == "dispatcher_settings")
+                # Quote-sensitive directory exercises the real remote shell command.
+                work = remote / "work/it's remote"
+                work.mkdir()
+                for role in ("chat", "dispatcher"):
+                    sid = link.ask({"op": "create", "provider": "claude", "cwd": "ssh://fixture" + str(work),
+                                    "autonomy": "ask", "role": role})["id"]
+                    check(role + " joins project", link.ask({"op": "join_project", "id": sid,
+                                                             "project": project["id"]}).get("kind") == "ok")
+                    watch = h.Watch(env["NOVA_AGENT_SOCKET"], sid)
+                    check(role + " accepts remote input", link.ask({"op": "say", "id": sid, "text": "SSH probe"}).get("kind") == "ok")
+                    end = watch.until(role + " remote turn", h.kind("turn_finished"))
+                    check(role + " answers successfully through SSH", end["data"]["ok"] and watch.text() == "remote fixture answered")
+                    commands = [command["name"] for event in watch.seen if event["type"] == "commands"
+                                for command in event["data"]["commands"]]
+                    check(role + " exposes the remote CLI skill catalog", commands == ["remote-native"])
+                    launch = json.loads((out / "remote.jsonl").read_text().splitlines()[-1])
+                    argv = launch["argv"]
+                    words = " ".join(argv)
+                    check(role + " ran in private remote cwd/home", launch["cwd"] == str(work) and launch["home"] == str(remote))
+                    check(role + " sent no local plugin/add-dir paths", "--plugin-dir" not in argv and "--add-dir" not in argv)
+                    check(role + " receives project context and explicit skill fallback",
+                          "ALL_AGENTS_REMOTE_MARKER" in words and "не подключены через SSH" in words)
+                    check(role + " respects manager-only rules", ("MANAGER_REMOTE_MARKER" in words) == (role == "dispatcher"))
+                    check(role + " created no local skill bridge", not (local / "data/nova/skills/claude-roots").exists())
+                snapshot = link.ask({"op": "dispatcher_settings", "command": {"action": "get", "scope": own}})["snapshot"]
+                applied = next(item["revision"] for item in snapshot["running"] if item["session"] == sid)
+                check("remote dispatcher acknowledges effective settings after launch", applied == snapshot["saved"])
+        except (RuntimeError, OSError, KeyError, h.Fail) as error:
+            print("FAIL: " + str(error), file=sys.stderr)
+            checks.append({"name": str(error), "ok": False})
+        finally:
+            if service is not None:
+                h.stop_service(service)
+            if sshd is not None:
+                sshd.terminate()
+                _, errors = sshd.communicate(timeout=STEP)
+                (out / "sshd.log").write_text(errors)
+            (out / "checks.json").write_text(json.dumps(checks, ensure_ascii=False, indent=2))
+    return 0 if checks and all(check["ok"] for check in checks) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

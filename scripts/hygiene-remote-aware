@@ -1,0 +1,22 @@
+# Lines of nova-comp outside backend/remote/ that name Remote Navision (scripts/check-hygiene, rule 7).
+# The numbers only go down: ask the remote backend through its port instead of naming it.
+crates/nova-comp/src/agent/hands/halo.rs 1
+crates/nova-comp/src/agent/service/mod.rs 2
+crates/nova-comp/src/agent/service/notices/mod.rs 2
+crates/nova-comp/src/backend/api.rs 6
+crates/nova-comp/src/chrome/appearance.rs 1
+crates/nova-comp/src/chrome/command_bar/motion.rs 4
+crates/nova-comp/src/chrome/control/mod.rs 2
+crates/nova-comp/src/chrome/control/motion.rs 4
+crates/nova-comp/src/chrome/dock_bar/mod.rs 2
+crates/nova-comp/src/chrome/menus.rs 1
+crates/nova-comp/src/chrome/spark.rs 2
+crates/nova-comp/src/chrome/toast.rs 2
+crates/nova-comp/src/chrome/wallpaper.rs 1
+crates/nova-comp/src/dictation/orb.rs 1
+crates/nova-comp/src/main.rs 1
+crates/nova-comp/src/screen/shot/mod.rs 1
+crates/nova-comp/src/windows/desk_slide/mod.rs 3
+crates/nova-comp/src/windows/dialogs/mod.rs 2
+crates/nova-comp/src/windows/minimize/mod.rs 1
+crates/nova-comp/src/windows/tabs/drop.rs 1

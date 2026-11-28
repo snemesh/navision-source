@@ -1,0 +1,292 @@
+# bash in NovaOS terminals (scripts/nova-term starts it with --rcfile).
+# The user's own startup files come first; then NovaOS adds:
+#   * System Brain at the prompt: a line that is no command («сделай каталог
+#     dev», a link with a task, a typo, anything after "? ") goes to the
+#     agent, which runs the commands itself, prints the answer here and may
+#     take the shell to another folder (nova-ctl term). A command typed in
+#     the Russian layout («св charatica») is retyped and run. `nova` alone
+#     opens a chat, `nova new` starts the conversation over;
+#   * history shared by all terminals, big and without duplicates; ↑/↓ find
+#     earlier commands that start with what is typed;
+#   * completion without case and with the list on the first Tab;
+#   * a short prompt drawn without starting a process: folder, git branch, a
+#     red ❯ after a failed command, how long a slow command took; marks for
+#     foot to jump between commands (OSC 133, ⌘↑ / ⌘↓);
+#   * links: a folder chosen in foot's link mode (⌘⇧O) becomes this shell's
+#     own, keeping the line typed so far; `ls` names its files as links;
+#   * ssh tells the far side TERM=xterm-256color, which every host knows
+#     (foot's own name is unknown on macOS and many servers).
+# NOVA_PROMPT=0 in ~/.bashrc keeps the user's own prompt.
+
+# --- the user's startup files, as a login shell reads them
+if [ -f "$HOME/.bash_profile" ]; then
+    . "$HOME/.bash_profile"
+elif [ -f "$HOME/.profile" ]; then
+    . "$HOME/.profile"
+    # Ubuntu's ~/.profile reads ~/.bashrc; one written by hand may not.
+    grep -qs bashrc "$HOME/.profile" || { [ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"; }
+elif [ -f "$HOME/.bashrc" ]; then
+    . "$HOME/.bashrc"
+fi
+case $- in *i*) ;; *) return ;; esac
+
+__nova_root="${BASH_SOURCE[0]%/session/*}"
+__nova_ctl=
+for __nova_bin in "$__nova_root/target/release/nova-ctl" "${NOVA_SAFE_DIR:-$HOME/.local/lib/nova/safe}/nova-ctl"; do
+    [ -x "$__nova_bin" ] && { __nova_ctl=$__nova_bin; break; }
+done
+unset __nova_bin
+
+# The user's terminal settings could not be read (scripts/nova-term): say so.
+__nova_ini_error="${XDG_RUNTIME_DIR:-/tmp}/nova/foot-ini.error"
+if [ -s "$__nova_ini_error" ]; then
+    printf '\e[31mНастройки терминала ~/.config/nova/foot.ini не применены — окно открыто с настройками NovaOS:\e[0m\n'
+    sed -E 's/^ *err: [^ ]+ //' "$__nova_ini_error"
+fi
+unset __nova_ini_error
+
+# --- history: every terminal adds to one file as commands run
+shopt -s histappend cmdhist
+HISTSIZE=100000
+HISTFILESIZE=200000
+HISTCONTROL=ignoreboth:erasedups
+HISTTIMEFORMAT='%F %T  '
+
+# --- readline and shell options Ubuntu leaves off
+bind 'set completion-ignore-case on'
+bind 'set show-all-if-ambiguous on'
+bind 'set colored-stats on'
+bind 'set colored-completion-prefix on'
+bind 'set mark-symlinked-directories on'
+bind 'set skip-completed-text on'
+# ↑/↓ after some typing: earlier commands that start with it.
+bind '"\e[A": history-search-backward'
+bind '"\e[B": history-search-forward'
+bind '"\eOA": history-search-backward'
+bind '"\eOB": history-search-forward'
+# ⌘↩ (foot sends Meta+Enter, session/foot.ini): a new line in the command
+# being typed, run as a whole by Enter, as in the agents' prompts.
+bind '"\e\C-m": "\C-v\C-j"'
+shopt -s autocd cdspell dirspell globstar checkwinsize 2>/dev/null
+
+# Tools most people add to their shell, when they are installed:
+# fzf (Ctrl+R history, Ctrl+T files, Alt+C folders), zoxide (z), direnv.
+command -v fzf >/dev/null && eval "$(fzf --bash 2>/dev/null)"
+command -v zoxide >/dev/null && eval "$(zoxide init bash)"
+command -v direnv >/dev/null && eval "$(direnv hook bash)"
+
+# --- System Brain at the prompt
+# Enter runs __nova_route on the line, then accepts it. A line whose first
+# word is no command, alias, function or file goes to nova-ctl term route:
+# typed in the Russian layout and a command once retyped, it is replaced by
+# the retyped line; else, unless it is shell syntax (an assignment, `$x`,
+# a subshell…), it becomes `nova # <line>`: to bash the words are a
+# comment, so quotes and question marks in them cannot break the line, and
+# `nova` takes them from __nova_request. Ctrl+J runs a line as it is. Only
+# the first line of a command is looked at (not here-documents): Enter on
+# a continuation line comes before the next prompt sets __nova_fresh.
+__nova_request=
+__nova_fresh=1
+__nova_route() {
+    [ -n "$__nova_fresh" ] || return
+    __nova_fresh=
+    local line=$READLINE_LINE first out answer fix= ask= asked=
+    read -r first _ <<<"$line"
+    # The word ends where the shell's does: `clear;…`, `ls|head`, `make&&…`
+    # name clear, ls and make (#1325).
+    first=${first%%[;&|<>]*}
+    [ -n "$first" ] || return
+    case "$first" in \? | ,) ;; *) type -t -- "$first" >/dev/null 2>&1 && return ;; esac
+    out=$("$__nova_ctl" term route "$line" 2>/dev/null) || return
+    while IFS= read -r answer; do
+        case "$answer" in
+            "fix "*) fix=${answer#fix } ;;
+            ask) asked=1 ;;
+            "ask "*) asked=1 ask=${answer#ask } ;;
+        esac
+    done <<<"$out"
+    if [ -n "$fix" ]; then
+        read -r first _ <<<"$fix"
+        if type -t -- "$first" >/dev/null 2>&1; then
+            READLINE_LINE=$fix
+            READLINE_POINT=${#READLINE_LINE}
+            return
+        fi
+    fi
+    [ -n "$asked" ] || return
+    # One space: asked for, with no words (a chat).
+    __nova_request=${ask:- }
+    READLINE_LINE="nova # $ask"
+    READLINE_POINT=${#READLINE_LINE}
+}
+if [ -n "$__nova_ctl" ]; then
+    bind -x '"\C-x\C-n": __nova_route'
+    bind '"\C-x\C-m": accept-line'
+    bind '"\C-m": "\C-x\C-n\C-x\C-m"'
+fi
+
+# --- links in the terminal (session/foot.ini [url], nova-ctl term open)
+# A folder link chosen while bash waits here: nova-keeper writes the folder
+# to $NOVA_TERM_CD and types C-x C-] (only when bash itself is in front).
+# The line typed so far is put aside, an empty line is accepted so the new
+# prompt shows the new folder, and the line comes back. Nothing in the file
+# (or no folder) is a new prompt with the same line: never a command run.
+__nova_link_dir=
+__nova_link_line=
+__nova_link_point=0
+__nova_link_take() {
+    local dir=
+    __nova_link_line=$READLINE_LINE
+    __nova_link_point=$READLINE_POINT
+    READLINE_LINE=
+    READLINE_POINT=0
+    if [ -n "${NOVA_TERM_CD:-}" ] && [ -s "$NOVA_TERM_CD" ]; then
+        IFS= read -r dir <"$NOVA_TERM_CD"
+        rm -f -- "$NOVA_TERM_CD"
+    fi
+    [ -d "$dir" ] && builtin cd -- "$dir" && __nova_link_dir=$PWD
+}
+__nova_link_back() {
+    READLINE_LINE=$__nova_link_line
+    READLINE_POINT=$__nova_link_point
+    __nova_link_line=
+}
+bind -x '"\C-x\C-^t": __nova_link_take'
+bind -x '"\C-x\C-^b": __nova_link_back'
+bind '"\C-x\C-^m": accept-line'
+bind '"\C-x\C-]": "\C-x\C-^t\C-x\C-^m\C-x\C-^b"'
+# `ls` names files as links (OSC 8), which foot underlines and opens.
+if ls --hyperlink=auto -d / >/dev/null 2>&1; then
+    case "${BASH_ALIASES[ls]:-}" in
+        *hyperlink*) ;;
+        *) alias ls="${BASH_ALIASES[ls]:-ls} --hyperlink=auto" ;;
+    esac
+fi
+
+# --- ssh: the far side gets a TERM it knows
+# foot names itself TERM=foot, and ssh carries that to the other machine.
+# One without foot's terminfo (macOS, many servers and containers) cannot
+# draw for it: zsh falls back to one line scrolled by halves with "<",
+# tput fails and programs take 80 columns, though the size is right (#1310).
+# So the far side is told xterm-256color, which every host knows and foot
+# speaks (it is foot's own fallback); this terminal keeps foot's terminfo.
+# `function` keeps a user's alias of ssh from expanding here; the alias
+# (ssh -A, …) still runs, through this. A user's own ssh function wins.
+if ! declare -F ssh >/dev/null; then
+    function ssh {
+        case "${TERM:-}" in
+            foot | foot-*) TERM=xterm-256color command ssh "$@" ;;
+            *) command ssh "$@" ;;
+        esac
+    }
+fi
+
+nova() {
+    local status=$__nova_status request=$__nova_request last
+    __nova_request=
+    if [ -z "$__nova_ctl" ]; then
+        echo "nova: nova-ctl is not built (cargo build --release -p nova-ctl)" >&2
+        return 1
+    fi
+    if [ "$*" = new ] && [ -z "$request" ]; then
+        "$__nova_ctl" term new && echo "Новый разговор с агентом."
+        return
+    fi
+    if [ -z "$request" ]; then
+        # Typed by hand or taken from history: `nova WORDS`, `nova # WORDS`.
+        # The line itself keeps quotes and ? as they were typed.
+        last=$(HISTTIMEFORMAT= history 1)
+        last=${last#"${last%%[![:space:]]*}"}
+        last=${last#*[0-9][[:space:]]}
+        last=${last#"${last%%[![:space:]]*}"}
+        case "$last" in
+            nova | "nova "*) request=${last#nova}; request=${request#"${request%%[![:space:]#]*}"} ;;
+            *) request="$*" ;;
+        esac
+    fi
+    [ "$request" = ' ' ] && request=
+    # The agent may name a folder for this shell in this file.
+    local cd_file="${XDG_RUNTIME_DIR:-/tmp}/nova/term/cd-$$" dir
+    mkdir -p "${cd_file%/*}" 2>/dev/null
+    rm -f "$cd_file"
+    "$__nova_ctl" term ask --status "$status" --cd-file "$cd_file" -- "$request"
+    local done=$?
+    if [ -s "$cd_file" ]; then
+        read -r dir <"$cd_file"
+        rm -f "$cd_file"
+        if [ -d "$dir" ] && cd -- "$dir"; then
+            printf '\e[36m▸ cd %s\e[0m\n' "${PWD/#$HOME/\~}"
+        fi
+    fi
+    return $done
+}
+
+# --- the prompt
+__nova_status=0
+__nova_started=
+__nova_took=
+__nova_git=
+__nova_one=' '
+__nova_ok=$'\001\e[38;2;111;220;170m\002'
+__nova_bad=$'\001\e[38;2;229;86;107m\002'
+__nova_mark=$__nova_ok
+# PS0 is expanded just before a command line runs: it starts the clock (an
+# arithmetic assignment inside an empty substring prints nothing) and marks
+# where the command's output begins (OSC 133;C).
+PS0='\e]133;C\a${__nova_one:0:$((__nova_started=${EPOCHREALTIME/[.,]/}, 0))}'
+
+__nova_head() {
+    local dir=$PWD head gitdir
+    __nova_git=
+    while :; do
+        if [ -f "$dir/.git/HEAD" ]; then
+            read -r head <"$dir/.git/HEAD"
+            break
+        elif [ -f "$dir/.git" ]; then
+            # A worktree: .git names the real folder.
+            read -r _ gitdir <"$dir/.git"
+            [ -f "$gitdir/HEAD" ] && read -r head <"$gitdir/HEAD"
+            break
+        fi
+        [ -n "$dir" ] || return
+        dir=${dir%/*}
+    done
+    case "$head" in
+        "ref: refs/heads/"*) __nova_git=" ${head#ref: refs/heads/}" ;;
+        ?*) __nova_git=" ${head:0:7}" ;;
+    esac
+}
+
+__nova_precmd() {
+    __nova_status=$?
+    __nova_fresh=1
+    __nova_took=
+    if [ -n "$__nova_started" ]; then
+        local ms=$(( (${EPOCHREALTIME/[.,]/} - __nova_started) / 1000 ))
+        __nova_started=
+        if [ "$ms" -ge 60000 ]; then
+            __nova_took=" $((ms / 60000))м $((ms / 1000 % 60))с"
+        elif [ "$ms" -ge 3000 ]; then
+            __nova_took=" $((ms / 1000)),$((ms / 100 % 10))с"
+        fi
+    fi
+    if [ -n "$__nova_link_dir" ]; then
+        printf '\e[36m▸ cd %s\e[0m\n' "${__nova_link_dir/#$HOME/\~}"
+        __nova_link_dir=
+    fi
+    __nova_head
+    [ "$__nova_status" = 0 ] && __nova_mark=$__nova_ok || __nova_mark=$__nova_bad
+    history -a
+    printf '\e]133;D;%s\a' "$__nova_status"
+}
+case ";${PROMPT_COMMAND[*]:-};" in
+    *__nova_precmd*) ;;
+    *) PROMPT_COMMAND="__nova_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+esac
+
+if [ "${NOVA_PROMPT:-1}" != 0 ]; then
+    # Colours of design/tokens.json (session/foot.ini has the same ones).
+    PS1='\[\e]2;\W\e\\\]\[\e[38;2;142;162;255m\]\w\[\e[38;2;183;156;255m\]${__nova_git}\[\e[0;2m\]${__nova_took}\[\e[0m\] ${__nova_mark}❯\[\e[0m\] '
+fi
+# OSC 133: the prompt starts (A), the command line starts (B).
+PS1="\[\e]133;A\a\]$PS1\[\e]133;B\a\]"

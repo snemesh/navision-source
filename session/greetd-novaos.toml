@@ -1,0 +1,20 @@
+# NovaOS's login screen under greetd (docs/adr/0003-login-window.md),
+# installed as /etc/greetd/novaos.toml by scripts/install-greeter and run by
+# nova-greetd.service. The package's own greetd.service stays masked: it
+# would run on tty7, the game mode's console.
+
+[terminal]
+# The console the text login had: getty@tty1 steps aside (Conflicts=).
+vt = 1
+
+[general]
+# The users' sessions: /etc/pam.d/novaos.
+service = "novaos"
+
+[default_session]
+# The login screen: nova-comp --greeter from the installed release, which
+# root owns (docs/ROOT.md, stage 3).
+command = "/usr/lib/novaos/current/scripts/nova-greeter"
+user = "_greetd"
+# Its own stack: no password, no keyring (/etc/pam.d/nova-greeter).
+service = "nova-greeter"

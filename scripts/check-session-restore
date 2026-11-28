@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check xdg-session-management (crates/nova-comp/src/handlers/xdg_session.rs,
+crates/nova-comp/src/session/layout_snapshot/sessions.rs): a client that names its
+window in a session, as Chromium does, gets it back where it was.
+
+On a headless NovaOS with the layout snapshot on and a state folder of its
+own, `session_client` gets a new session (`created ID`); its window is moved
+to desktop 2 at (300, 200), and the client ends. Started again with that
+session, it hears `restored session` and `restored window`, and its window
+is on desktop 2 at (300, 200) — an app's next start. The same after NovaOS
+itself is stopped and started again on that state folder — a restart. A
+session NovaOS does not know is a new one. All of it twice: on the
+protocol's final name, `xdg_session_manager_v1`, and on its draft name,
+`xx_session_manager_v1`, which Chrome 156 and GTK 4.22 bind (`--xx`).
+Then Chrome's own way of coming up (`--late-ack`): a window that names
+itself at its first configure, opens and drops another, asks to be
+maximized and answers half a second later must hear nothing more before
+that answer — Chrome stops itself on a second configure there — and come
+up maximized after it.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example session_client
+    scripts/check-session-restore [OUT_DIR]
+
+The binaries come from $CARGO_TARGET_DIR (else target/) unless NOVA_COMP,
+NOVA_CTL and SESSION_CLIENT name them. Needs a GPU render node.
+"""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET = os.environ.get("CARGO_TARGET_DIR") or os.path.join(ROOT, "target")
+COMP = os.environ.get("NOVA_COMP") or os.path.join(TARGET, "release", "nova-comp")
+CTL = os.environ.get("NOVA_CTL") or os.path.join(TARGET, "release", "nova-ctl")
+CLIENT = os.environ.get("SESSION_CLIENT") or os.path.join(TARGET, "release", "examples", "session_client")
+OUT = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-session-")
+os.makedirs(OUT, exist_ok=True)
+# Longer than the layout snapshot takes to settle (its SETTLE, 1 s).
+SETTLE = 2.5
+# How long the client keeps its window open each time.
+OPEN = 6
+
+failures = []
+
+
+def check(ok, what):
+    print(("  ok    " if ok else "  FAIL  ") + what)
+    if not ok:
+        failures.append(what)
+
+
+def until(fn, secs):
+    end = time.time() + secs
+    while time.time() < end:
+        v = fn()
+        if v:
+            return v
+        time.sleep(0.1)  # between polls; `secs` is the real limit
+    return None
+
+
+class Desk:
+    """A headless NovaOS on a runtime and state folder of its own."""
+
+    def __init__(self, home, n, flags):
+        self.flags = flags
+        self.runtime = tempfile.mkdtemp(prefix="cs-", dir="/tmp")
+        self.socket = "wayland-session"
+        env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "NOVA_COMP_SOCKET", "DISPLAY")}
+        env.update(XDG_RUNTIME_DIR=self.runtime, NOVA_WAYLAND_SOCKET=self.socket, HOME=home,
+                   XDG_CONFIG_HOME=os.path.join(home, "config"), XDG_STATE_HOME=os.path.join(home, "state"))
+        self.env = dict(env, WAYLAND_DISPLAY=self.socket, NOVA_COMP_SOCKET=os.path.join(self.runtime, "nova", "comp-%s.sock" % self.socket))
+        self.log = open(os.path.join(OUT, "nova-comp-%s.log" % n), "w")
+        self.comp = subprocess.Popen([COMP, "--backend", "headless", "--size", "1600x1000", "--layout-snapshot"], env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        if not until(lambda: self.ctl("version").returncode == 0, 20):
+            raise SystemExit("NovaOS did not start, see %s" % OUT)
+
+    def ctl(self, *args):
+        return subprocess.run([CTL, *args], env=self.env, capture_output=True, text=True)
+
+    def window(self):
+        try:
+            ws = json.loads(self.ctl("windows", "--json").stdout)
+        except json.JSONDecodeError:
+            return None
+        return next((w for w in ws if w.get("app_id") == "session-client"), None)
+
+    def client(self, *args):
+        """session_client, its lines read as it prints them."""
+        return subprocess.Popen([CLIENT, *self.flags, "--for", str(OPEN), *args], env=self.env, stdout=subprocess.PIPE, text=True)
+
+    def stop(self):
+        self.comp.send_signal(signal.SIGTERM)
+        try:
+            # nova-comp writes its layout snapshot on SIGTERM and exits; one
+            # still running after this is hung and killed, so the run ends.
+            self.comp.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self.comp.kill()
+        shutil.rmtree(self.runtime, ignore_errors=True)
+
+
+def lines(proc):
+    out = proc.communicate(timeout=OPEN + 20)[0]
+    return out.splitlines()
+
+
+def comes_back(desk, session, what):
+    print("%s:" % what)
+    proc = desk.client("--session", session)
+    w = until(desk.window, 10)
+    placed = lambda: (desk.window() or {}).get("workspace") == 2 and round((desk.window() or {}).get("frame", {}).get("x", 0)) == 300
+    check(bool(w) and until(placed, 5) is not None, "the window is on desktop 2 at x 300: %s" % (desk.window() or w))
+    said = lines(proc)
+    check("restored session" in said, "the session is restored")
+    check("restored window" in said, "the window hears it was restored")
+
+
+def scenario(proto, flags):
+    print("== %s ==" % proto)
+    home = tempfile.mkdtemp(prefix="check-session-home-")
+    os.makedirs(os.path.join(home, "config", "nova"))
+    with open(os.path.join(home, "config", "nova", "settings.json"), "w") as f:
+        json.dump({"motion": False}, f)
+    desk = Desk(home, "%s-1" % proto, flags)
+    try:
+        print("a new session:")
+        proc = desk.client()
+        w = until(desk.window, 10)
+        check(w is not None, "the client's window shows")
+        if w:
+            desk.ctl("move", str(w["id"]), "--workspace", "2")
+            desk.ctl("move", str(w["id"]), "300", "200")
+        said = lines(proc)
+        created = [l.split()[1] for l in said if l.startswith("created ")]
+        check(len(created) == 1, "NovaOS gives it a session id: %s" % said)
+        if not created:
+            return
+        session = created[0]
+        # The window closed with the client: its place is kept by its name.
+        time.sleep(SETTLE)
+        comes_back(desk, session, "the app starts again")
+
+        time.sleep(SETTLE)
+        desk.stop()
+        desk = Desk(home, "%s-2" % proto, flags)
+        comes_back(desk, session, "after NovaOS restarted")
+
+        print("a session NovaOS does not know:")
+        said = lines(desk.client("--session", "0" * 32))
+        check(any(l.startswith("created ") for l in said) and "restored session" not in said, "is a new one: %s" % said)
+        snapshot = os.path.join(home, "state", "nova", "layout.json")
+        check(os.path.exists(snapshot) and session in open(snapshot).read(), "the session is kept in the layout snapshot")
+    finally:
+        desk.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def late_answer():
+    print("== a window that answers its first configure late, as Chrome ==")
+    home = tempfile.mkdtemp(prefix="check-session-home-")
+    os.makedirs(os.path.join(home, "config", "nova"))
+    with open(os.path.join(home, "config", "nova", "settings.json"), "w") as f:
+        json.dump({"motion": False}, f)
+    desk = Desk(home, "late", ["--xx"])
+    try:
+        for n in range(3):
+            proc = desk.client("--late-ack")
+            maximized = lambda: (desk.window() or {}).get("maximized")
+            shown = until(maximized, 10)
+            said = lines(proc)
+            check("configure before answer" not in said and proc.returncode == 0, "start %d: nothing reaches it before its answer: %s" % (n + 1, said))
+            check(shown is not None, "start %d: it comes up maximized after its answer: %s" % (n + 1, desk.window()))
+            time.sleep(SETTLE)
+    finally:
+        desk.stop()
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def main():
+    for b in (COMP, CTL, CLIENT):
+        if not os.access(b, os.X_OK):
+            raise SystemExit("missing %s: cargo build --release -p nova-comp -p nova-ctl --bins --example session_client" % b)
+    scenario("xdg", [])
+    scenario("xx", ["--xx"])
+    late_answer()
+    if failures:
+        print("\n%d check(s) failed; logs in %s" % (len(failures), OUT))
+        sys.exit(1)
+    print("\nall checks passed; logs in %s" % OUT)
+
+
+if __name__ == "__main__":
+    main()

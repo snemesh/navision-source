@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check the compositor's frame pacing as a client sees it (`docs/TEST-PLAN.md`,
+«Плавность», frame-pacing): the frame probe (`examples/frame_probe.rs`)
+redraws on every frame callback against a headless NovaOS of the check's
+own, through steps that each load the frame differently — idle, a window
+opening, a window moved every few ms, the theme's circle reveal over the whole
+screen — and
+`scripts/frame_probe.py` reads its presentation feedback.
+
+Holds on headless:
+- commit → presented within one period plus the draw: p50 ≤ 1.1 and p95
+  ≤ 1.5 periods, and at most 2 % of the frames held (ready, yet shown a
+  whole frame late: `frame_probe.HELD_PERIODS`). Headless reports a frame
+  as shown once drawn (`handlers/presentation.rs`), so this measures
+  scheduling, not scanout.
+- On the software renderer (CI) these are printed, not judged: llvmpipe
+  draws on the same CPU as the probe, and a frame there is late because
+  that CPU is busy, not because NovaOS waited (`headless_desk.judges_time`).
+- Missed vblanks are printed as METRIC lines and judged by the numbers of
+  the baseline, not here: on a machine loaded by other sessions' builds
+  the probe itself is scheduled late now and then (seen at a load of 18:
+  up to 5 % with no change in NovaOS).
+
+What it cannot see: the real commit → screen on a monitor, where the
+page flip and the vblank stamp come from DRM (`backend/udev`). On the user's
+desktop on 2026-10-26 that was 2 periods (16.6 ms at 120 Hz). «Стенд» is a
+nested NovaOS and has no vblank of its own either. The monitor number is
+taken by hand after `scripts/promote` with `scripts/frame-probe run`
+(TEST-PLAN «Плавность», live steps); the target there is ≤ 1.1 periods.
+
+    cargo build --release -p nova-comp -p nova-ctl --bins --example frame_probe --example dialog_client
+    scripts/check-frame-latency [OUT_DIR]
+"""
+
+import json
+import os
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import RELEASE, Checks, Desk, metric, need, timed_check, wait_for  # noqa: E402
+import frame_probe as fp  # noqa: E402
+
+PROBE = os.environ.get("FRAME_PROBE") or os.path.join(RELEASE, "examples", "frame_probe")
+CLIENT = os.environ.get("DIALOG_CLIENT") or os.path.join(RELEASE, "examples", "dialog_client")
+# Each step runs this long: ~180 frames at 60 Hz, enough for a p95.
+STEP = 3.0
+# commit → presented, in periods: one period of waiting for the virtual
+# vblank plus the draw (1-5 ms of a 16.7 ms period on this iGPU): p50 0.99,
+# p95 1.02-1.26 on main, quiet to a load of 18.
+LATENCY_P50_PERIODS = 1.1
+LATENCY_P95_PERIODS = 1.5
+# Frames held a whole period: 0-1 % on main under a load of 18; a
+# compositor that waits one vblank too many holds every frame (100 %).
+HELD_PERCENT = 2.0
+# The pace a window is moved at: a pointer drag's motion events come at
+# about the monitor's rate; faster only loads the machine with nova-ctl
+# processes.
+MOVE_STEP = 1 / 60
+
+
+def main():
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="check-frame-latency-")
+    need(PROBE, "frame_probe")
+    need(CLIENT, "dialog_client")
+    c = Checks()
+    marks_path = os.path.join(out, "marks.txt")
+    probe_path = os.path.join(out, "probe.txt")
+    with Desk("latency", out, size=(1600, 1000)) as d:
+        marks = open(marks_path, "w")
+
+        def mark(name):
+            marks.write("%d %s\n" % (time.monotonic_ns(), name))
+            marks.flush()
+
+        probe = d.spawn([PROBE], log="probe.txt")
+        if not d.wait_window(lambda w: w.get("app_id") == "nova-frame-probe", alive=lambda: d.alive() and probe.poll() is None):
+            raise SystemExit("the probe showed no window, see " + probe_path)
+        d.settle()
+        mark("idle")
+        time.sleep(STEP)
+        mark("window-opens")
+        other = d.spawn([CLIENT, "--title", "other", "--size", "700x500", "--after", "999"])
+        w = d.wait_window(lambda w: w["title"] == "other", alive=lambda: other.poll() is None)
+        if not w:
+            raise SystemExit("the second window did not show: the steps would load nothing")
+        time.sleep(STEP)
+        mark("window-moves")
+        until = time.monotonic() + STEP
+        x = 0
+        while time.monotonic() < until:
+            x = (x + 23) % 800
+            d.ctl("move", w["id"], 100 + x, 200, 700, 500)
+            time.sleep(MOVE_STEP)
+        mark("theme-reveal")
+        d.ctl("theme", "dark")
+        time.sleep(STEP)
+        mark("end")
+        marks.close()
+        probe.terminate()
+        wait_for(lambda: probe.poll() is not None)
+    shown, discarded = fp.read_probe(probe_path)
+    steps = fp.slices(shown, discarded, fp.read_marks(marks_path))
+    steps.pop("end", None)
+    with open(os.path.join(out, "frames.json"), "w") as f:
+        json.dump({"all": fp.summary(shown, discarded), "steps": steps}, f, indent=1)
+    for name, s in steps.items():
+        print("        " + fp.line(name, s))
+        ok = "fps" in s
+        c.check(ok, "%s: the probe drew frames" % name)
+        if not ok:
+            continue
+        metric("probe_%s_fps" % name.replace("-", "_"), s["fps"], "fps")
+        metric("probe_%s_missed_percent" % name.replace("-", "_"), s["missed_percent"], "%")
+        metric("probe_%s_held_percent" % name.replace("-", "_"), s["held_percent"], "%")
+        metric("probe_%s_latency_p50_periods" % name.replace("-", "_"), s["latency_p50_periods"], "periods")
+        metric("probe_%s_latency_p95_periods" % name.replace("-", "_"), s["latency_p95_periods"], "periods")
+        timed_check(c, s["latency_p50_periods"] <= LATENCY_P50_PERIODS, "%s: commit → presented p50 %.2f periods (at most %.2f)" % (name, s["latency_p50_periods"], LATENCY_P50_PERIODS))
+        timed_check(c, s["latency_p95_periods"] <= LATENCY_P95_PERIODS, "%s: commit → presented p95 %.2f periods (at most %.2f)" % (name, s["latency_p95_periods"], LATENCY_P95_PERIODS))
+        timed_check(c, s["held_percent"] <= HELD_PERCENT, "%s: %d frame(s) held a whole period, %.1f%% (at most %.0f%%)" % (name, s["held"], s["held_percent"], HELD_PERCENT))
+    print("        load average %.1f on %d cpus" % (os.getloadavg()[0], os.cpu_count()))
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()

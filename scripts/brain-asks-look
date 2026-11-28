@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Frames of a chat's own question in words (#1612) on a headless NovaOS
+with `fake_agentd --asks`: task 40 ended its turn with «жду вашего
+решения», and its chat shows over the composer which question the
+service found, with «Это не вопрос» (wide and narrow). A press takes the wait back: the
+card goes and the fake service hears `NotAQuestion` (the sidebar's row
+no longer says it waits). Each in the light and the dark theme.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/brain-asks-look [--themes light,dark] OUT_DIR
+
+Needs a GPU render node (or NOVA_SOFTWARE_RENDER=1), dbus-run-session
+and gdbus. Exits non-zero when the card or its press does not do what
+it should.
+"""
+
+import os
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from headless_desk import Desk, own_session_bus  # noqa: E402
+
+DESK = (1500, 900)
+WINDOW = (30, 40, 1440, 840)
+# A narrow window: the head's words give way to the button, the question wraps.
+NARROW = (30, 40, 560, 840)
+BUTTON = "Это не вопрос"
+QUESTION = "жду вашего решения"
+
+
+def scene(theme, out):
+    from brain_desk import Brain
+    home = tempfile.mkdtemp(prefix="brain-asks-")
+    os.makedirs(os.path.join(home, "projects", "NovaOS"))
+    env = {"HOME": home, "NOVA_LANG": "ru"}
+    with Desk("ba%d%s" % (os.getpid(), theme[0]), out, size=DESK, settings={"theme": theme, "dust": False}, env=env) as d:
+        b = Brain(d, extra=["--asks"])
+        if not b.open(["--session", "40"]):
+            raise SystemExit("the window did not open")
+        b.place(*WINDOW)
+        win = b.window()["id"]
+
+        def shot(name):
+            d.ctl("pointer", 1400, 880)
+            d.settle()
+            d.shot("%s-%s" % (name, theme), "--window", win, "--frame")
+
+        nodes, ok = b.wait_nodes(lambda ns: any(n.name == BUTTON for n in ns))
+        card = [n.name for n in nodes if QUESTION in n.name and n.name.startswith("Чат ждёт")]
+        print("  %s: the card and its button: %s, the question: %s" % (theme, ok, card))
+        shot("a1-asks")
+        if not ok or not card:
+            raise SystemExit("no card with the question found and «%s»" % BUTTON)
+        b.place(*NARROW)
+        nodes, _ = b.wait_nodes(lambda ns: any(n.name == BUTTON for n in ns))
+        shot("a1-asks-narrow")
+        b.place(*WINDOW)
+        nodes, _ = b.wait_nodes(lambda ns: any(n.name == BUTTON for n in ns))
+        button = next(n for n in nodes if n.name == BUTTON)
+        d.click(*button.centre)
+        nodes, gone = b.wait_nodes(lambda ns: not any(n.name == BUTTON for n in ns))
+        print("  %s: the card went: %s" % (theme, gone))
+        shot("a2-not-a-question")
+        if not gone:
+            raise SystemExit("«%s» did not take the wait back" % BUTTON)
+
+
+def main():
+    args = sys.argv[1:]
+    themes = ["light", "dark"]
+    if args and args[0] == "--themes":
+        themes = args[1].split(",")
+        args = args[2:]
+    out = args[0] if args else tempfile.mkdtemp(prefix="brain-asks-look-")
+    own_session_bus()
+    for t in themes:
+        scene(t, out)
+    print(out)
+
+
+if __name__ == "__main__":
+    main()

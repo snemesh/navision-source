@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: FSL-1.1-ALv2
+# Copyright (c) 2026 Sergey Nemesh <snemesh@gmail.com>
+"""Check a waiting task's card in its dispatcher's chat (#1782), on a
+headless NovaOS of the check's own with `fake_agentd` (nothing real behind
+it): the Диспетчер (6) is shown, its task 8 «Обнови пакеты системы» waits
+for a permission (`sudo apt upgrade -y`).
+
+- the card shows over the composer: the task, what it would run, and the
+  buttons of the task's own card — «Разрешить», «Для этой команды»,
+  «Запретить» — with «Открыть» to its chat;
+- a click on «Разрешить» answers that very card of task 8 by the user's
+  door (`answer` with id 8 and approval a8), never the dispatcher's chat;
+- answered, the card goes while the task works on, and nothing is
+  answered twice;
+- through the accessibility bus «Разрешить» is told but disabled: an agent
+  pressing it would answer for the user;
+- «Открыть» is a button «Открыть задачу «…»» there, not a second list item
+  with the task's name beside the sidebar's row (#1795), and pressed
+  through the bus it opens the task's chat.
+
+    cargo build --release -p nova-comp -p nova-ctl -p nova-brain-app -p nova-mcp --bins --example fake_agentd
+    scripts/check-brain-task-card [OUT_DIR]
+
+Needs a GPU render node, dbus-run-session and gdbus. Exit 0 passed, 1 failed.
+"""
+
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from headless_desk import Checks, Desk, own_session_bus, wait_for  # noqa: E402
+
+TASK = "Обнови пакеты системы"
+WIDTH, HEIGHT = 1300, 900
+
+c = Checks()
+
+
+def one(nodes, name, role=""):
+    got = [n for n in nodes if n.name == name and role in n.role]
+    return got[0] if got else None
+
+
+def main():
+    own_session_bus()
+    from brain_desk import Brain, answers  # after the re-run inside its own bus
+    out = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="brain-task-card-")
+    with Desk("btc%d" % os.getpid(), out, size=(1600, 1000)) as d:
+        b = Brain(d, dispatcher=True)
+        try:
+            if not b.open(["--session", "6"]):
+                c.check(False, "the Помощник window opens")
+                c.finish(out)
+            b.place(40, 50, WIDTH, HEIGHT)
+            shot = lambda name: d.shot(name, "--window", b.window()["id"], "--frame")  # noqa: E731
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, "Разрешить", "button") is not None)
+            c.check(ok, "the card of task 8 shows its buttons once its brief came")
+            for name in ("Для этой команды", "Запретить"):
+                c.check(one(nodes, name, "button") is not None, "and «%s»" % name)
+            allow = one(nodes, "Разрешить", "button")
+            c.check(allow is not None and "disabled" in allow.states, "«Разрешить» is disabled on the accessibility bus: %s" % (allow and allow.states))
+            shot("1-card")
+            print("«Открыть» through the bus (#1795)")
+            open_name = "Открыть задачу «%s»" % TASK
+            opener = one(nodes, open_name, "button")
+            c.check(opener is not None and "disabled" not in opener.states, "«%s» is a button anyone may press: %s" % (open_name, opener and opener.states))
+            rows = [n for n in nodes if n.name == TASK and "list item" in n.role]
+            c.check(len(rows) == 1, "the task's list item is the sidebar's row alone: %s" % rows)
+            win = b.window()["id"]
+            b.mcp.call("ui_act", text=open_name, role="button", window_id=win)
+            _, ok = b.wait_nodes(lambda ns: any(n.name == TASK and "list item" in n.role and "selected" in n.states for n in ns))
+            c.check(ok, "pressed, it opens task 8's chat")
+            shot("1b-opened")
+            b.mcp.call("ui_act", text="Диспетчер", role="list item", window_id=win)
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, "Разрешить", "button") is not None and one(ns, open_name, "button") is not None)
+            c.check(ok, "back in the dispatcher's chat, the card is there again")
+            allow = one(nodes, "Разрешить", "button")
+            print("«Разрешить» by the hands")
+            if allow:
+                d.click(*allow.centre)
+            c.check(wait_for(lambda: answers(b.sock, 8)[:1] == [("a8", "allow")], alive=d.alive), "task 8's card a8 is allowed (%s)" % answers(b.sock, 8))
+            c.check(answers(b.sock, 6) == [], "nothing answered in the dispatcher's own chat")
+            nodes, ok = b.wait_nodes(lambda ns: one(ns, "Разрешить", "button") is None)
+            c.check(ok, "answered, the card goes: the task works on")
+            c.check(answers(b.sock, 8) == [("a8", "allow")], "once (%s)" % answers(b.sock, 8))
+            shot("2-answered")
+            c.check(b.p.poll() is None, "nova-brain is alive")
+        finally:
+            b.close()
+    c.finish(out)
+
+
+if __name__ == "__main__":
+    main()
